@@ -112,6 +112,10 @@ def test_profile_handle_extraction() -> None:
         "http://169.254.169.254/latest/meta-data/",
         "http://[::1]/",
         "http://[fd00:ec2::254]/",
+        "http://127.0.0.1./path",
+        "http://127。0。0。1/path",
+        "http://127．0．0．1/path",
+        "http://127｡0｡0｡1/path",
         "http://2130706433/",
         "http://0x7f.1/",
         "http://017700000001/",
@@ -138,6 +142,16 @@ def test_validate_static_rejects_blocked_urls(url: str) -> None:
 )
 def test_validate_static_allows_public_urls(url: str) -> None:
     validate_static_url(url, Settings())
+
+
+def test_detect_kind_malformed_bracketed_ipv6_is_unknown() -> None:
+    assert detect_kind("http://[::1") is SubmissionKind.UNKNOWN
+    assert profile_handle("http://[::1") is None
+
+
+def test_validate_static_bad_extra_cidr_fails_closed() -> None:
+    with pytest.raises(ValueError, match="URL is not allowed"):
+        validate_static_url("http://93.184.216.34/path", Settings(fetch_extra_blocked_cidrs="not-a-cidr"))
 
 
 def test_blocked_hosts_include_subdomains() -> None:
@@ -226,6 +240,17 @@ async def test_github_blob_extractor_fetches_raw_url() -> None:
     assert extraction.author_platform_account_id == "fictional-dev"
     assert extraction.text is not None
     assert "Fictional sample code" in extraction.text
+
+
+async def test_github_blob_slash_ref_uses_first_segment_as_ref() -> None:
+    url = "https://github.com/fictional-dev/sample-repo/blob/feature/foo/file.py"
+    raw_url = "https://raw.githubusercontent.com/fictional-dev/sample-repo/feature/foo/file.py"
+    fetcher = FakeFetcher({raw_url: _result(raw_url, b"fictional slash-ref code", content_type="text/plain")})
+    extraction = await GithubExtractor().extract(url, SubmissionKind.POST, fetcher)
+    assert fetcher.calls == [raw_url]
+    assert extraction.http_status == 200
+    assert extraction.text == "fictional slash-ref code"
+    assert extraction.author_platform_account_id == "fictional-dev"
 
 
 async def test_github_profile_extractor_uses_public_api() -> None:

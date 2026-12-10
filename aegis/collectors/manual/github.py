@@ -1,4 +1,13 @@
-"""GitHub blob, gist, repository, and profile extraction for manual submissions."""
+"""GitHub blob, gist, repository, and profile extraction for manual submissions.
+
+Blob URLs carry an ambiguous ref/path boundary when the branch name itself
+contains a slash (for example ``.../blob/feature/foo/file.py``): the ref is
+taken as the first segment after ``blob/`` and the remainder as the file
+path, so such a URL may convert to a ``raw.githubusercontent.com`` URL that
+returns 404. That outcome surfaces as a failed submission under the manual
+submission fetch-error contract; resolving the true ref would require a
+GitHub API lookup this extractor deliberately does not perform.
+"""
 
 from __future__ import annotations
 

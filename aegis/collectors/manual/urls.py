@@ -12,6 +12,7 @@ import ipaddress
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aegis.common.config import Settings, get_settings
+from aegis.common.logging import get_logger
 from aegis.common.models.enums import Source, SubmissionKind
 from aegis.common.safe_fetch import (
     BLOCKED_NETWORKS,
@@ -55,6 +56,8 @@ _GITHUB_RESERVED = frozenset(
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _INVALID_URL = "invalid URL"
 _NOT_ALLOWED = "URL is not allowed"
+_UNICODE_DOTS = {0x3002: ".", 0xFF0E: ".", 0xFF61: "."}
+_log = get_logger(__name__)
 
 
 def normalize_url(url: str) -> str:
@@ -89,13 +92,19 @@ def normalize_url(url: str) -> str:
 def host_of(url: str) -> str:
     """Return the lowercased host of ``url``, or an empty string."""
 
-    return (urlsplit(url).hostname or "").lower().removesuffix(".")
+    try:
+        return (urlsplit(url).hostname or "").lower().removesuffix(".")
+    except ValueError:
+        return ""
 
 
 def path_segments(url: str) -> tuple[str, ...]:
     """Return the non-empty path segments of ``url``."""
 
-    return tuple(segment for segment in urlsplit(url).path.split("/") if segment)
+    try:
+        return tuple(segment for segment in urlsplit(url).path.split("/") if segment)
+    except ValueError:
+        return ()
 
 
 def is_blocked_host(host: str) -> bool:
@@ -120,6 +129,13 @@ def dedup_key_for(normalized_url: str) -> str:
 def detect_kind(normalized_url: str) -> SubmissionKind:
     """Classify a normalized URL as a post, a profile, or unknown."""
 
+    try:
+        return _detect_kind(normalized_url)
+    except ValueError:
+        return SubmissionKind.UNKNOWN
+
+
+def _detect_kind(normalized_url: str) -> SubmissionKind:
     host = host_of(normalized_url)
     segments = path_segments(normalized_url)
     if host in _TELEGRAM_HOSTS:
@@ -177,6 +193,13 @@ def detect_kind(normalized_url: str) -> SubmissionKind:
 def profile_handle(normalized_url: str) -> str | None:
     """Return the handle named by a profile or post URL, when the path names one."""
 
+    try:
+        return _profile_handle(normalized_url)
+    except ValueError:
+        return None
+
+
+def _profile_handle(normalized_url: str) -> str | None:
     host = host_of(normalized_url)
     segments = path_segments(normalized_url)
     if not segments:
@@ -227,7 +250,9 @@ def validate_static_url(url: str, settings: Settings | None = None) -> None:
         raise ValueError(_NOT_ALLOWED) from exc
     if effective_port not in allowed_ports:
         raise ValueError(_NOT_ALLOWED)
-    lowered = host.lower()
+    lowered = host.translate(_UNICODE_DOTS).lower().rstrip(".")
+    if not lowered:
+        raise ValueError(_NOT_ALLOWED)
     if lowered == "localhost" or lowered.endswith(".localhost"):
         raise ValueError(_NOT_ALLOWED)
     address = _parse_numeric_host(lowered)
@@ -240,7 +265,11 @@ def validate_static_url(url: str, settings: Settings | None = None) -> None:
     for item in resolved.fetch_extra_blocked_cidrs.split(","):
         token = item.strip()
         if token:
-            blocked.append(ipaddress.ip_network(token, strict=False))
+            try:
+                blocked.append(ipaddress.ip_network(token, strict=False))
+            except ValueError:
+                _log.warning("invalid_fetch_extra_blocked_cidrs", error_type="ValueError")
+                raise ValueError(_NOT_ALLOWED) from None
     for candidate_address in _unwrap_ipv4_embedded(address):
         if any(candidate_address in network for network in blocked):
             raise ValueError(_NOT_ALLOWED)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -49,10 +50,16 @@ def decode_body(body: bytes) -> str:
     return body.decode("utf-8", errors="replace")
 
 
+def strip_control_chars(text: str) -> str:
+    """Remove C0/C1 control characters except tab, newline, and carriage return."""
+
+    return "".join(char for char in text if unicodedata.category(char) != "Cc" or char in "\t\n\r")
+
+
 def clean_text(text: str) -> str:
     """Collapse whitespace and cap extracted text length."""
 
-    collapsed = " ".join(text.split())
+    collapsed = " ".join(strip_control_chars(text).split())
     return collapsed[:MAX_EXTRACTED_TEXT_CHARS]
 
 
