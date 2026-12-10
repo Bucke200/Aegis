@@ -1,0 +1,9 @@
+{
+  "login": "fictional-dev",
+  "name": "Fictional Dev",
+  "bio": "Fictional developer building sample tools.",
+  "avatar_url": "https://example.test/avatars/fictional-dev.png",
+  "followers": 12,
+  "following": 3,
+  "created_at": "2024-01-15T00:00:00Z"
+}

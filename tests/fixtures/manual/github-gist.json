@@ -1,0 +1,13 @@
+{
+  "description": "Fictional sample gist",
+  "created_at": "2026-10-01T03:04:05Z",
+  "owner": {
+    "login": "fictional-dev",
+    "avatar_url": "https://example.test/avatars/fictional-dev.png"
+  },
+  "files": {
+    "sample.txt": {
+      "content": "Sample fictional gist content mentioning Mira Sen.\n"
+    }
+  }
+}
