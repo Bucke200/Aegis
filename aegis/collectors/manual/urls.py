@@ -244,7 +244,7 @@ def _detect_kind(normalized_url: str) -> SubmissionKind:
     if host == "facebook.com" or host.endswith(".facebook.com"):
         if segments and segments[0] in {"posts", "watch", "reel", "share"}:
             return SubmissionKind.POST
-        if segments == ("profile.php",):
+        if segments and segments[0] == "profile.php":
             return SubmissionKind.PROFILE
         if len(segments) == 1:
             return SubmissionKind.PROFILE

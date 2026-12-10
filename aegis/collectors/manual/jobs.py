@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Any, cast
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, or_, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -36,43 +36,30 @@ def expire_stuck(
     moment = now if now is not None else datetime.now(UTC)
     cutoff = moment - STUCK_AFTER
     with session_scope_factory() as session:
-        stale = select(Submission.id).where(
-            or_(
-                and_(
-                    Submission.status == SubmissionStatus.QUEUED,
-                    Submission.created_at < cutoff,
-                ),
-                and_(
-                    Submission.status == SubmissionStatus.FETCHED,
-                    Submission.updated_at < cutoff,
-                ),
-            )
-        )
-        expired_ids = list(session.execute(stale).scalars())
-        result = cast(
-            CursorResult[object],
-            session.execute(
-                update(Submission)
-                .where(
-                    or_(
-                        and_(
-                            Submission.status == SubmissionStatus.QUEUED,
-                            Submission.created_at < cutoff,
-                        ),
-                        and_(
-                            Submission.status == SubmissionStatus.FETCHED,
-                            Submission.updated_at < cutoff,
-                        ),
-                    )
+        statement = (
+            update(Submission)
+            .where(
+                or_(
+                    and_(
+                        Submission.status == SubmissionStatus.QUEUED,
+                        Submission.created_at < cutoff,
+                    ),
+                    and_(
+                        Submission.status == SubmissionStatus.FETCHED,
+                        Submission.updated_at < cutoff,
+                    ),
                 )
-                .values(status=SubmissionStatus.FAILED, error=EXPIRED_ERROR)
-            ),
+            )
+            .values(status=SubmissionStatus.FAILED, error=EXPIRED_ERROR)
+            .returning(Submission.id)
         )
-        expired = int(result.rowcount or 0)
+        result = cast(CursorResult[Any], session.execute(statement))
+        expired_ids = [str(row[0]) for row in result]
+        expired = len(expired_ids)
     if expired:
         get_logger(__name__).info(
             "submissions_expired",
             count=expired,
-            submission_ids=[str(submission_id) for submission_id in expired_ids],
+            submission_ids=expired_ids,
         )
     return expired

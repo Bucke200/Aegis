@@ -89,6 +89,14 @@ def _account_source_for(host: str) -> Source:
     return Source.MANUAL
 
 
+def _fallback_author(host: str, platform_id: str | None = None) -> tuple[str, str]:
+    """Return the platform id and the handle of an author nothing names."""
+
+    resolved = platform_id or f"unknown:{host}"
+    handle = f"@{resolved}" if host in _TELEGRAM_HOSTS else resolved
+    return resolved, handle
+
+
 class Publisher(Protocol):
     """The subset of ``Producer`` used to publish confirmed items."""
 
@@ -415,6 +423,10 @@ class ManualSubmissionService:
         platform_id, handle, display_name = self._author_identity(host, snapshot.normalized_url, extraction)
         platform_id = _sanitized(platform_id) or ""
         handle = _sanitized(handle) or ""
+        if not platform_id or not handle:
+            fallback_id, fallback_handle = _fallback_author(host, platform_id or None)
+            platform_id = platform_id or fallback_id
+            handle = handle or fallback_handle
         display_name = _sanitized(display_name)
         bio = _sanitized(extraction.bio) if extraction is not None else None
         if bio is not None:
@@ -504,7 +516,12 @@ class ManualSubmissionService:
         platform_id = raw_handle.lstrip("@")
         if host in _TELEGRAM_HOSTS or host in {"github.com", "www.github.com", "gist.github.com"}:
             platform_id = platform_id.lower()
-        handle = f"@{platform_id}" if host in _TELEGRAM_HOSTS else raw_handle.lstrip("@")
+        if not platform_id:
+            platform_id, handle = _fallback_author(host)
+        elif host in _TELEGRAM_HOSTS:
+            handle = f"@{platform_id}"
+        else:
+            handle = raw_handle.lstrip("@")
         display_name = _sanitized(extraction.display_name)
         bio = _sanitized(extraction.bio or extraction.text)
         if bio is not None:

@@ -23,6 +23,7 @@ import structlog
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.orm import Session
+from structlog.testing import capture_logs
 
 from aegis.api.main import app
 from aegis.api.routers.submissions import get_manual_submission_service
@@ -2044,6 +2045,84 @@ def test_host_that_cannot_be_encoded_is_rejected_without_fetch(
         )
         assert len(rows) == 1
         assert rows[0].error == "URL is not allowed"
+
+
+@DB_REQUIRED
+def test_profile_author_of_control_characters_falls_back_to_the_unknown_author(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    login = f"fictional-control-{suffix}"
+    api_url = f"https://api.github.com/users/{login}"
+    payload = json.loads((FIXTURES / "github-user.json").read_text(encoding="utf-8"))
+    payload["login"] = "\x00\x01"
+    harness.fetcher.responses[api_url] = _result(api_url, json.dumps(payload).encode(), content_type="application/json")
+
+    try:
+        created = client.post(
+            "/submissions",
+            json={"url": f"https://github.com/{login}"},
+            headers=_auth(context, "analyst"),
+        )
+        assert created.status_code == 202, created.text
+        submission_id = uuid.UUID(created.json()["id"])
+        row = _row(pg_engine, submission_id)
+        assert row.status is SubmissionStatus.PUBLISHED
+        assert row.account_id is not None
+        with Session(pg_engine) as session:
+            account = session.get(Account, row.account_id)
+            assert account is not None
+            assert account.platform_account_id == "unknown:github.com"
+            assert account.handle == "unknown:github.com"
+    finally:
+        with Session(pg_engine) as session:
+            session.execute(delete(Account).where(Account.platform_account_id == "unknown:github.com"))
+            session.commit()
+
+
+@DB_REQUIRED
+def test_expire_stuck_logs_the_ids_of_the_rows_it_failed(
+    context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    analyst_id = context["user_ids"]["analyst"]
+    ids: list[uuid.UUID] = []
+    with Session(pg_engine) as session:
+        for key, status in (
+            ("stale_queued", SubmissionStatus.QUEUED),
+            ("stale_fetched", SubmissionStatus.FETCHED),
+        ):
+            url = f"https://example.test/expire-ids-{key}-{suffix}"
+            row = Submission(
+                url=url,
+                normalized_url=url,
+                kind=SubmissionKind.UNKNOWN,
+                submitted_by=analyst_id,
+                status=status,
+            )
+            session.add(row)
+            session.flush()
+            ids.append(row.id)
+        session.execute(
+            update(Submission)
+            .where(Submission.id == ids[0])
+            .values(created_at=datetime.now(UTC) - timedelta(minutes=11))
+        )
+        session.execute(
+            update(Submission)
+            .where(Submission.id == ids[1])
+            .values(updated_at=datetime.now(UTC) - timedelta(minutes=11))
+        )
+        session.commit()
+
+    with capture_logs() as logs:
+        expired = expire_stuck(session_scope_factory=harness.pg_scope, now=datetime.now(UTC))
+
+    records = [record for record in logs if record.get("event") == "submissions_expired"]
+    assert records
+    assert records[0]["count"] == expired
+    assert len(records[0]["submission_ids"]) == expired
+    assert sorted(records[0]["submission_ids"]) == sorted(str(submission_id) for submission_id in ids)
 
 
 @DB_REQUIRED

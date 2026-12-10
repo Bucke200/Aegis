@@ -162,6 +162,15 @@ def test_facebook_profile_url_names_the_numeric_profile_id() -> None:
     assert profile_handle(normalize_url("https://facebook.com/profile.php?id=notanumber")) is None
 
 
+def test_facebook_profile_url_with_a_trailing_path_names_the_profile() -> None:
+    normalized = normalize_url("https://facebook.com/profile.php/about?id=123456")
+    assert detect_kind(normalized) is SubmissionKind.PROFILE
+    assert profile_handle(normalized) == "123456"
+    without_id = normalize_url("https://facebook.com/profile.php/about")
+    assert detect_kind(without_id) is SubmissionKind.PROFILE
+    assert profile_handle(without_id) is None
+
+
 @pytest.mark.parametrize(
     "url",
     [
