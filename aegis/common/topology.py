@@ -31,6 +31,7 @@ EVENTS_CONFIG = "events.config"
 
 WS_INCIDENTS_QUEUE = "events.incidents.ws"
 ALERTING_INCIDENTS_QUEUE = "events.incidents.alerting"
+INCIDENT_EVENT_QUEUES: tuple[str, ...] = (WS_INCIDENTS_QUEUE, ALERTING_INCIDENTS_QUEUE)
 INCIDENT_ROUTING_KEYS: tuple[str, ...] = (
     "incident.created",
     "incident.updated",
@@ -109,8 +110,14 @@ async def declare_topology(channel: AbstractChannel) -> Topology:
         )
 
     incidents = await channel.declare_exchange(EVENTS_INCIDENTS, "topic", durable=True)
-    for queue_name in (WS_INCIDENTS_QUEUE, ALERTING_INCIDENTS_QUEUE):
+    for queue_name in INCIDENT_EVENT_QUEUES:
         queue = await channel.declare_queue(queue_name, durable=True, arguments=dict(QUORUM))
+        await channel.declare_queue(dead_letter_queue(queue_name), durable=True, arguments=dict(QUORUM))
+        await channel.declare_queue(
+            retry_queue(queue_name),
+            durable=True,
+            arguments=cast(Any, retry_queue_arguments(queue_name)),
+        )
         for routing_key in INCIDENT_ROUTING_KEYS:
             await queue.bind(incidents, routing_key)
 
