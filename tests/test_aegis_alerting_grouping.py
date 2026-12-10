@@ -14,11 +14,18 @@ import pytest
 from sqlalchemy import Engine, delete, func, select, text
 from sqlalchemy.orm import Session
 
-from aegis.alerting.grouping import apply_to_group, group_key_for, group_keys_for_event
+from aegis.alerting.grouping import apply_to_group, group_key_for, group_keys_for_event, lock_group_keys
+from aegis.alerting.service import process_event
 from aegis.common.events import parse_incident_event
-from aegis.common.models.enums import AlertChannel, AlertKind, AlertScope, Severity
+from aegis.common.models.enums import (
+    AlertChannel,
+    AlertKind,
+    AlertScope,
+    Severity,
+)
 from aegis.common.models.ops import Alert, AlertDelivery, AlertRule
 from aegis.common.models.reference import VIP
+from aegis.common.outbox import INCIDENT_CREATED
 
 DB_REQUIRED = pytest.mark.skipif(
     not os.environ.get("AEGIS_TEST_DATABASE_URL"),
@@ -451,6 +458,116 @@ def test_grouping_concurrent_transactions_create_one_open_alert(pg_engine: Engin
             alerts = list(session.execute(select(Alert).where(Alert.rule_id == rule_id)).scalars())
             assert len(alerts) == 1
             assert set(alerts[0].incident_ids) == {first_incident, second_incident}
+    finally:
+        first_session.rollback()
+        first_session.close()
+        if thread is not None:
+            thread.join(timeout=10)
+        _cleanup(pg_engine, vip_id, rule_id)
+
+
+@DB_REQUIRED
+def test_service_measures_the_window_after_the_group_lock(pg_engine: Engine) -> None:
+    """A transaction that waited for the group lock must not append to an expired alert."""
+
+    vip_id, rule_id = _seed(pg_engine)
+    key = group_key_for(vip_id, campaign_id=None, account_id=None, threat_type="violent_threat")
+    incident_id = uuid.uuid4()
+    payload = {
+        "schema": 2,
+        "incident_id": str(incident_id),
+        "subject_type": "item",
+        "vip_ids": [str(vip_id)],
+        "severity": "high",
+        "previous_severity": None,
+        "risk_score": 0.8,
+        "status": "new",
+        "threat_types": ["violent_threat"],
+        "change": "created",
+    }
+    event_id = f"test-alert-window-clock-{uuid.uuid4().hex}"
+    first_session = Session(pg_engine)
+    outcome: dict[str, Any] = {}
+    started = threading.Event()
+    thread: threading.Thread | None = None
+
+    def run_second() -> None:
+        session = Session(pg_engine)
+        try:
+            outcome["tx_start"] = session.execute(select(func.now())).scalar_one()
+            started.set()
+            result = process_event(
+                session,
+                payload,
+                event_id=event_id,
+                event_type=INCIDENT_CREATED,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session.commit()
+            outcome["alert_ids"] = result.alert_ids
+        except Exception as error:  # noqa: B902
+            outcome["error"] = error
+        finally:
+            session.close()
+
+    try:
+        first_rule = first_session.get(AlertRule, rule_id)
+        assert first_rule is not None
+        open_alert = Alert(
+            rule_id=rule_id,
+            incident_ids=[uuid.uuid4()],
+            group_key=key,
+            vip_id=vip_id,
+            severity=Severity.HIGH,
+            threat_type="violent_threat",
+            kind=AlertKind.IMMEDIATE,
+            window_ends_at=datetime.now(UTC) + timedelta(days=1),
+        )
+        first_session.add(open_alert)
+        first_session.flush()
+        open_alert_id = open_alert.id
+        lock_group_keys(first_session, [key])
+
+        thread = threading.Thread(target=run_second, daemon=True)
+        thread.start()
+        assert started.wait(timeout=5)
+
+        deadline = time.monotonic() + 10
+        blocked = False
+        while time.monotonic() < deadline:
+            with pg_engine.connect() as connection:
+                waiting_locks = connection.execute(
+                    text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted = false")
+                ).scalar_one()
+            if waiting_locks:
+                blocked = True
+                break
+            time.sleep(0.05)
+        assert blocked, "second transaction never blocked on the group advisory lock"
+        assert thread.is_alive()
+
+        tx_start = outcome["tx_start"]
+        open_alert.window_ends_at = tx_start + timedelta(seconds=3)
+        first_session.flush()
+
+        while True:
+            clock = first_session.execute(select(func.clock_timestamp())).scalar_one()
+            if clock >= tx_start + timedelta(seconds=6):
+                break
+            time.sleep(0.1)
+
+        first_session.commit()
+        thread.join(timeout=15)
+        assert not thread.is_alive()
+        assert "error" not in outcome, str(outcome.get("error"))
+        assert outcome["alert_ids"] != [open_alert_id]
+
+        with Session(pg_engine) as session:
+            expired = session.get(Alert, open_alert_id)
+            assert expired is not None
+            assert incident_id not in expired.incident_ids
+            alerts = list(session.execute(select(Alert).where(Alert.rule_id == rule_id)).scalars())
+            assert len(alerts) == 2
     finally:
         first_session.rollback()
         first_session.close()

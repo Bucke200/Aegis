@@ -8,8 +8,11 @@ sent is closed to new matches; later matches open a fresh digest alert.
 
 Open-alert selection is guarded by a transaction-scoped advisory lock on the
 group key, taken before the lookup and re-checked against the window expiry
-after the lock is held. Callers processing several groups lock every key in
-sorted order first, so concurrent events cannot deadlock on lock ordering.
+after the lock is held. The caller reads the window clock once the lock is
+held, so a transaction that waited for the group measures the window from the
+moment it took the lock and not from the start of its transaction. Callers
+processing several groups lock every key in sorted order first, so concurrent
+events cannot deadlock on lock ordering.
 """
 
 from __future__ import annotations

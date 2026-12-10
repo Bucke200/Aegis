@@ -111,7 +111,10 @@ def process_event(
     headerless producers, with the identical-payload limitation documented
     on ``_fallback_event_id``. Missing v2 grouping fields are enriched from
     the incident row, and every group key is advisory-locked in sorted
-    order before any open-alert lookup.
+    order before any open-alert lookup. The window clock is read once the
+    locks are held, so a transaction that waited for a group measures the
+    window from the moment it took the lock and not from the start of its
+    transaction.
     """
 
     event = parse_incident_event(payload)
@@ -123,10 +126,9 @@ def process_event(
     incident_id = event.incident_id
     event = _enrich_from_incident(session, event)
 
-    moment = now if now is not None else session.execute(select(func.now())).scalar_one()
-
     event_groups = group_keys_for_event(event)
     lock_group_keys(session, [group_key for _, _, group_key in event_groups])
+    moment = now if now is not None else session.execute(select(func.clock_timestamp())).scalar_one()
     keys_by_vip: dict[uuid.UUID, list[tuple[uuid.UUID, str, str]]] = defaultdict(list)
     for vip_id, threat_type, group_key in event_groups:
         keys_by_vip[vip_id].append((vip_id, threat_type, group_key))
