@@ -1,4 +1,4 @@
-"""Alert acknowledgement endpoints, including the Slack interactivity webhook."""
+"""Alert list, acknowledgement, Slack interactions, and alert-rule endpoints."""
 
 from __future__ import annotations
 
@@ -7,21 +7,30 @@ import uuid
 from typing import Any
 from urllib.parse import parse_qs
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from aegis.alerting.ack import AlertNotFoundError, acknowledge_alert, verify_slack_signature
 from aegis.alerting.channels.slack import SlackChannel
 from aegis.alerting.render import render_alert
 from aegis.api import schemas
-from aegis.api.dependencies import require_role, scoped_vip_ids
+from aegis.api.dependencies import ensure_vip_access, get_current_user, require_role, scoped_vip_ids
+from aegis.common.audit import record
 from aegis.common.config import get_settings
 from aegis.common.db import get_session
 from aegis.common.logging import get_logger
-from aegis.common.models.enums import AlertChannel, AlertDeliveryStatus, UserRole
+from aegis.common.models.enums import (
+    AlertChannel,
+    AlertDeliveryStatus,
+    AlertKind,
+    AlertScope,
+    Severity,
+    UserRole,
+)
 from aegis.common.models.incidents import IncidentVip
-from aegis.common.models.ops import Alert, AlertDelivery, User
+from aegis.common.models.ops import Alert, AlertDelivery, AlertRule, User
+from aegis.common.models.reference import VIP
 
 router = APIRouter(prefix="/alerts", tags=["alerts"])
 
@@ -38,16 +47,32 @@ def get_slack_channel() -> SlackChannel:
 def alert_read(session: Session, alert: Alert) -> schemas.AlertRead:
     """An alert with its delivery states, for API responses."""
 
+    return alert_reads(session, [alert])[0]
+
+
+def alert_reads(session: Session, alerts: list[Alert]) -> list[schemas.AlertRead]:
+    """Alerts with their delivery states loaded in one query."""
+
+    if not alerts:
+        return []
+    alert_ids = [alert.id for alert in alerts]
     deliveries = list(
         session.execute(
             select(AlertDelivery)
-            .where(AlertDelivery.alert_id == alert.id)
+            .where(AlertDelivery.alert_id.in_(alert_ids))
             .order_by(AlertDelivery.channel, AlertDelivery.id)
         ).scalars()
     )
-    read = schemas.AlertRead.model_validate(alert)
-    read.deliveries = [schemas.AlertDeliveryRead.model_validate(row) for row in deliveries]
-    return read
+    by_alert: dict[uuid.UUID, list[AlertDelivery]] = {}
+    for row in deliveries:
+        if row.alert_id is not None:
+            by_alert.setdefault(row.alert_id, []).append(row)
+    reads: list[schemas.AlertRead] = []
+    for alert in alerts:
+        read = schemas.AlertRead.model_validate(alert)
+        read.deliveries = [schemas.AlertDeliveryRead.model_validate(row) for row in by_alert.get(alert.id, [])]
+        reads.append(read)
+    return reads
 
 
 def alert_visible(session: Session, user: User, alert: Alert) -> bool:
@@ -75,6 +100,206 @@ def _visible_alert(session: Session, user: User, alert_id: uuid.UUID) -> Alert:
     if alert is None or not alert_visible(session, user, alert):
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"alert {alert_id} not found")
     return alert
+
+
+@router.get("", response_model=list[schemas.AlertRead])
+def list_alerts(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+    alert_status: str | None = Query(default=None, alias="status", pattern="^(acknowledged|unacknowledged)$"),
+    severity: list[Severity] = Query(default=[]),
+    vip_id: list[uuid.UUID] = Query(default=[]),
+    kind: list[AlertKind] = Query(default=[]),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[schemas.AlertRead]:
+    """Alerts visible to the caller, newest first."""
+
+    statement = select(Alert).order_by(Alert.created_at.desc(), Alert.id.desc())
+    scopes = scoped_vip_ids(session, user)
+    if scopes is not None:
+        scoped_incident = (
+            select(IncidentVip.incident_id)
+            .where(IncidentVip.incident_id == func.any(Alert.incident_ids))
+            .where(IncidentVip.vip_id.in_(scopes))
+        )
+        statement = statement.where(or_(Alert.vip_id.in_(scopes), scoped_incident.exists()))
+    if alert_status == "acknowledged":
+        statement = statement.where(Alert.acknowledged_at.is_not(None))
+    elif alert_status == "unacknowledged":
+        statement = statement.where(Alert.acknowledged_at.is_(None))
+    if severity:
+        statement = statement.where(Alert.severity.in_(severity))
+    if vip_id:
+        statement = statement.where(Alert.vip_id.in_(vip_id))
+    if kind:
+        statement = statement.where(Alert.kind.in_(kind))
+    alerts = list(session.execute(statement.limit(limit)).scalars())
+    return alert_reads(session, alerts)
+
+
+def _rule_read(rule: AlertRule) -> schemas.AlertRuleRead:
+    return schemas.AlertRuleRead.model_validate(rule)
+
+
+def _recipients_payload(recipients: list[schemas.AlertRuleRecipient]) -> list[dict[str, str]]:
+    return [{"channel": item.channel.value, "address": item.address} for item in recipients]
+
+
+def _check_vip_rule_manageable(session: Session, user: User, vip_id: uuid.UUID) -> None:
+    if user.role not in (UserRole.LEAD, UserRole.ADMIN):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "only Leads and Admins manage VIP rules")
+    ensure_vip_access(session, user, vip_id)
+    if session.get(VIP, vip_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "VIP not found")
+
+
+def _check_user_rule_manageable(session: Session, user: User, target_user_id: uuid.UUID) -> None:
+    if user.role is not UserRole.ADMIN and target_user_id != user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "users manage only their own rules")
+    if session.get(User, target_user_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found")
+
+
+def _manageable_rule(session: Session, user: User, rule_id: uuid.UUID) -> AlertRule:
+    """The rule if the caller may manage it; role failures are 403, hidden rules 404."""
+
+    rule = session.get(AlertRule, rule_id)
+    if rule is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"alert rule {rule_id} not found")
+    if user.role is UserRole.ADMIN:
+        return rule
+    if rule.scope is AlertScope.USER:
+        if rule.scope_id != user.id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"alert rule {rule_id} not found")
+        return rule
+    if user.role is not UserRole.LEAD:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "only Leads and Admins manage VIP rules")
+    scopes = scoped_vip_ids(session, user)
+    if scopes is None or rule.scope_id is None or rule.scope_id not in scopes:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"alert rule {rule_id} not found")
+    return rule
+
+
+@router.get("/rules", response_model=list[schemas.AlertRuleRead])
+def list_rules(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> list[schemas.AlertRuleRead]:
+    """Rules the caller may see: their own, plus VIP rules inside their scope."""
+
+    statement = select(AlertRule).order_by(AlertRule.created_at, AlertRule.id)
+    scopes = scoped_vip_ids(session, user)
+    if scopes is not None:
+        conditions = [(AlertRule.scope == AlertScope.USER) & (AlertRule.scope_id == user.id)]
+        if scopes:
+            conditions.append((AlertRule.scope == AlertScope.VIP) & AlertRule.scope_id.in_(scopes))
+        statement = statement.where(or_(*conditions))
+    return [_rule_read(rule) for rule in session.execute(statement).scalars()]
+
+
+@router.post("/rules", response_model=schemas.AlertRuleRead, status_code=status.HTTP_201_CREATED)
+def create_rule(
+    payload: schemas.AlertRuleCreate,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> schemas.AlertRuleRead:
+    """Create a rule the caller may manage."""
+
+    if payload.scope is AlertScope.VIP:
+        _check_vip_rule_manageable(session, user, payload.scope_id)
+    else:
+        _check_user_rule_manageable(session, user, payload.scope_id)
+    rule = AlertRule(
+        scope=payload.scope,
+        scope_id=payload.scope_id,
+        min_severity=payload.min_severity,
+        channels=[channel.value for channel in payload.channels],
+        quiet_hours=payload.quiet_hours,
+        escalation_after=payload.escalation_after,
+        secondary_recipient=payload.secondary_recipient,
+        name=payload.name,
+        enabled=payload.enabled,
+        recipients=_recipients_payload(payload.recipients),
+        digest_severities=[severity.value for severity in payload.digest_severities],
+        digest_interval=payload.digest_interval,
+        timezone=payload.timezone,
+        created_by=user.id,
+    )
+    session.add(rule)
+    session.flush()
+    record(
+        session,
+        action="alert_rule.created",
+        target=str(rule.id),
+        details={"scope": rule.scope.value, "scope_id": str(payload.scope_id)},
+        actor_id=user.id,
+    )
+    session.flush()
+    return _rule_read(rule)
+
+
+@router.patch("/rules/{rule_id}", response_model=schemas.AlertRuleRead)
+def update_rule(
+    rule_id: uuid.UUID,
+    payload: schemas.AlertRuleUpdate,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> schemas.AlertRuleRead:
+    """Update a manageable rule; scope fields are immutable."""
+
+    rule = _manageable_rule(session, user, rule_id)
+    supplied = payload.model_fields_set
+    if "name" in supplied and payload.name is not None:
+        rule.name = payload.name
+    if "min_severity" in supplied and payload.min_severity is not None:
+        rule.min_severity = payload.min_severity
+    if "channels" in supplied and payload.channels is not None:
+        rule.channels = [channel.value for channel in payload.channels]
+    if "quiet_hours" in supplied:
+        rule.quiet_hours = payload.quiet_hours
+    if "escalation_after" in supplied:
+        rule.escalation_after = payload.escalation_after
+    if "secondary_recipient" in supplied:
+        rule.secondary_recipient = payload.secondary_recipient
+    if "enabled" in supplied and payload.enabled is not None:
+        rule.enabled = payload.enabled
+    if "recipients" in supplied and payload.recipients is not None:
+        rule.recipients = _recipients_payload(payload.recipients)
+    if "digest_severities" in supplied and payload.digest_severities is not None:
+        rule.digest_severities = [severity.value for severity in payload.digest_severities]
+    if "digest_interval" in supplied:
+        rule.digest_interval = payload.digest_interval
+    if "timezone" in supplied and payload.timezone is not None:
+        rule.timezone = payload.timezone
+    record(
+        session,
+        action="alert_rule.updated",
+        target=str(rule.id),
+        details={"fields": sorted(supplied)},
+        actor_id=user.id,
+    )
+    session.flush()
+    return _rule_read(rule)
+
+
+@router.delete("/rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_rule(
+    rule_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> None:
+    """Delete a manageable rule."""
+
+    rule = _manageable_rule(session, user, rule_id)
+    record(
+        session,
+        action="alert_rule.deleted",
+        target=str(rule.id),
+        details={"scope": rule.scope.value},
+        actor_id=user.id,
+    )
+    session.delete(rule)
+    session.flush()
 
 
 @router.post("/slack/interactions")

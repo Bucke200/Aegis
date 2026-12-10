@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import idna
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -14,7 +15,9 @@ from aegis.common.models.enums import (
     AlertDeliveryKind,
     AlertDeliveryStatus,
     AlertKind,
+    AlertScope,
     AliasKind,
+    DigestInterval,
     FingerprintKind,
     IncidentEventType,
     IncidentOutcome,
@@ -395,6 +398,12 @@ class UserUpdate(BaseModel):
     display_name: str | None = None
     role: UserRole | None = None
     is_active: bool | None = None
+    slack_user_id: str | None = None
+
+    @field_validator("slack_user_id")
+    @classmethod
+    def _strip_slack_user_id(cls, value: str | None) -> str | None:
+        return value.strip() if isinstance(value, str) else value
 
 
 class UserRead(BaseModel):
@@ -405,6 +414,7 @@ class UserRead(BaseModel):
     display_name: str | None
     role: UserRole
     mfa_enabled: bool
+    slack_user_id: str | None
     is_active: bool
     created_at: datetime
 
@@ -424,6 +434,15 @@ class UserScopeRead(BaseModel):
 class MeResponse(BaseModel):
     user: UserRead
     scopes: list[UserScopeRead]
+
+
+class MeUpdate(BaseModel):
+    slack_user_id: str | None = None
+
+    @field_validator("slack_user_id")
+    @classmethod
+    def _strip_slack_user_id(cls, value: str | None) -> str | None:
+        return value.strip() if isinstance(value, str) else value
 
 
 class SubmissionCreate(BaseModel):
@@ -516,3 +535,182 @@ class AlertRead(BaseModel):
     escalated_at: datetime | None
     digest_sent_at: datetime | None
     deliveries: list[AlertDeliveryRead] = Field(default_factory=list)
+
+
+def _validate_channels(value: list[AlertChannel]) -> list[AlertChannel]:
+    unsupported = [channel for channel in value if channel is AlertChannel.SMS]
+    if unsupported:
+        raise ValueError("sms is not a supported alert channel")
+    seen: list[AlertChannel] = []
+    for channel in value:
+        if channel not in seen:
+            seen.append(channel)
+    return seen
+
+
+def _validate_quiet_hours(value: dict[str, Any] | None) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("quiet_hours must be an object with start and end")
+    normalized: dict[str, str] = {}
+    for key in ("start", "end"):
+        raw = value.get(key)
+        if not isinstance(raw, str):
+            raise ValueError("quiet_hours start and end must be HH:MM times")
+        parts = raw.strip().split(":")
+        if len(parts) != 2:
+            raise ValueError("quiet_hours start and end must be HH:MM times")
+        try:
+            hour = int(parts[0])
+            minute = int(parts[1])
+        except ValueError as error:
+            raise ValueError("quiet_hours start and end must be HH:MM times") from error
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError("quiet_hours start and end must be HH:MM times")
+        normalized[key] = f"{hour:02d}:{minute:02d}"
+    return normalized
+
+
+def _validate_secondary_recipient(value: str | None) -> str | None:
+    if value is None:
+        return None
+    candidate = value.strip()
+    prefix, separator, address = candidate.partition(":")
+    if not separator or prefix.strip().lower() not in {"email", "slack"} or not address.strip():
+        raise ValueError("secondary_recipient must be email:<address> or slack:<id>")
+    if any(character.isspace() for character in address.strip()):
+        raise ValueError("secondary_recipient must be email:<address> or slack:<id>")
+    return f"{prefix.strip().lower()}:{address.strip()}"
+
+
+def _validate_timezone(value: str) -> str:
+    candidate = value.strip()
+    if not candidate:
+        raise ValueError("timezone must not be empty")
+    try:
+        ZoneInfo(candidate)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise ValueError(f"unknown timezone {candidate!r}") from error
+    return candidate
+
+
+class AlertRuleRecipient(BaseModel):
+    channel: AlertChannel
+    address: str = Field(min_length=1)
+
+    @field_validator("address")
+    @classmethod
+    def _strip_address(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("recipient address must not be empty")
+        return stripped
+
+    @field_validator("channel")
+    @classmethod
+    def _supported_channel(cls, value: AlertChannel) -> AlertChannel:
+        if value is AlertChannel.SMS:
+            raise ValueError("sms is not a supported alert channel")
+        return value
+
+
+class AlertRuleCreate(BaseModel):
+    name: str = ""
+    scope: AlertScope
+    scope_id: uuid.UUID
+    min_severity: Severity = Severity.MEDIUM
+    channels: list[AlertChannel] = Field(default_factory=list)
+    quiet_hours: dict[str, Any] | None = None
+    escalation_after: int | None = Field(default=None, ge=0)
+    secondary_recipient: str | None = None
+    enabled: bool = True
+    recipients: list[AlertRuleRecipient] = Field(default_factory=list)
+    digest_severities: list[Severity] = Field(default_factory=list)
+    digest_interval: DigestInterval | None = None
+    timezone: str = "Asia/Kolkata"
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("channels")
+    @classmethod
+    def _channels(cls, value: list[AlertChannel]) -> list[AlertChannel]:
+        return _validate_channels(value)
+
+    @field_validator("quiet_hours")
+    @classmethod
+    def _quiet_hours(cls, value: dict[str, Any] | None) -> dict[str, str] | None:
+        return _validate_quiet_hours(value)
+
+    @field_validator("secondary_recipient")
+    @classmethod
+    def _secondary(cls, value: str | None) -> str | None:
+        return _validate_secondary_recipient(value)
+
+    @field_validator("timezone")
+    @classmethod
+    def _timezone(cls, value: str) -> str:
+        return _validate_timezone(value)
+
+
+class AlertRuleUpdate(BaseModel):
+    name: str | None = None
+    min_severity: Severity | None = None
+    channels: list[AlertChannel] | None = None
+    quiet_hours: dict[str, Any] | None = None
+    escalation_after: int | None = Field(default=None, ge=0)
+    secondary_recipient: str | None = None
+    enabled: bool | None = None
+    recipients: list[AlertRuleRecipient] | None = None
+    digest_severities: list[Severity] | None = None
+    digest_interval: DigestInterval | None = None
+    timezone: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, value: str | None) -> str | None:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("channels")
+    @classmethod
+    def _channels(cls, value: list[AlertChannel] | None) -> list[AlertChannel] | None:
+        return _validate_channels(value) if value is not None else None
+
+    @field_validator("quiet_hours")
+    @classmethod
+    def _quiet_hours(cls, value: dict[str, Any] | None) -> dict[str, str] | None:
+        return _validate_quiet_hours(value)
+
+    @field_validator("secondary_recipient")
+    @classmethod
+    def _secondary(cls, value: str | None) -> str | None:
+        return _validate_secondary_recipient(value)
+
+    @field_validator("timezone")
+    @classmethod
+    def _timezone(cls, value: str | None) -> str | None:
+        return _validate_timezone(value) if value is not None else None
+
+
+class AlertRuleRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    scope: AlertScope
+    scope_id: uuid.UUID | None
+    min_severity: Severity
+    channels: list[str]
+    quiet_hours: dict[str, Any] | None
+    escalation_after: int | None
+    secondary_recipient: str | None
+    name: str
+    enabled: bool
+    recipients: list[AlertRuleRecipient]
+    digest_severities: list[str]
+    digest_interval: DigestInterval | None
+    timezone: str
+    created_by: uuid.UUID | None
+    created_at: datetime

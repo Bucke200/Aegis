@@ -132,6 +132,7 @@ class UserService:
         display_name: str | None = None,
         role: UserRole | None = None,
         is_active: bool | None = None,
+        slack_user_id: str | None = None,
         actor_id: uuid.UUID | None = None,
     ) -> User:
         user = self.get_user(user_id)
@@ -147,6 +148,11 @@ class UserService:
         if is_active is not None and is_active != user.is_active:
             changes["is_active"] = {"from": user.is_active, "to": is_active}
             user.is_active = is_active
+        if slack_user_id is not None:
+            normalized_slack_id = slack_user_id.strip() or None
+            if normalized_slack_id != user.slack_user_id:
+                changes["slack_user_id"] = {"from": user.slack_user_id, "to": normalized_slack_id}
+                user.slack_user_id = normalized_slack_id
         if changes:
             record(
                 self.session,

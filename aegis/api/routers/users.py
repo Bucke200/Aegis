@@ -77,6 +77,7 @@ def update_user(
         display_name=payload.display_name,
         role=payload.role,
         is_active=payload.is_active,
+        slack_user_id=payload.slack_user_id,
         actor_id=actor.id,
     )
     return schemas.UserRead.model_validate(user)
