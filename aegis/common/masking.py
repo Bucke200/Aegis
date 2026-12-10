@@ -45,6 +45,36 @@ def mask_text(text: str) -> str:
     return _DIGIT_RUN.sub(MASK, masked)
 
 
+def _name_occurrences(text: str, name: str, folded: str) -> list[tuple[int, int]]:
+    """Every occurrence of the name in the text, the overlapping ones included.
+
+    The name is wrapped in a lookahead so the search advances one character
+    at a time and an occurrence that starts inside another one is found too.
+    The captured group gives the exact span of the match.
+    """
+
+    if name.casefold() not in folded:
+        return []
+    pattern = re.compile(rf"(?<!\w)(?=({re.escape(name)})(?!\w))", re.IGNORECASE)
+    return [(match.start(1), match.end(1)) for match in pattern.finditer(text)]
+
+
+def _cluster_is_hidden(cluster: list[tuple[int, int, bool]]) -> bool:
+    """Whether a cluster of overlapping names carries a name that is hidden.
+
+    A hidden name that a visible name covers keeps the visible name, while a
+    hidden name that reaches outside every visible name of the cluster hides
+    the whole cluster.
+    """
+
+    hidden_spans = [(start, end) for start, end, is_hidden in cluster if is_hidden]
+    visible_spans = [(start, end) for start, end, is_hidden in cluster if not is_hidden]
+    for start, end in hidden_spans:
+        if not any(visible_start <= start and end <= visible_end for visible_start, visible_end in visible_spans):
+            return True
+    return False
+
+
 def redact_vip_names(
     text: str | None,
     hidden_names: Iterable[str],
@@ -58,26 +88,47 @@ def redact_vip_names(
     name in another case is redacted too.
 
     The names the reader may see are matched in the same pass and kept. The
-    longest name wins at every position, so a hidden name that starts with a
-    visible one cannot eat the name of a VIP the reader may see, and a
-    hidden name that extends a visible one is redacted instead.
+    occurrences are collected first, the overlapping ones included, and the
+    names that overlap are read as one cluster: a hidden name that a visible
+    name covers keeps the visible name, while a hidden name that reaches
+    outside every visible name of its cluster hides the whole cluster. A
+    single substitution would miss a hidden name that starts inside a
+    visible one, because the visible match consumes it.
     """
 
     if not text:
         return text
     hidden = {name.strip() for name in hidden_names if name and name.strip()}
     visible = {name.strip() for name in visible_names if name and name.strip()}
-    names = sorted(hidden | visible, key=len, reverse=True)
-    if not names:
+    if not hidden:
         return text
-    pattern = re.compile(rf"(?<!\w)({'|'.join(re.escape(name) for name in names)})(?!\w)", re.IGNORECASE)
-    hidden_keys = {name.lower() for name in hidden}
+    folded = text.casefold()
+    intervals: list[tuple[int, int, bool]] = []
+    for name in hidden:
+        intervals.extend((start, end, True) for start, end in _name_occurrences(text, name, folded))
+    for name in visible:
+        intervals.extend((start, end, False) for start, end in _name_occurrences(text, name, folded))
+    if not intervals:
+        return text
 
-    def replace(match: re.Match[str]) -> str:
-        name = match.group(1)
-        return REDACTED_VIP if name.lower() in hidden_keys else name
+    intervals.sort()
+    clusters: list[tuple[int, int, list[tuple[int, int, bool]]]] = []
+    for interval in intervals:
+        if clusters and interval[0] < clusters[-1][1]:
+            start, end, members = clusters[-1]
+            members.append(interval)
+            clusters[-1] = (start, max(end, interval[1]), members)
+        else:
+            clusters.append((interval[0], interval[1], [interval]))
 
-    return pattern.sub(replace, text)
+    parts: list[str] = []
+    cursor = 0
+    for start, end, members in clusters:
+        parts.append(text[cursor:start])
+        parts.append(REDACTED_VIP if _cluster_is_hidden(members) else text[start:end])
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def scoped_vip_names(session: Session, allowed_vip_ids: set[uuid.UUID] | None) -> tuple[list[str], list[str]]:

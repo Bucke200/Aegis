@@ -137,3 +137,34 @@ def test_redact_vip_names_redacts_a_hidden_name_that_extends_a_visible_one() -> 
     assert redacted is not None
     assert "Ram Kumar" not in redacted
     assert "Ram" in redacted
+
+
+def test_redact_vip_names_hides_a_name_that_overlaps_a_visible_one() -> None:
+    redacted = redact_vip_names("Ann Lee Park", ["Lee Park"], ["Ann Lee"])
+
+    assert redacted is not None
+    assert "Lee Park" not in redacted
+    assert redacted != "Ann Lee Park"
+
+
+def test_redact_vip_names_hides_a_name_that_overlaps_a_visible_surname() -> None:
+    redacted = redact_vip_names("Asha Rao Kumar mentions VIP Asha Rao", ["Rao Kumar"], ["Asha Rao"])
+
+    assert redacted is not None
+    assert "Rao Kumar" not in redacted
+    assert "Asha Rao" in redacted
+
+
+def test_redact_vip_names_keeps_a_hidden_name_inside_a_visible_one() -> None:
+    redacted = redact_vip_names("Ram Kumar Singh", ["Kumar"], ["Ram Kumar Singh"])
+
+    assert redacted == "Ram Kumar Singh"
+
+
+def test_redact_vip_names_hides_a_disjoint_name_and_keeps_the_visible_case() -> None:
+    redacted = redact_vip_names("ALPHA and Beta", ["Beta"], ["Alpha"])
+
+    assert redacted is not None
+    assert "ALPHA" in redacted
+    assert "Beta" not in redacted
+    assert redacted == "ALPHA and [other VIP]"
