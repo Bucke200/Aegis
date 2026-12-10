@@ -11,12 +11,21 @@ from aegis.common.masking import mask_text
     ("text", "secret"),
     [
         ("contact victim@example.test for details", "victim@example.test"),
+        ("contact josé@mäil.example for details", "josé@mäil.example"),
         ("call 9876543210 now", "9876543210"),
         ("call 98765 43210 now", "98765 43210"),
         ("call +91 98765-43210 now", "+91 98765-43210"),
+        ("call 987 654 3210 now", "987 654 3210"),
+        ("call 987-654-3210 now", "987-654-3210"),
+        ("call 987.654.3210 now", "987.654.3210"),
+        ("call +91 987 654 3210 now", "+91 987 654 3210"),
+        ("call +1 (555) 123-4567 now", "+1 (555) 123-4567"),
+        ("call (555) 123-4567 now", "(555) 123-4567"),
         ("aadhaar 1234 5678 9012 recorded", "1234 5678 9012"),
         ("aadhaar 123456789012 recorded", "123456789012"),
         ("pan ABCDE1234F on file", "ABCDE1234F"),
+        ("pan abcde1234f on file", "abcde1234f"),
+        ("pan AbCdE1234F on file", "AbCdE1234F"),
         ("reference 1234567 in note", "1234567"),
         ("account 555123456789 closed", "555123456789"),
     ],
@@ -33,6 +42,9 @@ def test_mask_text_masks_sensitive_values(text: str, secret: str) -> None:
     [
         "a short run 12345 in the note",
         "the year 2026 in office",
+        "age 25-30 years",
+        "a short separated run 123 456 here",
+        "risk 0.81 in the note",
         "the word PANCAKE has no digits",
         "a pan-like token ABCDE1234 without a suffix",
         "an incomplete mail a@b here",
@@ -42,6 +54,10 @@ def test_mask_text_masks_sensitive_values(text: str, secret: str) -> None:
 )
 def test_mask_text_leaves_benign_text_unchanged(text: str) -> None:
     assert mask_text(text) == text
+
+
+def test_mask_text_over_masks_date_like_digit_runs() -> None:
+    assert mask_text("on 2026-10-13 we met") == "on [masked] we met"
 
 
 def test_mask_text_preserves_surrounding_text() -> None:

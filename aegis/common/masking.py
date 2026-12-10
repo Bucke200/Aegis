@@ -6,14 +6,17 @@ import re
 
 MASK = "[masked]"
 
-_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]{2,}")
 _AADHAAR_GROUPED = re.compile(r"(?<!\d)\d{4}[\s\-]\d{4}[\s\-]\d{4}(?!\d)")
 _AADHAAR_PLAIN = re.compile(r"(?<!\d)\d{12}(?!\d)")
-_PAN = re.compile(r"(?<![A-Za-z0-9])[A-Z]{5}\d{4}[A-Z](?![A-Za-z0-9])")
-_PHONE_INTERNATIONAL = re.compile(r"(?<!\d)\+\d{1,3}[\s\-]?(?:[6-9]\d{4}[\s\-]?\d{5}|\d{6,14})(?!\d)")
-_PHONE_GROUPED = re.compile(r"(?<!\d)[6-9]\d{4}[\s\-]\d{5}(?!\d)")
-_PHONE_PLAIN = re.compile(r"(?<!\d)[6-9]\d{9}(?!\d)")
+_PAN = re.compile(r"(?<![A-Za-z0-9])[A-Z]{5}\d{4}[A-Z](?![A-Za-z0-9])", re.IGNORECASE)
+_PHONE_GENERIC = re.compile(r"(?<![\d+])\+?\(?\d[\d \t.\-()]*\d(?!\d)")
 _DIGIT_RUN = re.compile(r"(?<!\d)\d{6,}(?!\d)")
+
+
+def _mask_phone_match(match: re.Match[str]) -> str:
+    digits = sum(character.isdigit() for character in match.group(0))
+    return MASK if 7 <= digits <= 15 else match.group(0)
 
 
 def mask_text(text: str) -> str:
@@ -23,7 +26,5 @@ def mask_text(text: str) -> str:
     masked = _AADHAAR_GROUPED.sub(MASK, masked)
     masked = _AADHAAR_PLAIN.sub(MASK, masked)
     masked = _PAN.sub(MASK, masked)
-    masked = _PHONE_INTERNATIONAL.sub(MASK, masked)
-    masked = _PHONE_GROUPED.sub(MASK, masked)
-    masked = _PHONE_PLAIN.sub(MASK, masked)
+    masked = _PHONE_GENERIC.sub(_mask_phone_match, masked)
     return _DIGIT_RUN.sub(MASK, masked)
