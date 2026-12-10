@@ -1,0 +1,2 @@
+sample = "Fictional sample code mentioning Mira Sen"
+print(sample)

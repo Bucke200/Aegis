@@ -56,6 +56,7 @@ EXPECTED_TABLES = {
     "scoring_configs",
     "sensitive_fingerprints",
     "source_health",
+    "submissions",
     "source_removal_checks",
     "suppression_rules",
     "user_vip_scopes",

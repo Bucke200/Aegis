@@ -223,11 +223,12 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - _Requirements: 14.1, 14.2, 14.5_
 
 - [ ] 12. First real sources
-- [ ] 12.1 Build manual URL submission
+- [x] 12.1 Build manual URL submission
   - Implement SSRF-safe fetching (DNS resolution check, redirect re-check, scheme allowlist); use platform extractors where possible; otherwise fall back to screenshot capture plus analyst-entered text
   - Route submissions through the normal pipeline at high priority
   - Accept profile URLs as well as post URLs; a profile submission creates or updates the account (`discovered_via = manual_profile`) and queues it for impersonation scoring
   - Tests: SSRF suite (private IPs, DNS rebinding, redirects to internal hosts)
+  - Done per D-09: where no extractor works the analyst enters the text and the item is created from it; the screenshot is taken by the normal evidence path once the item becomes an incident, not before. Profile submissions create or update the `manual_profile` account for WP-25 scoring.
   - _Requirements: 2.5, 2.6_
 
 - [ ] 12.2 Build the Telegram collector

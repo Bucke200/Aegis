@@ -96,7 +96,7 @@ def test_schema_objects_exist(pg_engine: Engine) -> None:
                 "WHERE table_schema = 'public' AND table_name <> 'alembic_version'"
             )
         ).scalar_one()
-        assert table_count == 46
+        assert table_count == 47
 
         table_names = {
             row[0]

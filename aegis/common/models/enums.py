@@ -268,3 +268,17 @@ class UserRole(StrEnum):
     LEAD = "lead"
     ANALYST = "analyst"
     VIEWER = "viewer"
+
+
+class SubmissionKind(StrEnum):
+    POST = "post"
+    PROFILE = "profile"
+    UNKNOWN = "unknown"
+
+
+class SubmissionStatus(StrEnum):
+    QUEUED = "queued"
+    FETCHED = "fetched"
+    PUBLISHED = "published"
+    NEEDS_TEXT = "needs_text"
+    FAILED = "failed"

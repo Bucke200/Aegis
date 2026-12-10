@@ -29,4 +29,9 @@ JOBS: tuple[Job, ...] = (
         schedule=Every(300),
         target="aegis.collectors.staleness.mark_stale_sources",
     ),
+    Job(
+        name="submissions.expire_stuck",
+        schedule=Every(60),
+        target="aegis.collectors.manual.jobs.expire_stuck",
+    ),
 )
