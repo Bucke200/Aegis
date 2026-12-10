@@ -1,0 +1,507 @@
+"""Alerting scheduler job tests (Postgres)."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import Engine, delete, select
+from sqlalchemy.orm import Session
+
+from aegis.alerting.ack import acknowledge_alert
+from aegis.alerting.jobs import digest_boundary_before, escalate_alerts, send_daily_digests, send_hourly_digests
+from aegis.common.jobs import JOBS
+from aegis.common.models.enums import (
+    AlertChannel,
+    AlertDeliveryKind,
+    AlertKind,
+    AlertScope,
+    DigestInterval,
+    Severity,
+    UserRole,
+)
+from aegis.common.models.ops import Alert, AlertDelivery, AlertRule, AuditLog, User, UserVipScope
+from aegis.common.models.reference import VIP
+from aegis.common.scheduler import Every
+
+DB_REQUIRED = pytest.mark.skipif(
+    not os.environ.get("AEGIS_TEST_DATABASE_URL"),
+    reason="AEGIS_TEST_DATABASE_URL is not set",
+)
+
+BASE = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+
+
+class Fixture:
+    def __init__(self, engine: Engine) -> None:
+        self.engine = engine
+        self.vip_ids: list[uuid.UUID] = []
+        self.user_ids: list[uuid.UUID] = []
+        self.rule_ids: list[uuid.UUID] = []
+        self.alert_ids: list[uuid.UUID] = []
+        self.recipients: list[str] = []
+
+    def cleanup(self) -> None:
+        with Session(self.engine) as session:
+            session.rollback()
+            if self.recipients:
+                session.execute(delete(AlertDelivery).where(AlertDelivery.recipient.in_(self.recipients)))
+            if self.alert_ids:
+                audits = list(
+                    session.execute(
+                        select(AuditLog.id).where(AuditLog.target.in_([str(value) for value in self.alert_ids]))
+                    ).scalars()
+                )
+                if audits:
+                    session.execute(delete(AuditLog).where(AuditLog.id.in_(audits)))
+                session.execute(delete(Alert).where(Alert.id.in_(self.alert_ids)))
+            if self.rule_ids:
+                session.execute(delete(Alert).where(Alert.rule_id.in_(self.rule_ids)))
+                session.execute(delete(AlertRule).where(AlertRule.id.in_(self.rule_ids)))
+            if self.user_ids:
+                session.execute(delete(UserVipScope).where(UserVipScope.user_id.in_(self.user_ids)))
+                session.execute(delete(User).where(User.id.in_(self.user_ids)))
+            if self.vip_ids:
+                session.execute(delete(Alert).where(Alert.vip_id.in_(self.vip_ids)))
+                session.execute(delete(UserVipScope).where(UserVipScope.vip_id.in_(self.vip_ids)))
+                session.execute(delete(VIP).where(VIP.id.in_(self.vip_ids)))
+            session.commit()
+
+    def make_vip(self, session: Session) -> VIP:
+        vip = VIP(name=f"Jobs VIP {uuid.uuid4().hex[:8]}")
+        session.add(vip)
+        session.flush()
+        self.vip_ids.append(vip.id)
+        return vip
+
+    def make_rule(
+        self,
+        session: Session,
+        vip_id: uuid.UUID,
+        *,
+        escalation_after: int | None = None,
+        secondary: str | None = None,
+        interval: DigestInterval | None = DigestInterval.HOURLY,
+        timezone_name: str = "UTC",
+        recipients: list[dict] | None = None,
+        enabled: bool = True,
+    ) -> AlertRule:
+        rule = AlertRule(
+            scope=AlertScope.VIP,
+            scope_id=vip_id,
+            min_severity=Severity.LOW,
+            enabled=enabled,
+            escalation_after=escalation_after,
+            secondary_recipient=secondary,
+            digest_interval=interval,
+            timezone=timezone_name,
+            recipients=recipients or [],
+        )
+        session.add(rule)
+        session.flush()
+        self.rule_ids.append(rule.id)
+        return rule
+
+    def make_alert(
+        self,
+        session: Session,
+        *,
+        rule_id: uuid.UUID | None,
+        vip_id: uuid.UUID | None = None,
+        kind: AlertKind = AlertKind.IMMEDIATE,
+        severity: Severity = Severity.CRITICAL,
+        created_at: datetime = BASE,
+        incident_ids: list[uuid.UUID] | None = None,
+    ) -> Alert:
+        alert = Alert(
+            rule_id=rule_id,
+            incident_ids=incident_ids if incident_ids is not None else [uuid.uuid4()],
+            group_key=f"test-jobs-{uuid.uuid4().hex}",
+            vip_id=vip_id,
+            severity=severity,
+            threat_type="violent_threat",
+            kind=kind,
+            created_at=created_at,
+        )
+        session.add(alert)
+        session.flush()
+        self.alert_ids.append(alert.id)
+        return alert
+
+
+def _deliveries_for_recipient(engine: Engine, recipient: str) -> list[AlertDelivery]:
+    with Session(engine) as session:
+        rows = list(
+            session.execute(
+                select(AlertDelivery).where(AlertDelivery.recipient == recipient).order_by(AlertDelivery.id)
+            ).scalars()
+        )
+        for row in rows:
+            session.expunge(row)
+        return rows
+
+
+def _load_alert(engine: Engine, alert_id: uuid.UUID) -> Alert:
+    with Session(engine) as session:
+        row = session.get(Alert, alert_id)
+        assert row is not None
+        session.expunge(row)
+        return row
+
+
+def test_registry_contains_alerting_jobs() -> None:
+    by_name = {job.name: job for job in JOBS}
+    assert by_name["alerting.escalate"].target == "aegis.alerting.jobs.escalate_alerts"
+    assert by_name["alerting.digest_hourly"].target == "aegis.alerting.jobs.send_hourly_digests"
+    assert by_name["alerting.digest_daily"].target == "aegis.alerting.jobs.send_daily_digests"
+    for name in ("alerting.escalate", "alerting.digest_hourly", "alerting.digest_daily"):
+        schedule = by_name[name].schedule
+        assert isinstance(schedule, Every)
+        assert schedule.seconds == 60
+
+
+def test_digest_boundary_timezone_edges() -> None:
+    kolkata_now = datetime(2026, 12, 11, 3, 35, tzinfo=UTC)
+    assert digest_boundary_before(kolkata_now, "Asia/Kolkata", DigestInterval.DAILY) == datetime(
+        2026, 12, 11, 3, 30, tzinfo=UTC
+    )
+    assert digest_boundary_before(kolkata_now, "Asia/Kolkata", DigestInterval.HOURLY) == kolkata_now
+    before = datetime(2026, 12, 11, 3, 34, tzinfo=UTC)
+    assert digest_boundary_before(before, "Asia/Kolkata", DigestInterval.HOURLY) == datetime(
+        2026, 12, 11, 2, 35, tzinfo=UTC
+    )
+    assert digest_boundary_before(BASE, "UTC", DigestInterval.HOURLY) == BASE.replace(minute=5) - timedelta(hours=1)
+    assert digest_boundary_before(BASE.replace(hour=8, minute=59), "UTC", DigestInterval.DAILY) == datetime(
+        2026, 12, 10, 9, 0, tzinfo=UTC
+    )
+
+
+@DB_REQUIRED
+def test_escalation_fires_exactly_once(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    secondary = f"secondary-{uuid.uuid4().hex[:8]}@example.test"
+    fixture.recipients.append(secondary)
+    try:
+        with Session(pg_engine) as session:
+            vip = fixture.make_vip(session)
+            rule = fixture.make_rule(session, vip.id, escalation_after=10, secondary=f"email:{secondary}")
+            alert = fixture.make_alert(
+                session,
+                rule_id=rule.id,
+                vip_id=vip.id,
+                created_at=BASE - timedelta(minutes=11),
+            )
+            session.add(
+                AlertDelivery(
+                    alert_id=alert.id,
+                    channel=AlertChannel.EMAIL,
+                    recipient="team@example.test",
+                    kind=AlertDeliveryKind.INITIAL,
+                    rendered={"title": "stored critical", "alert_id": str(alert.id)},
+                )
+            )
+            session.commit()
+            alert_id = alert.id
+
+        with Session(pg_engine) as session:
+            assert escalate_alerts(session, now=BASE) == 1
+            session.commit()
+            assert escalate_alerts(session, now=BASE + timedelta(minutes=5)) == 0
+            session.commit()
+
+        assert _load_alert(pg_engine, alert_id).escalated_at == BASE
+        deliveries = _deliveries_for_recipient(pg_engine, secondary)
+        assert len(deliveries) == 1
+        assert deliveries[0].kind is AlertDeliveryKind.ESCALATION
+        assert deliveries[0].alert_id == alert_id
+        assert deliveries[0].channel is AlertChannel.EMAIL
+        assert deliveries[0].rendered == {"title": "stored critical", "alert_id": str(alert_id)}
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_escalation_not_before_due_and_default_minutes(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    secondary = f"secondary-{uuid.uuid4().hex[:8]}@example.test"
+    fixture.recipients.append(secondary)
+    try:
+        with Session(pg_engine) as session:
+            vip = fixture.make_vip(session)
+            rule = fixture.make_rule(session, vip.id, escalation_after=None, secondary=f"email:{secondary}")
+            fixture.make_alert(session, rule_id=rule.id, vip_id=vip.id, created_at=BASE - timedelta(minutes=2))
+            rule10 = fixture.make_rule(session, vip.id, escalation_after=10, secondary=f"email:{secondary}")
+            fixture.make_alert(session, rule_id=rule10.id, vip_id=vip.id, created_at=BASE - timedelta(minutes=2))
+            session.commit()
+
+        with Session(pg_engine) as session:
+            assert escalate_alerts(session, now=BASE, default_minutes=1) == 1
+            session.commit()
+        assert len(_deliveries_for_recipient(pg_engine, secondary)) == 1
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_acknowledgement_stops_escalation(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    secondary = f"secondary-{uuid.uuid4().hex[:8]}@example.test"
+    fixture.recipients.append(secondary)
+    try:
+        with Session(pg_engine) as session:
+            vip = fixture.make_vip(session)
+            user = User(
+                email=f"acker-{uuid.uuid4().hex[:8]}@example.test",
+                password_hash="x",
+                role=UserRole.ANALYST,
+                slack_user_id="U_ACKER",
+            )
+            session.add(user)
+            session.flush()
+            fixture.user_ids.append(user.id)
+            rule = fixture.make_rule(session, vip.id, escalation_after=1, secondary=f"email:{secondary}")
+            api_alert = fixture.make_alert(
+                session, rule_id=rule.id, vip_id=vip.id, created_at=BASE - timedelta(minutes=5)
+            )
+            slack_alert = fixture.make_alert(
+                session, rule_id=rule.id, vip_id=vip.id, created_at=BASE - timedelta(minutes=5)
+            )
+            session.commit()
+            acknowledge_alert(session, api_alert.id, user.id, source="api")
+            acknowledge_alert(session, slack_alert.id, user.id, source="slack", slack_user_id="U_ACKER")
+            session.commit()
+
+        with Session(pg_engine) as session:
+            assert escalate_alerts(session, now=BASE) == 0
+            session.commit()
+        assert _deliveries_for_recipient(pg_engine, secondary) == []
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_escalation_slack_secondary_and_ignores_non_critical(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    fixture.recipients.append("U_SECONDARY")
+    try:
+        with Session(pg_engine) as session:
+            vip = fixture.make_vip(session)
+            rule = fixture.make_rule(session, vip.id, escalation_after=1, secondary="slack:U_SECONDARY")
+            fixture.make_alert(session, rule_id=rule.id, vip_id=vip.id, created_at=BASE - timedelta(minutes=5))
+            fixture.make_alert(
+                session,
+                rule_id=rule.id,
+                vip_id=vip.id,
+                severity=Severity.HIGH,
+                created_at=BASE - timedelta(minutes=5),
+            )
+            fixture.make_alert(
+                session,
+                rule_id=rule.id,
+                vip_id=vip.id,
+                kind=AlertKind.DIGEST,
+                created_at=BASE - timedelta(minutes=5),
+            )
+            session.commit()
+
+        with Session(pg_engine) as session:
+            assert escalate_alerts(session, now=BASE) == 1
+            session.commit()
+        deliveries = _deliveries_for_recipient(pg_engine, "U_SECONDARY")
+        assert len(deliveries) == 1
+        assert deliveries[0].channel is AlertChannel.SLACK
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_hourly_digest_bundles_per_recipient_and_waits_for_next_period(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    email_recipient = f"digest-{uuid.uuid4().hex[:8]}@example.test"
+    fixture.recipients.extend([email_recipient, "C_DIGEST"])
+    try:
+        with Session(pg_engine) as session:
+            vip = fixture.make_vip(session)
+            rule = fixture.make_rule(
+                session,
+                vip.id,
+                interval=DigestInterval.HOURLY,
+                recipients=[
+                    {"channel": "email", "address": email_recipient},
+                    {"channel": "slack", "address": "C_DIGEST"},
+                ],
+            )
+            first = fixture.make_alert(
+                session,
+                rule_id=rule.id,
+                vip_id=vip.id,
+                kind=AlertKind.DIGEST,
+                severity=Severity.HIGH,
+                created_at=BASE.replace(minute=3),
+            )
+            second = fixture.make_alert(
+                session,
+                rule_id=rule.id,
+                vip_id=vip.id,
+                kind=AlertKind.DIGEST,
+                severity=Severity.MEDIUM,
+                created_at=BASE.replace(minute=4),
+            )
+            fresh = fixture.make_alert(
+                session,
+                rule_id=rule.id,
+                vip_id=vip.id,
+                kind=AlertKind.DIGEST,
+                severity=Severity.HIGH,
+                created_at=BASE.replace(minute=5, second=30),
+            )
+            session.commit()
+            alert_ids = [first.id, second.id]
+            fresh_id = fresh.id
+            rule_id = rule.id
+
+        run_time = BASE.replace(minute=6)
+        with Session(pg_engine) as session:
+            assert send_hourly_digests(session, now=run_time) == 2
+            session.commit()
+
+        for recipient in (email_recipient, "C_DIGEST"):
+            deliveries = _deliveries_for_recipient(pg_engine, recipient)
+            assert len(deliveries) == 1
+            delivery = deliveries[0]
+            assert delivery.alert_id is None
+            assert delivery.kind is AlertDeliveryKind.DIGEST
+            assert delivery.rendered is not None
+            assert delivery.rendered["alert_ids"] == [str(value) for value in alert_ids]
+            assert delivery.rendered["count"] == 2
+            assert len(delivery.rendered["alerts"]) == 2
+        assert _load_alert(pg_engine, alert_ids[0]).digest_sent_at == run_time
+        assert _load_alert(pg_engine, alert_ids[1]).digest_sent_at == run_time
+        assert _load_alert(pg_engine, fresh_id).digest_sent_at is None
+
+        with Session(pg_engine) as session:
+            assert send_hourly_digests(session, now=run_time + timedelta(minutes=10)) == 0
+            session.commit()
+            assert send_hourly_digests(session, now=BASE.replace(hour=13, minute=6)) == 2
+            session.commit()
+        assert _load_alert(pg_engine, fresh_id).digest_sent_at is not None
+        fresh_deliveries = _deliveries_for_recipient(pg_engine, email_recipient)
+        assert len(fresh_deliveries) == 2
+        assert fresh_deliveries[1].rendered["alert_ids"] == [str(fresh_id)]
+        assert rule_id is not None
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_daily_digest_kolkata_boundary(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    recipient = f"daily-{uuid.uuid4().hex[:8]}@example.test"
+    fixture.recipients.append(recipient)
+    try:
+        with Session(pg_engine) as session:
+            vip = fixture.make_vip(session)
+            rule = fixture.make_rule(
+                session,
+                vip.id,
+                interval=DigestInterval.DAILY,
+                timezone_name="Asia/Kolkata",
+                recipients=[{"channel": "email", "address": recipient}],
+            )
+            early = fixture.make_alert(
+                session,
+                rule_id=rule.id,
+                vip_id=vip.id,
+                kind=AlertKind.DIGEST,
+                severity=Severity.HIGH,
+                created_at=datetime(2026, 12, 11, 3, 0, tzinfo=UTC),
+            )
+            later = fixture.make_alert(
+                session,
+                rule_id=rule.id,
+                vip_id=vip.id,
+                kind=AlertKind.DIGEST,
+                severity=Severity.HIGH,
+                created_at=datetime(2026, 12, 11, 3, 40, tzinfo=UTC),
+            )
+            session.commit()
+            early_id = early.id
+            later_id = later.id
+
+        run_time = datetime(2026, 12, 11, 3, 35, tzinfo=UTC)
+        with Session(pg_engine) as session:
+            assert send_daily_digests(session, now=run_time) == 1
+            session.commit()
+        deliveries = _deliveries_for_recipient(pg_engine, recipient)
+        assert len(deliveries) == 1
+        assert deliveries[0].rendered["alert_ids"] == [str(early_id)]
+        assert _load_alert(pg_engine, early_id).digest_sent_at == run_time
+        assert _load_alert(pg_engine, later_id).digest_sent_at is None
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_digest_null_interval_hourly_and_disabled_rule_bundles(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    recipient = f"nullint-{uuid.uuid4().hex[:8]}@example.test"
+    fixture.recipients.append(recipient)
+    try:
+        with Session(pg_engine) as session:
+            vip = fixture.make_vip(session)
+            rule = fixture.make_rule(
+                session,
+                vip.id,
+                interval=None,
+                enabled=False,
+                recipients=[{"channel": "email", "address": recipient}],
+            )
+            alert = fixture.make_alert(
+                session,
+                rule_id=rule.id,
+                vip_id=vip.id,
+                kind=AlertKind.DIGEST,
+                severity=Severity.MEDIUM,
+                created_at=BASE.replace(minute=3),
+            )
+            session.commit()
+            alert_id = alert.id
+
+        with Session(pg_engine) as session:
+            assert send_daily_digests(session, now=BASE.replace(minute=6)) == 0
+            session.commit()
+            assert _load_alert(pg_engine, alert_id).digest_sent_at is None
+            assert send_hourly_digests(session, now=BASE.replace(minute=6)) == 1
+            session.commit()
+        assert _load_alert(pg_engine, alert_id).digest_sent_at is not None
+        assert len(_deliveries_for_recipient(pg_engine, recipient)) == 1
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_deleted_rule_digest_closes_without_delivery(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            alert = fixture.make_alert(
+                session,
+                rule_id=None,
+                kind=AlertKind.DIGEST,
+                severity=Severity.HIGH,
+                created_at=BASE.replace(minute=3),
+            )
+            session.commit()
+            alert_id = alert.id
+
+        with Session(pg_engine) as session:
+            assert send_hourly_digests(session, now=BASE.replace(minute=6)) == 0
+            session.commit()
+        assert _load_alert(pg_engine, alert_id).digest_sent_at == BASE.replace(minute=6)
+        with Session(pg_engine) as session:
+            count = session.execute(select(AlertDelivery).where(AlertDelivery.alert_id == alert_id)).scalars().all()
+        assert count == []
+    finally:
+        fixture.cleanup()

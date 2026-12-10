@@ -34,4 +34,19 @@ JOBS: tuple[Job, ...] = (
         schedule=Every(60),
         target="aegis.collectors.manual.jobs.expire_stuck",
     ),
+    Job(
+        name="alerting.escalate",
+        schedule=Every(60),
+        target="aegis.alerting.jobs.escalate_alerts",
+    ),
+    Job(
+        name="alerting.digest_hourly",
+        schedule=Every(60),
+        target="aegis.alerting.jobs.send_hourly_digests",
+    ),
+    Job(
+        name="alerting.digest_daily",
+        schedule=Every(60),
+        target="aegis.alerting.jobs.send_daily_digests",
+    ),
 )
