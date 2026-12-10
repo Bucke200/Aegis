@@ -13,8 +13,10 @@ from aegis.collectors.manual.extract import GenericExtractor, parse_generic_html
 from aegis.collectors.manual.github import GithubExtractor, parse_github_gist_payload, parse_github_user_payload
 from aegis.collectors.manual.telegram import TelegramExtractor, parse_telegram_post_html, parse_telegram_profile_html
 from aegis.collectors.manual.urls import (
+    canonical_host,
     dedup_key_for,
     detect_kind,
+    host_of,
     is_blocked_host,
     normalize_url,
     platform_item_id,
@@ -160,6 +162,44 @@ def test_blocked_hosts_include_subdomains() -> None:
     assert is_blocked_host("m.facebook.com")
     assert not is_blocked_host("example.test")
     assert not is_blocked_host("notx.com")
+
+
+@pytest.mark.parametrize(
+    ("url", "canonical"),
+    [
+        ("https://x。com/articles/one", "https://x.com/articles/one"),
+        ("https://x.com。/articles/one", "https://x.com/articles/one"),
+        ("https://X。COM/articles/one", "https://x.com/articles/one"),
+        ("https://t．me/fictionalchannel/42", "https://t.me/fictionalchannel/42"),
+        ("https://github｡com/fictional-dev", "https://github.com/fictional-dev"),
+        ("https://t․me/fictionalchannel/42", "https://t.me/fictionalchannel/42"),
+    ],
+)
+def test_unicode_dot_hosts_canonicalise(url: str, canonical: str) -> None:
+    assert normalize_url(url) == canonical
+    assert host_of(url) == host_of(canonical)
+    assert canonical_host(host_of(url)) == host_of(canonical)
+
+
+def test_unicode_dot_hosts_share_blocked_and_platform_semantics() -> None:
+    assert is_blocked_host(host_of("https://x。com/articles/one"))
+    assert is_blocked_host(host_of("https://x.com。/articles/one"))
+    assert detect_kind(normalize_url("https://t。me/fictionalchannel/42")) is SubmissionKind.POST
+    assert profile_handle(normalize_url("https://t。me/fictionalchannel")) == "fictionalchannel"
+    assert detect_kind(normalize_url("https://github。com/fictional-dev")) is SubmissionKind.PROFILE
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://x%2ecom/someuser/status/123",
+        "https://example%2etest/articles/one",
+        "https://example.test%00/articles/one",
+    ],
+)
+def test_validate_static_rejects_percent_encoded_hosts(url: str) -> None:
+    with pytest.raises(ValueError, match="URL is not allowed"):
+        validate_static_url(url, Settings())
 
 
 def test_generic_extractor_fixture() -> None:

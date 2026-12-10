@@ -1221,6 +1221,107 @@ def test_pipeline_turns_manual_threat_into_incident_at_high_priority(
 
 
 @DB_REQUIRED
+def test_unicode_dot_blocked_host_needs_text_without_fetch(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    response = client.post(
+        "/submissions",
+        json={"url": "https://x。com/someuser/status/123"},
+        headers=_auth(context, "analyst"),
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["normalized_url"] == "https://x.com/someuser/status/123"
+    row = _row(pg_engine, uuid.UUID(body["id"]))
+    assert row.status is SubmissionStatus.NEEDS_TEXT
+    assert harness.fetcher.calls == []
+    assert harness.producer.attempts == 0
+
+
+@DB_REQUIRED
+def test_trailing_unicode_dot_host_matches_plain_host(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    response = client.post(
+        "/submissions",
+        json={"url": "https://x.com。/someuser/status/123"},
+        headers=_auth(context, "analyst"),
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["normalized_url"] == "https://x.com/someuser/status/123"
+    assert body["item_dedup_key"] == dedup_key_for("https://x.com/someuser/status/123")
+    row = _row(pg_engine, uuid.UUID(body["id"]))
+    assert row.status is SubmissionStatus.NEEDS_TEXT
+    assert harness.fetcher.calls == []
+
+
+@DB_REQUIRED
+def test_unicode_dot_telegram_host_routes_to_telegram_extractor(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    embed_url = "https://t.me/fictionalchannel/42?embed=1"
+    harness.fetcher.responses[embed_url] = _result(embed_url, (FIXTURES / "telegram-post.html").read_bytes())
+
+    response = client.post(
+        "/submissions",
+        json={"url": "https://t。me/fictionalchannel/42"},
+        headers=_auth(context, "analyst"),
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["normalized_url"] == "https://t.me/fictionalchannel/42"
+    row = _row(pg_engine, uuid.UUID(body["id"]))
+    assert row.status is SubmissionStatus.PUBLISHED
+    assert row.extractor == "telegram"
+    assert harness.fetcher.calls == [embed_url]
+
+
+@DB_REQUIRED
+def test_unicode_dot_github_host_routes_to_github_extractor(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    raw_url = "https://raw.githubusercontent.com/fictional-dev/sample-repo/main/sample.txt"
+    harness.fetcher.responses[raw_url] = _result(
+        raw_url, (FIXTURES / "github-code.txt").read_bytes(), content_type="text/plain"
+    )
+
+    response = client.post(
+        "/submissions",
+        json={"url": "https://github。com/fictional-dev/sample-repo/blob/main/sample.txt"},
+        headers=_auth(context, "analyst"),
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["normalized_url"] == "https://github.com/fictional-dev/sample-repo/blob/main/sample.txt"
+    row = _row(pg_engine, uuid.UUID(body["id"]))
+    assert row.status is SubmissionStatus.PUBLISHED
+    assert row.extractor == "github"
+    assert harness.fetcher.calls == [raw_url]
+
+
+@DB_REQUIRED
+def test_percent_encoded_host_is_rejected_without_fetch(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    response = client.post(
+        "/submissions",
+        json={"url": "https://x%2ecom/someuser/status/123"},
+        headers=_auth(context, "analyst"),
+    )
+    assert response.status_code == 422, response.text
+    assert response.json() == {"detail": "URL is not allowed"}
+    assert harness.fetcher.calls == []
+    assert harness.producer.attempts == 0
+    with Session(pg_engine) as session:
+        row = session.execute(
+            select(Submission).where(Submission.submitted_by == context["user_ids"]["analyst"])
+        ).scalar_one()
+        assert row.status is SubmissionStatus.FAILED
+        assert row.error == "URL is not allowed"
+
+
+@DB_REQUIRED
 def test_expire_stuck_job_fails_only_stale_queued_and_fetched(
     context: dict[str, Any], harness: SimpleNamespace, pg_engine
 ) -> None:

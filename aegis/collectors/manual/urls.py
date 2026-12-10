@@ -56,8 +56,19 @@ _GITHUB_RESERVED = frozenset(
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _INVALID_URL = "invalid URL"
 _NOT_ALLOWED = "URL is not allowed"
-_UNICODE_DOTS = {0x3002: ".", 0xFF0E: ".", 0xFF61: "."}
+_UNICODE_DOTS = str.maketrans({0x2024: ".", 0x3002: ".", 0xFF0E: ".", 0xFF61: "."})
 _log = get_logger(__name__)
+
+
+def canonical_host(host: str) -> str:
+    """Return the one canonical form of a hostname.
+
+    Unicode dot separators (U+2024, U+3002, U+FF0E, U+FF61) become ASCII
+    dots and trailing dots are dropped, so ``x。com`` and ``x.com.``
+    name the same host as ``x.com``.
+    """
+
+    return host.translate(_UNICODE_DOTS).lower().rstrip(".")
 
 
 def normalize_url(url: str) -> str:
@@ -75,7 +86,7 @@ def normalize_url(url: str) -> str:
     if not host:
         raise ValueError(_INVALID_URL)
     scheme = split.scheme.lower()
-    host = host.lower().removesuffix(".")
+    host = canonical_host(host)
     netloc = f"[{host}]" if ":" in host else host
     if port is not None and port != _DEFAULT_PORTS.get(scheme):
         netloc = f"{netloc}:{port}"
@@ -90,10 +101,10 @@ def normalize_url(url: str) -> str:
 
 
 def host_of(url: str) -> str:
-    """Return the lowercased host of ``url``, or an empty string."""
+    """Return the canonical host of ``url``, or an empty string."""
 
     try:
-        return (urlsplit(url).hostname or "").lower().removesuffix(".")
+        return canonical_host(urlsplit(url).hostname or "")
     except ValueError:
         return ""
 
@@ -110,7 +121,7 @@ def path_segments(url: str) -> tuple[str, ...]:
 def is_blocked_host(host: str) -> bool:
     """Return whether ``host`` is a terms-blocked host that is never fetched."""
 
-    lowered = host.lower().removesuffix(".")
+    lowered = canonical_host(host)
     return any(lowered == blocked or lowered.endswith(f".{blocked}") for blocked in BLOCKED_HOSTS)
 
 
@@ -243,6 +254,8 @@ def validate_static_url(url: str, settings: Settings | None = None) -> None:
         raise ValueError(_NOT_ALLOWED) from exc
     if split.scheme.lower() not in _DEFAULT_PORTS or not host or "@" in split.netloc:
         raise ValueError(_NOT_ALLOWED)
+    if "%" in host:
+        raise ValueError(_NOT_ALLOWED)
     effective_port = port if port is not None else _DEFAULT_PORTS[split.scheme.lower()]
     try:
         allowed_ports = _parse_ports(resolved.fetch_allowed_ports)
@@ -250,7 +263,7 @@ def validate_static_url(url: str, settings: Settings | None = None) -> None:
         raise ValueError(_NOT_ALLOWED) from exc
     if effective_port not in allowed_ports:
         raise ValueError(_NOT_ALLOWED)
-    lowered = host.translate(_UNICODE_DOTS).lower().rstrip(".")
+    lowered = canonical_host(host)
     if not lowered:
         raise ValueError(_NOT_ALLOWED)
     if lowered == "localhost" or lowered.endswith(".localhost"):
