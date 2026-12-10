@@ -172,15 +172,22 @@ def test_resolve_target_rejects_bad_paths(target: str, error: type[Exception]) -
 
 
 def test_registry_starts_with_the_heartbeat_job() -> None:
+    from aegis.collectors.manual.jobs import expire_stuck
     from aegis.collectors.staleness import mark_stale_sources
     from aegis.common.jobs import JOBS, heartbeat
 
-    assert [job.name for job in JOBS] == ["scheduler.heartbeat", "collectors.staleness"]
+    assert [job.name for job in JOBS] == [
+        "scheduler.heartbeat",
+        "collectors.staleness",
+        "submissions.expire_stuck",
+    ]
     assert JOBS[0].schedule == Every(60.0)
     assert JOBS[0].timeout_seconds > 0
     assert resolve_target(JOBS[0].target) is heartbeat
     assert JOBS[1].schedule == Every(300)
     assert resolve_target(JOBS[1].target) is mark_stale_sources
+    assert JOBS[2].schedule == Every(60)
+    assert resolve_target(JOBS[2].target) is expire_stuck
 
 
 @DB_REQUIRED
