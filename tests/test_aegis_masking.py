@@ -1,0 +1,48 @@
+"""Unit tests for the conservative alert masker (D-07)."""
+
+from __future__ import annotations
+
+import pytest
+
+from aegis.common.masking import mask_text
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ("contact victim@example.test for details", "victim@example.test"),
+        ("call 9876543210 now", "9876543210"),
+        ("call 98765 43210 now", "98765 43210"),
+        ("call +91 98765-43210 now", "+91 98765-43210"),
+        ("aadhaar 1234 5678 9012 recorded", "1234 5678 9012"),
+        ("aadhaar 123456789012 recorded", "123456789012"),
+        ("pan ABCDE1234F on file", "ABCDE1234F"),
+        ("reference 1234567 in note", "1234567"),
+        ("account 555123456789 closed", "555123456789"),
+    ],
+)
+def test_mask_text_masks_sensitive_values(text: str, secret: str) -> None:
+    masked = mask_text(text)
+
+    assert secret not in masked
+    assert "[masked]" in masked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a short run 12345 in the note",
+        "the year 2026 in office",
+        "the word PANCAKE has no digits",
+        "a pan-like token ABCDE1234 without a suffix",
+        "an incomplete mail a@b here",
+        "ordinary text about a protest today",
+        "",
+    ],
+)
+def test_mask_text_leaves_benign_text_unchanged(text: str) -> None:
+    assert mask_text(text) == text
+
+
+def test_mask_text_preserves_surrounding_text() -> None:
+    assert mask_text("reach 9876543210 or victim@example.test") == "reach [masked] or [masked]"
