@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.orm import Session
 
 from aegis.api.main import app
@@ -1705,6 +1705,78 @@ def test_resubmission_of_a_removed_item_links_without_republishing(
             with Session(pg_engine) as session:
                 session.execute(delete(Account).where(Account.id == account_id))
                 session.commit()
+
+
+@DB_REQUIRED
+def test_rate_limit_allows_one_of_two_concurrent_posts(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    analyst_id = context["user_ids"]["analyst"]
+    with Session(pg_engine) as session:
+        for index in range(29):
+            url = f"https://example.test/seed-{suffix}-{index}"
+            session.add(
+                Submission(
+                    url=url,
+                    normalized_url=url,
+                    kind=SubmissionKind.UNKNOWN,
+                    submitted_by=analyst_id,
+                    status=SubmissionStatus.FAILED,
+                    error="fetch failed",
+                )
+            )
+        session.commit()
+
+    start = threading.Barrier(2)
+    at_the_lock = threading.Barrier(2)
+    statuses: list[int] = []
+    guard = threading.Lock()
+
+    def before_cursor_execute(conn, cursor, statement, parameters, context, executemany) -> None:
+        if "pg_advisory_xact_lock" in statement:
+            at_the_lock.wait(timeout=30)
+
+    def post(target: TestClient, index: int) -> None:
+        start.wait(timeout=30)
+        response = target.post(
+            "/submissions",
+            json={"url": f"https://example.test/articles/concurrent-{suffix}-{index}"},
+            headers=_auth(context, "analyst"),
+        )
+        with guard:
+            statuses.append(response.status_code)
+
+    event.listen(pg_engine, "before_cursor_execute", before_cursor_execute)
+    try:
+        with TestClient(app) as first, TestClient(app) as second:
+            threads = [
+                threading.Thread(target=post, args=(first, 0)),
+                threading.Thread(target=post, args=(second, 1)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+    finally:
+        event.remove(pg_engine, "before_cursor_execute", before_cursor_execute)
+
+    assert sorted(statuses) == [202, 429]
+
+    with Session(pg_engine) as session:
+        session.execute(
+            update(Submission)
+            .where(Submission.submitted_by == analyst_id)
+            .values(created_at=datetime.now(UTC) - timedelta(hours=2))
+        )
+        session.commit()
+
+    again = client.post(
+        "/submissions",
+        json={"url": f"https://example.test/articles/after-limit-{suffix}"},
+        headers=_auth(context, "analyst"),
+    )
+    assert again.status_code == 202, again.text
 
 
 @DB_REQUIRED
