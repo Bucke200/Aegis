@@ -23,17 +23,18 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from aegis.alerting.grouping import apply_to_group, group_keys_for_event, lock_group_keys
-from aegis.alerting.render import render_alert
+from aegis.alerting.render import render_alert, render_alert_scoped
 from aegis.alerting.rules import evaluate_rule, load_enabled_rules, matched_vip_ids, recipients_for_rule
+from aegis.api.dependencies import scoped_vip_ids
 from aegis.common.config import get_settings
 from aegis.common.db import session_scope
-from aegis.common.events import IncidentEvent, parse_incident_event
+from aegis.common.events import IncidentChange, IncidentEvent, parse_incident_event
 from aegis.common.logging import configure_logging, get_logger
 from aegis.common.messaging import MessageContext, PermanentMessageError, QueueConsumer, broker_channel
 from aegis.common.models.collected import Item
-from aegis.common.models.enums import AlertKind
+from aegis.common.models.enums import AlertChannel, AlertDeliveryKind, AlertKind
 from aegis.common.models.incidents import Incident
-from aegis.common.models.ops import Alert, ProcessedEvent
+from aegis.common.models.ops import Alert, AlertDelivery, ProcessedEvent, User
 from aegis.common.topology import ALERTING_INCIDENTS_QUEUE, declare_topology
 
 CONSUMER_NAME = "alerting"
@@ -94,6 +95,72 @@ def _claim_event(session: Session, event_id: str) -> bool:
     return inserted is not None
 
 
+def _assignment_alert(
+    session: Session,
+    event: IncidentEvent,
+    incident_id: uuid.UUID,
+    *,
+    moment: datetime,
+    dashboard_base_url: str,
+) -> tuple[Alert | None, int]:
+    """Notice only the assignee of an assigned incident, masked to their scope."""
+
+    if event.change is not IncidentChange.ASSIGNED or event.assignee_id is None:
+        return None, 0
+    assignee = session.get(User, event.assignee_id)
+    if assignee is None or not assignee.is_active:
+        get_logger("alerting").warning(
+            "alert_assignment_skipped_unknown_assignee",
+            incident_id=str(incident_id),
+            assignee_id=str(event.assignee_id),
+        )
+        return None, 0
+    incident = session.get(Incident, incident_id)
+    severity = event.severity
+    if severity is None and incident is not None:
+        severity = incident.severity
+    threat_type = event.threat_types[0] if event.threat_types else None
+    if threat_type is None and incident is not None and incident.threat_types:
+        threat_type = str(incident.threat_types[0])
+    alert = Alert(
+        rule_id=None,
+        incident_ids=[incident_id],
+        group_key=f"assignment:{incident_id}:{assignee.id}",
+        vip_id=event.vip_ids[0] if event.vip_ids else None,
+        severity=severity,
+        threat_type=threat_type,
+        kind=AlertKind.ASSIGNMENT,
+        window_ends_at=None,
+        last_update_sent_at=None,
+    )
+    session.add(alert)
+    session.flush()
+    rendered = render_alert_scoped(
+        session,
+        incident_id,
+        alert,
+        dashboard_base_url=dashboard_base_url,
+        allowed_vip_ids=scoped_vip_ids(session, assignee),
+    )
+    recipients: list[tuple[AlertChannel, str]] = [(AlertChannel.EMAIL, assignee.email)]
+    if assignee.slack_user_id:
+        recipients.append((AlertChannel.SLACK, assignee.slack_user_id))
+    for channel, address in recipients:
+        session.add(
+            AlertDelivery(
+                alert_id=alert.id,
+                channel=channel,
+                recipient=address,
+                kind=AlertDeliveryKind.ASSIGNMENT,
+                rendered=rendered,
+            )
+        )
+    if recipients:
+        alert.last_update_sent_at = moment
+    session.flush()
+    return alert, len(recipients)
+
+
 def process_event(
     session: Session,
     payload: dict[str, Any],
@@ -124,7 +191,7 @@ def process_event(
     resolved_event_id = event_id or _fallback_event_id(payload)
     if not _claim_event(session, resolved_event_id):
         return ProcessResult(duplicate=True)
-    if event.incident_id is None or event.severity is None:
+    if event.incident_id is None:
         return ProcessResult()
     incident_id = event.incident_id
     event = _enrich_from_incident(session, event)
@@ -141,6 +208,19 @@ def process_event(
 
     alert_ids: list[uuid.UUID] = []
     deliveries_created = 0
+    assignment_alert, assignment_deliveries = _assignment_alert(
+        session,
+        event,
+        incident_id,
+        moment=moment,
+        dashboard_base_url=dashboard_base_url,
+    )
+    if assignment_alert is not None and assignment_alert.id is not None:
+        alert_ids.append(assignment_alert.id)
+    deliveries_created += assignment_deliveries
+    if event.severity is None:
+        session.flush()
+        return ProcessResult(alert_ids=alert_ids, deliveries_created=deliveries_created)
     for rule in load_enabled_rules(session):
         matched = matched_vip_ids(session, rule, event)
         if not matched:

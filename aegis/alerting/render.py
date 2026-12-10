@@ -55,6 +55,38 @@ def render_alert(
 ) -> dict[str, Any]:
     """Render the alert summary for one incident from the database."""
 
+    return _render_alert(session, incident_id, alert, dashboard_base_url=dashboard_base_url, scoped=False, allowed=None)
+
+
+def render_alert_scoped(
+    session: Session,
+    incident_id: uuid.UUID,
+    alert: Alert | None,
+    *,
+    dashboard_base_url: str,
+    allowed_vip_ids: set[uuid.UUID] | None,
+) -> dict[str, Any]:
+    """Render an alert masked to what a reader with ``allowed_vip_ids`` may see."""
+
+    return _render_alert(
+        session,
+        incident_id,
+        alert,
+        dashboard_base_url=dashboard_base_url,
+        scoped=True,
+        allowed=allowed_vip_ids,
+    )
+
+
+def _render_alert(
+    session: Session,
+    incident_id: uuid.UUID,
+    alert: Alert | None,
+    *,
+    dashboard_base_url: str,
+    scoped: bool,
+    allowed: set[uuid.UUID] | None,
+) -> dict[str, Any]:
     base = dashboard_base_url.rstrip("/")
     incident = session.get(Incident, incident_id)
     if incident is None:
@@ -77,7 +109,23 @@ def render_alert(
             "summary": "Aegis alert",
         }
 
-    if alert is not None and alert.vip_id is not None:
+    if scoped:
+        hidden_names, visible_names = scoped_vip_names(session, allowed)
+        vip_rows = list(
+            session.execute(
+                select(VIP.id, VIP.name)
+                .join(IncidentVip, IncidentVip.vip_id == VIP.id)
+                .where(IncidentVip.incident_id == incident.id)
+                .order_by(VIP.name)
+            )
+        )
+        if allowed is None:
+            vip_ids = [row_id for row_id, _name in vip_rows]
+            vip_names = [name for _row_id, name in vip_rows]
+        else:
+            vip_ids = [row_id for row_id, _name in vip_rows if row_id in allowed]
+            vip_names = [name for row_id, name in vip_rows if row_id in allowed]
+    elif alert is not None and alert.vip_id is not None:
         alert_vip = session.get(VIP, alert.vip_id)
         vip_ids = [alert.vip_id]
         vip_names = [alert_vip.name] if alert_vip is not None else []
