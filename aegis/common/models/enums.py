@@ -176,6 +176,13 @@ class CustodyAction(StrEnum):
     EXPORT = "export"
 
 
+class CaptureTrigger(StrEnum):
+    CREATED = "created"
+    RESCORED = "rescored"
+    ITEM_ATTACHED = "item_attached"
+    RECAPTURE = "recapture"
+
+
 class CaptureStatus(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"

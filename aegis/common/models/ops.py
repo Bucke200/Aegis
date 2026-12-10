@@ -24,13 +24,13 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aegis.common.db import Base
-from aegis.common.events import CaptureTrigger
 from aegis.common.models.base import CreatedAtMixin, UUIDPrimaryKeyMixin, enum_column
 from aegis.common.models.enums import (
     AlertChannel,
     AlertDeliveryStatus,
     AlertScope,
     CaptureStatus,
+    CaptureTrigger,
     CustodyAction,
     CustodyTargetType,
     EvidenceKind,

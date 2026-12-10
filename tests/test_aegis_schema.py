@@ -350,6 +350,13 @@ def test_audit_log_is_insert_only(db_session: Session) -> None:
     db_session.rollback()
 
 
+@pytest.mark.parametrize("module", ["aegis.common.models.ops", "aegis.pipeline.analysis"])
+def test_fresh_interpreter_imports_without_cycle(module: str) -> None:
+    result = subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_migration_round_trip(test_database_url: str) -> None:
     env = {**os.environ, "AEGIS_DATABASE_URL": test_database_url}
 
