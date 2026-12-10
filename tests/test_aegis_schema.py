@@ -121,7 +121,9 @@ def test_schema_objects_exist(pg_engine: Engine) -> None:
         assert ("alert_rules", "timezone") in column_names
         assert ("alerts", "group_key") in column_names
         assert ("alerts", "window_ends_at") in column_names
+        assert ("alerts", "user_id") in column_names
         assert ("alert_deliveries", "rendered") in column_names
+        assert ("alert_deliveries", "updated_at") in column_names
         assert ("users", "slack_user_id") in column_names
 
         index_names = {
@@ -134,6 +136,8 @@ def test_schema_objects_exist(pg_engine: Engine) -> None:
             "ix_items_tsv",
             "ix_accounts_handle_trgm",
             "ix_alerts_group_key_window_ends_at",
+            "ix_alert_deliveries_status_next_attempt_at",
+            "uq_users_slack_user_id",
         ):
             assert expected in index_names
 
