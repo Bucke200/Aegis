@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from aegis.collectors.synthetic import SyntheticConfig, generate
@@ -197,85 +197,128 @@ def _link_count(db_session: Session, item_id: uuid.UUID) -> int:
     )
 
 
+def _cleanup_committed(db_session: Session, vip_id: uuid.UUID | None, item_ids: list[uuid.UUID]) -> None:
+    db_session.rollback()
+    item_id_values = [str(item_id) for item_id in item_ids]
+    if item_id_values:
+        db_session.execute(
+            text("DELETE FROM outbox WHERE payload->>'item_id' = ANY(:item_ids)"),
+            {"item_ids": item_id_values},
+        )
+        db_session.execute(text("DELETE FROM items WHERE id::text = ANY(:item_ids)"), {"item_ids": item_id_values})
+    if vip_id is not None:
+        db_session.execute(
+            text("DELETE FROM outbox WHERE payload->>'vip_id' = :vip_id"),
+            {"vip_id": str(vip_id)},
+        )
+        db_session.execute(text("DELETE FROM vips WHERE id::text = :vip_id"), {"vip_id": str(vip_id)})
+    db_session.commit()
+
+
 @DB_REQUIRED
 def test_analysis_worker_builds_automaton_once_across_items(db_session, monkeypatch: pytest.MonkeyPatch) -> None:
     run_id = uuid.uuid4().hex[:8]
-    _, alias = _setup_active_vip(db_session, run_id)
-    items = [_make_item(db_session, f"hello {alias} world", run_id, index) for index in range(3)]
-    db_session.commit()
+    vip_id: uuid.UUID | None = None
+    item_ids: list[uuid.UUID] = []
+    try:
+        vip, alias = _setup_active_vip(db_session, run_id)
+        vip_id = vip.id
+        items = [_make_item(db_session, f"hello {alias} world", run_id, index) for index in range(3)]
+        item_ids = [item.id for item in items]
+        db_session.commit()
 
-    builds = 0
+        builds = 0
 
-    class CountingResolver(MentionResolver):
-        def __init__(self, configs) -> None:
-            nonlocal builds
-            builds += 1
-            super().__init__(configs)
+        class CountingResolver(MentionResolver):
+            def __init__(self, configs) -> None:
+                nonlocal builds
+                builds += 1
+                super().__init__(configs)
 
-    monkeypatch.setattr("aegis.pipeline.analysis.MentionResolver", CountingResolver)
-    worker = AnalysisWorker(vip_config_cache=VipConfigCache(ttl_seconds=3600.0))
+        monkeypatch.setattr("aegis.pipeline.analysis.MentionResolver", CountingResolver)
+        worker = AnalysisWorker(vip_config_cache=VipConfigCache(ttl_seconds=3600.0))
 
-    outcomes = [asyncio.run(worker.handle({"item_id": str(item.id)})) for item in items]
+        outcomes = [asyncio.run(worker.handle({"item_id": str(item.id)})) for item in items]
 
-    assert builds == 1
-    assert all(not outcome.skipped for outcome in outcomes)
-    assert all(_link_count(db_session, item.id) >= 1 for item in items)
+        assert builds == 1
+        assert all(not outcome.skipped for outcome in outcomes)
+        assert all(_link_count(db_session, item.id) >= 1 for item in items)
+    finally:
+        _cleanup_committed(db_session, vip_id, item_ids)
 
 
 @DB_REQUIRED
 def test_pause_stops_matches_after_invalidation(db_session) -> None:
     run_id = uuid.uuid4().hex[:8]
-    vip, alias = _setup_active_vip(db_session, run_id)
-    cache = VipConfigCache(ttl_seconds=3600.0)
-    worker = AnalysisWorker(vip_config_cache=cache)
+    vip_id: uuid.UUID | None = None
+    item_ids: list[uuid.UUID] = []
+    try:
+        vip, alias = _setup_active_vip(db_session, run_id)
+        vip_id = vip.id
+        cache = VipConfigCache(ttl_seconds=3600.0)
+        worker = AnalysisWorker(vip_config_cache=cache)
 
-    first = _make_item(db_session, f"hello {alias} world", run_id, 1)
-    db_session.commit()
-    assert not asyncio.run(worker.handle({"item_id": str(first.id)})).skipped
+        first = _make_item(db_session, f"hello {alias} world", run_id, 1)
+        item_ids.append(first.id)
+        db_session.commit()
+        assert not asyncio.run(worker.handle({"item_id": str(first.id)})).skipped
 
-    stored = db_session.get(VIP, vip.id)
-    assert stored is not None
-    stored.monitoring_active = False
-    db_session.commit()
+        stored = db_session.get(VIP, vip.id)
+        assert stored is not None
+        stored.monitoring_active = False
+        db_session.commit()
 
-    second = _make_item(db_session, f"hello {alias} world", run_id, 2)
-    db_session.commit()
-    assert not asyncio.run(worker.handle({"item_id": str(second.id)})).skipped
+        second = _make_item(db_session, f"hello {alias} world", run_id, 2)
+        item_ids.append(second.id)
+        db_session.commit()
+        assert not asyncio.run(worker.handle({"item_id": str(second.id)})).skipped
 
-    cache.invalidate()
+        cache.invalidate()
 
-    third = _make_item(db_session, f"hello {alias} world", run_id, 3)
-    db_session.commit()
-    outcome = asyncio.run(worker.handle({"item_id": str(third.id)}))
-    assert outcome.skipped is True
-    assert _link_count(db_session, third.id) == 0
+        third = _make_item(db_session, f"hello {alias} world", run_id, 3)
+        item_ids.append(third.id)
+        db_session.commit()
+        outcome = asyncio.run(worker.handle({"item_id": str(third.id)}))
+        assert outcome.skipped is True
+        assert _link_count(db_session, third.id) == 0
+    finally:
+        _cleanup_committed(db_session, vip_id, item_ids)
 
 
 @DB_REQUIRED
 def test_pause_stops_matches_after_ttl_without_invalidation(db_session) -> None:
     run_id = uuid.uuid4().hex[:8]
-    vip, alias = _setup_active_vip(db_session, run_id)
-    now = [1000.0]
-    cache = VipConfigCache(ttl_seconds=60.0, clock=lambda: now[0])
-    worker = AnalysisWorker(vip_config_cache=cache)
+    vip_id: uuid.UUID | None = None
+    item_ids: list[uuid.UUID] = []
+    try:
+        vip, alias = _setup_active_vip(db_session, run_id)
+        vip_id = vip.id
+        now = [1000.0]
+        cache = VipConfigCache(ttl_seconds=60.0, clock=lambda: now[0])
+        worker = AnalysisWorker(vip_config_cache=cache)
 
-    first = _make_item(db_session, f"hello {alias} world", run_id, 1)
-    db_session.commit()
-    assert not asyncio.run(worker.handle({"item_id": str(first.id)})).skipped
+        first = _make_item(db_session, f"hello {alias} world", run_id, 1)
+        item_ids.append(first.id)
+        db_session.commit()
+        assert not asyncio.run(worker.handle({"item_id": str(first.id)})).skipped
 
-    stored = db_session.get(VIP, vip.id)
-    assert stored is not None
-    stored.monitoring_active = False
-    db_session.commit()
+        stored = db_session.get(VIP, vip.id)
+        assert stored is not None
+        stored.monitoring_active = False
+        db_session.commit()
 
-    second = _make_item(db_session, f"hello {alias} world", run_id, 2)
-    db_session.commit()
-    assert not asyncio.run(worker.handle({"item_id": str(second.id)})).skipped
+        second = _make_item(db_session, f"hello {alias} world", run_id, 2)
+        item_ids.append(second.id)
+        db_session.commit()
+        assert not asyncio.run(worker.handle({"item_id": str(second.id)})).skipped
 
-    now[0] += 61.0
+        now[0] += 61.0
 
-    third = _make_item(db_session, f"hello {alias} world", run_id, 3)
-    db_session.commit()
-    outcome = asyncio.run(worker.handle({"item_id": str(third.id)}))
-    assert outcome.skipped is True
-    assert _link_count(db_session, third.id) == 0
+        third = _make_item(db_session, f"hello {alias} world", run_id, 3)
+        item_ids.append(third.id)
+        db_session.commit()
+        outcome = asyncio.run(worker.handle({"item_id": str(third.id)}))
+        assert outcome.skipped is True
+        assert _link_count(db_session, third.id) == 0
+    finally:
+        _cleanup_committed(db_session, vip_id, item_ids)

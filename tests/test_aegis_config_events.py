@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 from PIL import Image
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.orm import Session
 
 from aegis.api import schemas
@@ -126,6 +126,26 @@ def _config_rows(session: Session, vip_id: uuid.UUID) -> list[Outbox]:
     return rows
 
 
+def _cleanup_committed(session: Session, vip_ids: list[uuid.UUID], item_ids: list[uuid.UUID]) -> None:
+    session.rollback()
+    item_id_values = [str(item_id) for item_id in item_ids]
+    vip_id_values = [str(vip_id) for vip_id in vip_ids]
+    if item_id_values:
+        session.execute(
+            text("DELETE FROM outbox WHERE payload->>'item_id' = ANY(:item_ids)"),
+            {"item_ids": item_id_values},
+        )
+        session.execute(text("DELETE FROM items WHERE id::text = ANY(:item_ids)"), {"item_ids": item_id_values})
+    if vip_id_values:
+        session.execute(
+            text("DELETE FROM outbox WHERE payload->>'vip_id' = ANY(:vip_ids)"),
+            {"vip_ids": vip_id_values},
+        )
+        session.execute(text("DELETE FROM audit_log WHERE target = ANY(:vip_ids)"), {"vip_ids": vip_id_values})
+        session.execute(text("DELETE FROM vips WHERE id::text = ANY(:vip_ids)"), {"vip_ids": vip_id_values})
+    session.commit()
+
+
 @DB_REQUIRED
 def test_each_vip_mutation_enqueues_exactly_one_config_changed(db_session: Session) -> None:
     service = VipService(db_session)
@@ -197,20 +217,24 @@ def test_each_vip_mutation_enqueues_exactly_one_config_changed(db_session: Sessi
 
 @DB_REQUIRED
 def test_rolled_back_mutation_enqueues_no_config_changed(db_session: Session) -> None:
-    service = VipService(db_session)
-    vip = service.create_vip(schemas.VipCreate(name="Config Rollback VIP"))
-    vip_id = vip.id
-    db_session.commit()
+    vip_id: uuid.UUID | None = None
+    try:
+        service = VipService(db_session)
+        vip = service.create_vip(schemas.VipCreate(name="Config Rollback VIP"))
+        vip_id = vip.id
+        db_session.commit()
 
-    service.add_alias(vip_id, schemas.AliasCreate(alias="rollbackalias", kind=AliasKind.NAME))
-    db_session.rollback()
+        service.add_alias(vip_id, schemas.AliasCreate(alias="rollbackalias", kind=AliasKind.NAME))
+        db_session.rollback()
 
-    assert _config_rows(db_session, vip_id) == []
-    aliases = db_session.execute(
-        select(func.count()).select_from(VipAlias).where(VipAlias.vip_id == vip_id)
-    ).scalar_one()
-    assert aliases == 0
-    assert db_session.get(VIP, vip_id).config_version == 1
+        assert _config_rows(db_session, vip_id) == []
+        aliases = db_session.execute(
+            select(func.count()).select_from(VipAlias).where(VipAlias.vip_id == vip_id)
+        ).scalar_one()
+        assert aliases == 0
+        assert db_session.get(VIP, vip_id).config_version == 1
+    finally:
+        _cleanup_committed(db_session, [vip_id] if vip_id is not None else [], [])
 
 
 def _wait_for(predicate: Callable[[], bool], *, timeout: float = 60.0) -> bool:
@@ -292,7 +316,8 @@ def test_published_config_changed_invalidates_live_worker_and_drains_recompute(
         second = _make_item(session, f"another message mentioning {alias} today", run_id, 2)
         third = _make_item(session, f"a message mentioning {control_alias} today", run_id, 3)
         session.commit()
-        vip_id, first_id, second_id, third_id = vip.id, first.id, second.id, third.id
+        vip_id, control_id = vip.id, control.id
+        first_id, second_id, third_id = first.id, second.id, third.id
 
     log_path = tmp_path / "worker.log"
     log_file = log_path.open("wb")  # noqa: SIM115
@@ -349,3 +374,5 @@ def test_published_config_changed_invalidates_live_worker_and_drains_recompute(
             worker.kill()
             worker.wait(timeout=30)
         log_file.close()
+        with Session(pg_engine) as session:
+            _cleanup_committed(session, [vip_id, control_id], [first_id, second_id, third_id])
