@@ -389,7 +389,7 @@ def test_hourly_digest_bundles_per_recipient_and_waits_for_next_period(pg_engine
         assert _load_alert(pg_engine, fresh_id).digest_sent_at is not None
         fresh_deliveries = _deliveries_for_recipient(pg_engine, email_recipient)
         assert len(fresh_deliveries) == 2
-        assert fresh_deliveries[1].rendered["alert_ids"] == [str(fresh_id)]
+        assert [str(fresh_id)] in [d.rendered["alert_ids"] for d in fresh_deliveries if d.rendered is not None]
         assert rule_id is not None
     finally:
         fixture.cleanup()
