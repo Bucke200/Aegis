@@ -1,12 +1,13 @@
 """Build masked alert summaries from database rows, never event text.
 
 An alert for one VIP carries only that VIP, so the names of the incident's
-other VIPs are redacted from the explanation and the summary.
+other VIPs are redacted from the explanation, the summary and the snippet.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable
 from typing import Any
 
 from sqlalchemy import select
@@ -22,12 +23,20 @@ SNIPPET_LIMIT = 280
 LEAK_THREAT_TYPE = "leak"
 
 
-def masked_snippet(threat_types: list[str] | None, text: str | None) -> str | None:
-    """Masked snippet of at most 280 characters, or None for leak incidents."""
+def masked_snippet(
+    threat_types: list[str] | None,
+    text: str | None,
+    hidden_names: Iterable[str] = (),
+) -> str | None:
+    """Masked snippet of at most 280 characters, or None for leak incidents.
+
+    The names of the VIPs the reader may not see are redacted before the
+    snippet is cut, so neither the text nor the cut can carry such a name.
+    """
 
     if not text or LEAK_THREAT_TYPE in (threat_types or []):
         return None
-    masked = mask_text(text)
+    masked = redact_vip_names(mask_text(text), hidden_names) or ""
     if not masked.strip():
         return None
     return masked[:SNIPPET_LIMIT]
@@ -102,7 +111,7 @@ def render_alert(
     severity = (alert_severity or incident.severity).value
     threat_label = ", ".join(threat_types) if threat_types else "unspecified"
     vip_label = ", ".join(vip_names) if vip_names else "unknown VIP"
-    snippet = masked_snippet(threat_types, snippet_source)
+    snippet = masked_snippet(threat_types, snippet_source, hidden_names)
     title = f"[{severity}] {threat_label} threat for {vip_label}"
     explanation = redact_vip_names(incident.explanation, hidden_names)
     summary = redact_vip_names(incident.explanation or title, hidden_names)

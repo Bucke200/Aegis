@@ -90,3 +90,34 @@ def test_redact_vip_names_respects_word_boundaries() -> None:
 def test_redact_vip_names_leaves_text_without_hidden_names() -> None:
     assert redact_vip_names("nothing to hide", []) == "nothing to hide"
     assert redact_vip_names(None, ["Ann"]) is None
+
+
+def test_redact_vip_names_ignores_case() -> None:
+    redacted = redact_vip_names("VIP: vip alpha was targeted", ["VIP Alpha"])
+
+    assert redacted is not None
+    assert "vip alpha" not in redacted
+    assert "[other VIP]" in redacted
+
+
+def test_redact_vip_names_handles_metacharacters_spaces_and_unicode() -> None:
+    redacted = redact_vip_names(
+        "VIP: A.B (Test), Bimal Shah and Ünïcode Näme",
+        ["A.B (Test)", "Bimal Shah", "Ünïcode Näme"],
+    )
+
+    assert redacted is not None
+    assert "A.B (Test)" not in redacted
+    assert "Bimal Shah" not in redacted
+    assert "Ünïcode Näme" not in redacted
+    assert redacted.count("[other VIP]") == 3
+
+
+def test_redact_vip_names_matches_a_name_in_any_case() -> None:
+    redacted = redact_vip_names("VIP: VIP ALPHA, vip alpha, Vip Alpha", ["Vip Alpha"])
+
+    assert redacted is not None
+    assert "VIP ALPHA" not in redacted
+    assert "vip alpha" not in redacted
+    assert "Vip Alpha" not in redacted
+    assert redacted.count("[other VIP]") == 3

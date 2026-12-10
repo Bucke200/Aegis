@@ -189,6 +189,79 @@ def test_render_for_leak_incident_has_no_snippet(pg_engine: Engine) -> None:
 
 
 @DB_REQUIRED
+def test_render_redacts_other_vip_names_from_the_snippet(pg_engine: Engine) -> None:
+    vip_a_id: uuid.UUID | None = None
+    vip_b_id: uuid.UUID | None = None
+    item_id: uuid.UUID | None = None
+    incident_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            vip_a = VIP(name="Snippet Alpha")
+            vip_b = VIP(name="Snippet Beta")
+            session.add_all([vip_a, vip_b])
+            session.flush()
+            vip_a_id, vip_b_id = vip_a.id, vip_b.id
+            item = Item(
+                source=Source.TELEGRAM,
+                platform_item_id=uuid.uuid4().hex,
+                dedup_key=uuid.uuid4().hex,
+                item_type=ItemType.POST,
+                text="threat against snippet alpha and Snippet Beta",
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            incident = Incident(
+                subject_type=IncidentSubject.ITEM,
+                item_id=item.id,
+                source=Source.TELEGRAM,
+                severity=Severity.HIGH,
+                threat_types=["violent_threat"],
+                explanation="High risk 0.81; signals: text_lexicon (0.90).",
+            )
+            session.add(incident)
+            session.flush()
+            incident_id = incident.id
+            session.add_all(
+                [
+                    IncidentVip(incident_id=incident.id, vip_id=vip_a.id),
+                    IncidentVip(incident_id=incident.id, vip_id=vip_b.id),
+                ]
+            )
+            alert = Alert(
+                incident_ids=[incident.id],
+                group_key=f"{vip_b.id}:unspecified:violent_threat",
+                vip_id=vip_b.id,
+                severity=Severity.HIGH,
+                threat_type="violent_threat",
+                kind=AlertKind.IMMEDIATE,
+            )
+            session.add(alert)
+            session.commit()
+
+            rendered = render_alert(session, incident.id, alert, dashboard_base_url="http://localhost:5173")
+            assert rendered["snippet"] is not None
+            assert "snippet alpha" not in rendered["snippet"]
+            assert "Snippet Alpha" not in rendered["snippet"]
+            assert "[other VIP]" in rendered["snippet"]
+            assert "Snippet Beta" in rendered["snippet"]
+
+            fallback = render_alert(session, incident.id, dashboard_base_url="http://localhost:5173")
+            assert fallback["snippet"] is not None
+            assert "snippet alpha" in fallback["snippet"]
+            assert "Snippet Beta" in fallback["snippet"]
+    finally:
+        _cleanup(pg_engine, vip_b_id, [item_id] if item_id is not None else [], [], None)
+        _cleanup(
+            pg_engine,
+            vip_a_id,
+            [],
+            [incident_id] if incident_id is not None else [],
+            None,
+        )
+
+
+@DB_REQUIRED
 def test_render_restricts_vips_to_alert_vip(pg_engine: Engine) -> None:
     suffix = uuid.uuid4().hex[:8]
     vip_a_id: uuid.UUID | None = None

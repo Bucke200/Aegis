@@ -43,8 +43,9 @@ def redact_vip_names(text: str | None, hidden_names: Iterable[str]) -> str | Non
     """Replace the names of VIPs the reader may not see with a neutral label.
 
     The longest names are replaced first so a name that contains another one
-    leaves no fragment behind, and matches respect word boundaries so a name
-    inside a longer word survives.
+    leaves no fragment behind, matches respect word boundaries so a name
+    inside a longer word survives, and matching ignores case so a rendered
+    name in another case is redacted too.
     """
 
     if not text:
@@ -52,5 +53,5 @@ def redact_vip_names(text: str | None, hidden_names: Iterable[str]) -> str | Non
     names = sorted({name.strip() for name in hidden_names if name and name.strip()}, key=len, reverse=True)
     redacted = text
     for name in names:
-        redacted = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", REDACTED_VIP, redacted)
+        redacted = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", REDACTED_VIP, redacted, flags=re.IGNORECASE)
     return redacted
