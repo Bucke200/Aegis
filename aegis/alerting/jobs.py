@@ -18,6 +18,7 @@ from aegis.common.logging import get_logger
 from aegis.common.models.enums import (
     AlertChannel,
     AlertDeliveryKind,
+    AlertDeliveryStatus,
     AlertKind,
     DigestInterval,
     Severity,
@@ -35,6 +36,7 @@ def _zone_for(name: str | None) -> ZoneInfo:
     try:
         return ZoneInfo(name or DEFAULT_TIMEZONE)
     except (ZoneInfoNotFoundError, ValueError):
+        _log.warning("alert_rule_timezone_malformed", timezone=name)
         return ZoneInfo(DEFAULT_TIMEZONE)
 
 
@@ -73,6 +75,19 @@ def parse_secondary_recipient(value: str | None) -> tuple[AlertChannel, str] | N
 
 
 def _stored_rendered(session: Session, alert: Alert, dashboard_base_url: str) -> dict[str, Any]:
+    latest_sent = (
+        session.execute(
+            select(AlertDelivery)
+            .where(AlertDelivery.alert_id == alert.id)
+            .where(AlertDelivery.status == AlertDeliveryStatus.SENT)
+            .where(AlertDelivery.rendered.is_not(None))
+            .order_by(AlertDelivery.sent_at.desc().nulls_last(), AlertDelivery.id.desc())
+        )
+        .scalars()
+        .first()
+    )
+    if latest_sent is not None and isinstance(latest_sent.rendered, dict) and latest_sent.rendered:
+        return dict(latest_sent.rendered)
     deliveries = list(
         session.execute(
             select(AlertDelivery)
@@ -114,30 +129,40 @@ def _escalate(
     )
     created = 0
     for alert, rule in rows:
-        minutes = default_minutes
-        if rule is not None and rule.escalation_after is not None:
-            minutes = rule.escalation_after
-        if alert.created_at is None or alert.created_at + timedelta(minutes=minutes) > moment:
+        try:
+            with session.begin_nested():
+                minutes = default_minutes
+                if rule is not None and rule.escalation_after is not None:
+                    minutes = rule.escalation_after
+                if alert.created_at is None or alert.created_at + timedelta(minutes=minutes) > moment:
+                    continue
+                if rule is None:
+                    alert.escalated_at = moment
+                    session.flush()
+                    _log.warning("alert_escalation_skipped_no_rule", alert_id=str(alert.id))
+                    continue
+                recipient = parse_secondary_recipient(rule.secondary_recipient)
+                if recipient is None:
+                    alert.escalated_at = moment
+                    session.flush()
+                    _log.warning("alert_escalation_skipped_no_recipient", alert_id=str(alert.id), rule_id=str(rule.id))
+                    continue
+                channel, address = recipient
+                session.add(
+                    AlertDelivery(
+                        alert_id=alert.id,
+                        channel=channel,
+                        recipient=address,
+                        kind=AlertDeliveryKind.ESCALATION,
+                        rendered=_stored_rendered(session, alert, dashboard_base_url),
+                    )
+                )
+                alert.escalated_at = moment
+                session.flush()
+                created += 1
+        except Exception:
+            _log.warning("alert_escalation_failed", alert_id=str(alert.id), exc_info=True)
             continue
-        if rule is None:
-            _log.warning("alert_escalation_skipped_no_rule", alert_id=str(alert.id))
-            continue
-        recipient = parse_secondary_recipient(rule.secondary_recipient)
-        if recipient is None:
-            _log.warning("alert_escalation_skipped_no_recipient", alert_id=str(alert.id), rule_id=str(rule.id))
-            continue
-        channel, address = recipient
-        session.add(
-            AlertDelivery(
-                alert_id=alert.id,
-                channel=channel,
-                recipient=address,
-                kind=AlertDeliveryKind.ESCALATION,
-                rendered=_stored_rendered(session, alert, dashboard_base_url),
-            )
-        )
-        alert.escalated_at = moment
-        created += 1
     session.flush()
     return created
 
@@ -188,6 +213,85 @@ def _severity_value(alert: Alert, entry: Mapping[str, Any]) -> str:
     return alert.severity.value if alert.severity is not None else ""
 
 
+def _send_digest_for_rule(
+    session: Session,
+    rule: AlertRule,
+    *,
+    moment: datetime,
+    interval: DigestInterval,
+    dashboard_base_url: str,
+) -> int:
+    deliveries_created = 0
+    rule_interval = rule.digest_interval if rule.digest_interval is not None else DigestInterval.HOURLY
+    if DigestInterval(rule_interval) is not interval:
+        return 0
+    boundary = digest_boundary_before(moment, rule.timezone, interval)
+    alerts = list(
+        session.execute(
+            select(Alert)
+            .where(Alert.rule_id == rule.id)
+            .where(Alert.kind == AlertKind.DIGEST)
+            .where(Alert.digest_sent_at.is_(None))
+            .where(Alert.created_at.is_not(None))
+            .where(Alert.created_at <= boundary)
+            .order_by(Alert.created_at, Alert.id)
+            .with_for_update(of=Alert)
+        ).scalars()
+    )
+    if not alerts:
+        return 0
+    recipients = recipients_for_rule(session, rule)
+    if not recipients:
+        _log.warning("alert_digest_skipped_no_recipients", rule_id=str(rule.id), alerts=len(alerts))
+        return 0
+    entries: list[dict[str, Any]] = []
+    for alert in alerts:
+        if alert.incident_ids:
+            entries.append(render_alert(session, alert.incident_ids[0], alert, dashboard_base_url=dashboard_base_url))
+        else:
+            entries.append({"title": "Aegis alert", "alert_id": str(alert.id)})
+    severities = [_severity_value(alert, entry) for alert, entry in zip(alerts, entries, strict=True)]
+    highest = ""
+    for candidate in SEVERITY_ORDER:
+        if candidate.value in severities:
+            highest = candidate.value
+    vip_names = sorted(
+        {str(name) for entry in entries if isinstance(entry.get("vip_names"), list) for name in entry["vip_names"]}
+    )
+    count = len(alerts)
+    noun = "alert" if count == 1 else "alerts"
+    dashboard_url = entries[0].get("dashboard_url") if entries else None
+    bundle: dict[str, Any] = {
+        "kind": "digest",
+        "title": f"Aegis digest: {count} {noun}",
+        "summary": f"{count} {noun} awaiting review.",
+        "alert_ids": [str(alert.id) for alert in alerts],
+        "alerts": entries,
+        "count": count,
+        "severity": highest,
+        "vip_names": vip_names,
+        "dashboard_url": dashboard_url
+        if isinstance(dashboard_url, str)
+        else f"{dashboard_base_url.rstrip('/')}/alerts",
+    }
+    for channel, address in recipients:
+        session.add(
+            AlertDelivery(
+                alert_id=None,
+                channel=channel,
+                recipient=address,
+                kind=AlertDeliveryKind.DIGEST,
+                rendered=bundle,
+            )
+        )
+        deliveries_created += 1
+    for alert in alerts:
+        alert.digest_sent_at = moment
+
+    session.flush()
+    return deliveries_created
+
+
 def _send_digests(
     session: Session,
     *,
@@ -199,73 +303,18 @@ def _send_digests(
     rules = list(session.execute(select(AlertRule).order_by(AlertRule.id)).scalars())
     deliveries_created = 0
     for rule in rules:
-        rule_interval = rule.digest_interval if rule.digest_interval is not None else DigestInterval.HOURLY
-        if DigestInterval(rule_interval) is not interval:
-            continue
-        boundary = digest_boundary_before(moment, rule.timezone, interval)
-        alerts = list(
-            session.execute(
-                select(Alert)
-                .where(Alert.rule_id == rule.id)
-                .where(Alert.kind == AlertKind.DIGEST)
-                .where(Alert.digest_sent_at.is_(None))
-                .where(Alert.created_at.is_not(None))
-                .where(Alert.created_at <= boundary)
-                .order_by(Alert.created_at, Alert.id)
-                .with_for_update(of=Alert)
-            ).scalars()
-        )
-        if not alerts:
-            continue
-        recipients = recipients_for_rule(session, rule)
-        if not recipients:
-            _log.warning("alert_digest_skipped_no_recipients", rule_id=str(rule.id), alerts=len(alerts))
-            continue
-        entries: list[dict[str, Any]] = []
-        for alert in alerts:
-            if alert.incident_ids:
-                entries.append(
-                    render_alert(session, alert.incident_ids[0], alert, dashboard_base_url=dashboard_base_url)
+        try:
+            with session.begin_nested():
+                deliveries_created += _send_digest_for_rule(
+                    session,
+                    rule,
+                    moment=moment,
+                    interval=interval,
+                    dashboard_base_url=dashboard_base_url,
                 )
-            else:
-                entries.append({"title": "Aegis alert", "alert_id": str(alert.id)})
-        severities = [_severity_value(alert, entry) for alert, entry in zip(alerts, entries, strict=True)]
-        highest = ""
-        for candidate in SEVERITY_ORDER:
-            if candidate.value in severities:
-                highest = candidate.value
-        vip_names = sorted(
-            {str(name) for entry in entries if isinstance(entry.get("vip_names"), list) for name in entry["vip_names"]}
-        )
-        count = len(alerts)
-        noun = "alert" if count == 1 else "alerts"
-        dashboard_url = entries[0].get("dashboard_url") if entries else None
-        bundle: dict[str, Any] = {
-            "kind": "digest",
-            "title": f"Aegis digest: {count} {noun}",
-            "summary": f"{count} {noun} awaiting review.",
-            "alert_ids": [str(alert.id) for alert in alerts],
-            "alerts": entries,
-            "count": count,
-            "severity": highest,
-            "vip_names": vip_names,
-            "dashboard_url": dashboard_url
-            if isinstance(dashboard_url, str)
-            else f"{dashboard_base_url.rstrip('/')}/alerts",
-        }
-        for channel, address in recipients:
-            session.add(
-                AlertDelivery(
-                    alert_id=None,
-                    channel=channel,
-                    recipient=address,
-                    kind=AlertDeliveryKind.DIGEST,
-                    rendered=bundle,
-                )
-            )
-            deliveries_created += 1
-        for alert in alerts:
-            alert.digest_sent_at = moment
+        except Exception:
+            _log.warning("alert_digest_failed", rule_id=str(rule.id), exc_info=True)
+            continue
     session.flush()
     return deliveries_created
 

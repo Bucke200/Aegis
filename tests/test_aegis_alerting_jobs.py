@@ -10,12 +10,14 @@ import pytest
 from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session
 
+import aegis.alerting.jobs as jobs_module
 from aegis.alerting.ack import acknowledge_alert
 from aegis.alerting.jobs import digest_boundary_before, escalate_alerts, send_daily_digests, send_hourly_digests
 from aegis.common.jobs import JOBS
 from aegis.common.models.enums import (
     AlertChannel,
     AlertDeliveryKind,
+    AlertDeliveryStatus,
     AlertKind,
     AlertScope,
     DigestInterval,
@@ -218,6 +220,126 @@ def test_escalation_fires_exactly_once(pg_engine: Engine) -> None:
         assert deliveries[0].alert_id == alert_id
         assert deliveries[0].channel is AlertChannel.EMAIL
         assert deliveries[0].rendered == {"title": "stored critical", "alert_id": str(alert_id)}
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_escalation_uses_latest_sent_render(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    secondary = f"secondary-{uuid.uuid4().hex[:8]}@example.test"
+    fixture.recipients.append(secondary)
+    try:
+        with Session(pg_engine) as session:
+            vip = fixture.make_vip(session)
+            rule = fixture.make_rule(session, vip.id, escalation_after=1, secondary=f"email:{secondary}")
+            alert = fixture.make_alert(session, rule_id=rule.id, vip_id=vip.id, created_at=BASE - timedelta(minutes=5))
+            session.add(
+                AlertDelivery(
+                    alert_id=alert.id,
+                    channel=AlertChannel.EMAIL,
+                    recipient="team@example.test",
+                    kind=AlertDeliveryKind.INITIAL,
+                    status=AlertDeliveryStatus.SENT,
+                    sent_at=BASE - timedelta(minutes=4),
+                    rendered={"title": "[high] earlier threat", "severity": "high", "alert_id": str(alert.id)},
+                )
+            )
+            session.add(
+                AlertDelivery(
+                    alert_id=alert.id,
+                    channel=AlertChannel.EMAIL,
+                    recipient="team@example.test",
+                    kind=AlertDeliveryKind.UPDATE,
+                    status=AlertDeliveryStatus.SENT,
+                    sent_at=BASE - timedelta(minutes=3),
+                    rendered={"title": "[critical] later threat", "severity": "critical", "alert_id": str(alert.id)},
+                )
+            )
+            session.commit()
+            alert_id = alert.id
+
+        with Session(pg_engine) as session:
+            assert escalate_alerts(session, now=BASE) == 1
+            session.commit()
+        deliveries = _deliveries_for_recipient(pg_engine, secondary)
+        assert len(deliveries) == 1
+        assert deliveries[0].rendered == {
+            "title": "[critical] later threat",
+            "severity": "critical",
+            "alert_id": str(alert_id),
+        }
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_escalation_poisoned_alert_is_terminal_and_does_not_block(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    secondary = f"good-{uuid.uuid4().hex[:8]}@example.test"
+    fixture.recipients.append(secondary)
+    try:
+        with Session(pg_engine) as session:
+            vip = fixture.make_vip(session)
+            bad_rule = fixture.make_rule(session, vip.id, escalation_after=1, secondary="not-a-recipient")
+            poisoned = fixture.make_alert(
+                session, rule_id=bad_rule.id, vip_id=vip.id, created_at=BASE - timedelta(minutes=10)
+            )
+            missing_rule = fixture.make_alert(
+                session, rule_id=None, vip_id=vip.id, created_at=BASE - timedelta(minutes=9)
+            )
+            good_rule = fixture.make_rule(session, vip.id, escalation_after=1, secondary=f"email:{secondary}")
+            good = fixture.make_alert(
+                session, rule_id=good_rule.id, vip_id=vip.id, created_at=BASE - timedelta(minutes=8)
+            )
+            session.commit()
+            poisoned_id, missing_id, good_id = poisoned.id, missing_rule.id, good.id
+
+        with Session(pg_engine) as session:
+            assert escalate_alerts(session, now=BASE, default_minutes=1) == 1
+            session.commit()
+            assert escalate_alerts(session, now=BASE + timedelta(minutes=1), default_minutes=1) == 0
+            session.commit()
+        assert _load_alert(pg_engine, poisoned_id).escalated_at == BASE
+        assert _load_alert(pg_engine, missing_id).escalated_at == BASE
+        assert _load_alert(pg_engine, good_id).escalated_at == BASE
+        assert len(_deliveries_for_recipient(pg_engine, secondary)) == 1
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_escalation_unexpected_failure_retries_next_tick(pg_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture = Fixture(pg_engine)
+    secondary = f"good-{uuid.uuid4().hex[:8]}@example.test"
+    fixture.recipients.append(secondary)
+    original = jobs_module._stored_rendered
+    try:
+        with Session(pg_engine) as session:
+            vip = fixture.make_vip(session)
+            bad_rule = fixture.make_rule(session, vip.id, escalation_after=1, secondary=f"email:{secondary}")
+            bad = fixture.make_alert(
+                session, rule_id=bad_rule.id, vip_id=vip.id, created_at=BASE - timedelta(minutes=10)
+            )
+            good_rule = fixture.make_rule(session, vip.id, escalation_after=1, secondary=f"email:{secondary}")
+            good = fixture.make_alert(
+                session, rule_id=good_rule.id, vip_id=vip.id, created_at=BASE - timedelta(minutes=8)
+            )
+            session.commit()
+            bad_id, good_id = bad.id, good.id
+
+        def flaky_rendered(session: Session, alert: Alert, dashboard_base_url: str) -> dict:
+            if alert.id == bad_id:
+                raise RuntimeError("render exploded")
+            return original(session, alert, dashboard_base_url)
+
+        monkeypatch.setattr(jobs_module, "_stored_rendered", flaky_rendered)
+        with Session(pg_engine) as session:
+            assert escalate_alerts(session, now=BASE) == 1
+            session.commit()
+        assert _load_alert(pg_engine, bad_id).escalated_at is None
+        assert _load_alert(pg_engine, good_id).escalated_at == BASE
+        assert len(_deliveries_for_recipient(pg_engine, secondary)) == 1
     finally:
         fixture.cleanup()
 
@@ -503,5 +625,63 @@ def test_deleted_rule_digest_closes_without_delivery(pg_engine: Engine) -> None:
         with Session(pg_engine) as session:
             count = session.execute(select(AlertDelivery).where(AlertDelivery.alert_id == alert_id)).scalars().all()
         assert count == []
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_digest_one_bad_rule_does_not_block_other_rule(pg_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture = Fixture(pg_engine)
+    bad_recipient = f"bad-{uuid.uuid4().hex[:8]}@example.test"
+    good_recipient = f"good-{uuid.uuid4().hex[:8]}@example.test"
+    fixture.recipients.extend([bad_recipient, good_recipient])
+    original_render = jobs_module.render_alert
+    try:
+        with Session(pg_engine) as session:
+            vip = fixture.make_vip(session)
+            bad_rule = fixture.make_rule(
+                session,
+                vip.id,
+                interval=DigestInterval.HOURLY,
+                recipients=[{"channel": "email", "address": bad_recipient}],
+            )
+            bad_alert = fixture.make_alert(
+                session,
+                rule_id=bad_rule.id,
+                vip_id=vip.id,
+                kind=AlertKind.DIGEST,
+                severity=Severity.HIGH,
+                created_at=BASE.replace(minute=3),
+            )
+            good_rule = fixture.make_rule(
+                session,
+                vip.id,
+                interval=DigestInterval.HOURLY,
+                recipients=[{"channel": "email", "address": good_recipient}],
+            )
+            good_alert = fixture.make_alert(
+                session,
+                rule_id=good_rule.id,
+                vip_id=vip.id,
+                kind=AlertKind.DIGEST,
+                severity=Severity.HIGH,
+                created_at=BASE.replace(minute=4),
+            )
+            session.commit()
+            bad_alert_id, good_alert_id = bad_alert.id, good_alert.id
+
+        def flaky_render(session: Session, incident_id: uuid.UUID, alert: Alert, *, dashboard_base_url: str) -> dict:
+            if alert.id == bad_alert_id:
+                raise RuntimeError("digest render exploded")
+            return original_render(session, incident_id, alert, dashboard_base_url=dashboard_base_url)
+
+        monkeypatch.setattr(jobs_module, "render_alert", flaky_render)
+        with Session(pg_engine) as session:
+            assert send_hourly_digests(session, now=BASE.replace(minute=6)) == 1
+            session.commit()
+        assert _deliveries_for_recipient(pg_engine, bad_recipient) == []
+        assert len(_deliveries_for_recipient(pg_engine, good_recipient)) == 1
+        assert _load_alert(pg_engine, bad_alert_id).digest_sent_at is None
+        assert _load_alert(pg_engine, good_alert_id).digest_sent_at == BASE.replace(minute=6)
     finally:
         fixture.cleanup()
