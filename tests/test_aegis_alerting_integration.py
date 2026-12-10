@@ -277,9 +277,16 @@ def test_user_scope_without_vip_scope_never_matches(pg_engine: Engine) -> None:
                 dashboard_base_url="http://localhost:5173",
             )
             session.commit()
-        assert result.alert_ids == []
         assert _alert_count(pg_engine, unscoped_rule_id) == 0
         assert _alert_count(pg_engine, scoped_rule_id) == 1
+        with Session(pg_engine) as session:
+            alert_rule_ids = list(
+                session.execute(
+                    select(Alert.rule_id).where(Alert.rule_id.in_([unscoped_rule_id, scoped_rule_id]))
+                ).scalars()
+            )
+        assert alert_rule_ids == [scoped_rule_id]
+        assert len(result.alert_ids) == 1
     finally:
         fixture.cleanup()
 
