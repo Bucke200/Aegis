@@ -309,11 +309,22 @@ def test_user_scope_matching_mirrors_scoped_vip_ids(pg_engine: Engine) -> None:
                 password_hash="x",
                 role=UserRole.LEAD,
             )
-            session.add_all([analyst, unscoped, inactive, lead])
+            scoped_lead = User(
+                email=f"scoped-lead-{uuid.uuid4().hex[:8]}@example.test",
+                password_hash="x",
+                role=UserRole.LEAD,
+            )
+            admin = User(
+                email=f"admin-{uuid.uuid4().hex[:8]}@example.test",
+                password_hash="x",
+                role=UserRole.ADMIN,
+            )
+            session.add_all([analyst, unscoped, inactive, lead, scoped_lead, admin])
             session.flush()
-            user_ids = [analyst.id, unscoped.id, inactive.id, lead.id]
+            user_ids = [analyst.id, unscoped.id, inactive.id, lead.id, scoped_lead.id, admin.id]
             session.add(UserVipScope(user_id=analyst.id, vip_id=scoped_vip.id))
             session.add(UserVipScope(user_id=inactive.id, vip_id=scoped_vip.id))
+            session.add(UserVipScope(user_id=scoped_lead.id, vip_id=scoped_vip.id))
 
             rules: dict[str, AlertRule] = {}
             for key, user in (
@@ -321,6 +332,8 @@ def test_user_scope_matching_mirrors_scoped_vip_ids(pg_engine: Engine) -> None:
                 ("unscoped", unscoped),
                 ("inactive", inactive),
                 ("lead", lead),
+                ("scoped_lead", scoped_lead),
+                ("admin", admin),
             ):
                 rule = AlertRule(
                     scope=AlertScope.USER,
@@ -342,7 +355,9 @@ def test_user_scope_matching_mirrors_scoped_vip_ids(pg_engine: Engine) -> None:
             assert matched_vip_ids(session, rules["scoped"], event) == [scoped_vip.id]
             assert matched_vip_ids(session, rules["unscoped"], event) == []
             assert matched_vip_ids(session, rules["inactive"], event) == []
-            assert matched_vip_ids(session, rules["lead"], event) == [scoped_vip.id, other_vip.id]
+            assert matched_vip_ids(session, rules["lead"], event) == []
+            assert matched_vip_ids(session, rules["scoped_lead"], event) == [scoped_vip.id]
+            assert matched_vip_ids(session, rules["admin"], event) == [scoped_vip.id, other_vip.id]
 
             scoped_rule = rules["scoped"]
             assert recipients_for_rule(session, scoped_rule) == [(AlertChannel.EMAIL, analyst.email)]

@@ -12,9 +12,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from aegis.api.dependencies import scoped_vip_ids
 from aegis.common.events import IncidentChange, IncidentEvent
-from aegis.common.models.enums import AlertChannel, AlertKind, AlertScope, Severity, UserRole
-from aegis.common.models.ops import AlertRule, User, UserVipScope
+from aegis.common.models.enums import AlertChannel, AlertKind, AlertScope, Severity
+from aegis.common.models.ops import AlertRule, User
 
 DEFAULT_TIMEZONE = "Asia/Kolkata"
 SEVERITY_ORDER: tuple[Severity, ...] = (Severity.LOW, Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL)
@@ -140,14 +141,6 @@ def vip_scope_match(rule: AlertRule, event: IncidentEvent) -> list[uuid.UUID]:
     return [rule.scope_id] if rule.scope_id in event.vip_ids else []
 
 
-def scoped_vip_ids_for_user(session: Session, user: User) -> set[uuid.UUID] | None:
-    """Mirror ``scoped_vip_ids``: admins and leads see every VIP."""
-
-    if user.role in (UserRole.ADMIN, UserRole.LEAD):
-        return None
-    return set(session.execute(select(UserVipScope.vip_id).where(UserVipScope.user_id == user.id)).scalars())
-
-
 def matched_vip_ids(session: Session, rule: AlertRule, event: IncidentEvent) -> list[uuid.UUID]:
     """VIPs in the event that the rule's scope covers."""
 
@@ -158,7 +151,7 @@ def matched_vip_ids(session: Session, rule: AlertRule, event: IncidentEvent) -> 
     user = session.get(User, rule.scope_id)
     if user is None or not user.is_active:
         return []
-    scoped = scoped_vip_ids_for_user(session, user)
+    scoped = scoped_vip_ids(session, user)
     matched: list[uuid.UUID] = []
     for vip_id in event.vip_ids:
         if vip_id not in matched and (scoped is None or vip_id in scoped):

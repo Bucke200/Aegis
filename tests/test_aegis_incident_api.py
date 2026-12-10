@@ -145,6 +145,7 @@ def context(pg_engine) -> dict[str, Any]:
         session.add_all([vip_a, vip_b])
         session.flush()
         users.set_scope(created["analyst"].id, vip_a.id)
+        users.set_scope(created["lead"].id, vip_a.id)
         session.commit()
 
         tokens = {role: create_access_token(created[role].id, role) for role in ("admin", "lead", "analyst", "viewer")}
@@ -202,6 +203,45 @@ def test_detail_hides_incidents_outside_scope(client: TestClient, context: dict[
 
     response = client.get(f"/incidents/{incident_b_id}", headers=_auth(context, "analyst"))
     assert response.status_code == 404
+
+
+@DB_REQUIRED
+def test_lead_without_vip_scope_sees_no_incidents(client: TestClient, context: dict[str, Any], pg_engine) -> None:
+    with Session(pg_engine) as session:
+        item = _create_item(session, "lead scope regression item", seed=74)
+        incident = _create_incident(session, item, context["vip_a_uuid"])
+        session.commit()
+        incident_id = str(incident.id)
+        unscoped_lead = UserService(session).create_user(
+            email=f"lead-unscoped-{uuid.uuid4().hex[:8]}@example.test",
+            password="password",
+            role=UserRole.LEAD,
+        )
+        session.commit()
+        unscoped_token = create_access_token(unscoped_lead.id, unscoped_lead.role.value)
+
+    unscoped_headers = {"Authorization": f"Bearer {unscoped_token}"}
+    listed = client.get("/incidents", headers=unscoped_headers)
+    assert listed.status_code == 200
+    assert listed.json()["items"] == []
+
+    filtered = client.get("/incidents", params={"vip_id": [context["vip_a"]]}, headers=unscoped_headers)
+    assert filtered.status_code == 200
+    assert filtered.json()["items"] == []
+
+    denied = client.get(f"/incidents/{incident_id}", headers=unscoped_headers)
+    assert denied.status_code == 404
+
+    scoped_listed = client.get("/incidents", headers=_auth(context, "lead"))
+    assert scoped_listed.status_code == 200
+    assert [row["id"] for row in scoped_listed.json()["items"]] == [incident_id]
+
+    scoped_detail = client.get(f"/incidents/{incident_id}", headers=_auth(context, "lead"))
+    assert scoped_detail.status_code == 200
+
+    admin_listed = client.get("/incidents", params={"vip_id": [context["vip_a"]]}, headers=_auth(context, "admin"))
+    assert admin_listed.status_code == 200
+    assert [row["id"] for row in admin_listed.json()["items"]] == [incident_id]
 
 
 @DB_REQUIRED

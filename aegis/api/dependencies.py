@@ -46,9 +46,13 @@ def require_role(*roles: UserRole) -> Callable[..., User]:
 
 
 def scoped_vip_ids(session: Session, user: User) -> set[uuid.UUID] | None:
-    """Return the user's VIP ids, or None when the role sees every VIP."""
+    """Return the user's VIP ids, or None only for admins.
 
-    if user.role in (UserRole.ADMIN, UserRole.LEAD):
+    Requirement 17.2 scopes every other role, including Lead, to the VIPs the
+    user is assigned to; a Lead with no ``UserVipScope`` rows sees no VIPs.
+    """
+
+    if user.role is UserRole.ADMIN:
         return None
     return set(session.execute(select(UserVipScope.vip_id).where(UserVipScope.user_id == user.id)).scalars())
 

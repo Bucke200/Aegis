@@ -233,38 +233,52 @@ def test_user_scope_without_vip_scope_never_matches(pg_engine: Engine) -> None:
         with Session(pg_engine) as session:
             incident, payload = _make_incident(fixture, session, severity=Severity.HIGH)
             vip_id = fixture.vip_ids[0]
-            unscoped = User(
-                email=f"unscoped-{uuid.uuid4().hex[:8]}@example.test",
-                password_hash="x",
-                role=UserRole.ANALYST,
-            )
-            scoped = User(
-                email=f"scoped-{uuid.uuid4().hex[:8]}@example.test",
-                password_hash="x",
-                role=UserRole.ANALYST,
-            )
-            session.add_all([unscoped, scoped])
+            users = {
+                "unscoped": User(
+                    email=f"unscoped-{uuid.uuid4().hex[:8]}@example.test",
+                    password_hash="x",
+                    role=UserRole.ANALYST,
+                ),
+                "scoped": User(
+                    email=f"scoped-{uuid.uuid4().hex[:8]}@example.test",
+                    password_hash="x",
+                    role=UserRole.ANALYST,
+                ),
+                "lead_unscoped": User(
+                    email=f"lead-unscoped-{uuid.uuid4().hex[:8]}@example.test",
+                    password_hash="x",
+                    role=UserRole.LEAD,
+                ),
+                "lead_scoped": User(
+                    email=f"lead-scoped-{uuid.uuid4().hex[:8]}@example.test",
+                    password_hash="x",
+                    role=UserRole.LEAD,
+                ),
+                "admin": User(
+                    email=f"admin-{uuid.uuid4().hex[:8]}@example.test",
+                    password_hash="x",
+                    role=UserRole.ADMIN,
+                ),
+            }
+            session.add_all(users.values())
             session.flush()
-            fixture.user_ids.extend([unscoped.id, scoped.id])
-            session.add(UserVipScope(user_id=scoped.id, vip_id=vip_id))
-            unscoped_rule = AlertRule(
-                scope=AlertScope.USER,
-                scope_id=unscoped.id,
-                min_severity=Severity.LOW,
-                enabled=True,
-            )
-            scoped_rule = AlertRule(
-                scope=AlertScope.USER,
-                scope_id=scoped.id,
-                min_severity=Severity.LOW,
-                enabled=True,
-            )
-            session.add_all([unscoped_rule, scoped_rule])
+            fixture.user_ids.extend(user.id for user in users.values())
+            session.add(UserVipScope(user_id=users["scoped"].id, vip_id=vip_id))
+            session.add(UserVipScope(user_id=users["lead_scoped"].id, vip_id=vip_id))
+            rules = {
+                key: AlertRule(
+                    scope=AlertScope.USER,
+                    scope_id=user.id,
+                    min_severity=Severity.LOW,
+                    enabled=True,
+                )
+                for key, user in users.items()
+            }
+            session.add_all(rules.values())
             session.flush()
-            fixture.rule_ids.extend([unscoped_rule.id, scoped_rule.id])
+            fixture.rule_ids.extend(rule.id for rule in rules.values())
             session.commit()
-            unscoped_rule_id = unscoped_rule.id
-            scoped_rule_id = scoped_rule.id
+            rule_ids = {key: rule.id for key, rule in rules.items()}
 
         unscoped_event = f"test-alert-unscoped-{uuid.uuid4().hex}"
         fixture.event_ids.append(unscoped_event)
@@ -277,16 +291,17 @@ def test_user_scope_without_vip_scope_never_matches(pg_engine: Engine) -> None:
                 dashboard_base_url="http://localhost:5173",
             )
             session.commit()
-        assert _alert_count(pg_engine, unscoped_rule_id) == 0
-        assert _alert_count(pg_engine, scoped_rule_id) == 1
+        assert _alert_count(pg_engine, rule_ids["unscoped"]) == 0
+        assert _alert_count(pg_engine, rule_ids["scoped"]) == 1
+        assert _alert_count(pg_engine, rule_ids["lead_unscoped"]) == 0
+        assert _alert_count(pg_engine, rule_ids["lead_scoped"]) == 1
+        assert _alert_count(pg_engine, rule_ids["admin"]) == 1
         with Session(pg_engine) as session:
             alert_rule_ids = list(
-                session.execute(
-                    select(Alert.rule_id).where(Alert.rule_id.in_([unscoped_rule_id, scoped_rule_id]))
-                ).scalars()
+                session.execute(select(Alert.rule_id).where(Alert.rule_id.in_(list(rule_ids.values())))).scalars()
             )
-        assert alert_rule_ids == [scoped_rule_id]
-        assert len(result.alert_ids) == 1
+        assert set(alert_rule_ids) == {rule_ids["scoped"], rule_ids["lead_scoped"], rule_ids["admin"]}
+        assert len(result.alert_ids) == 3
     finally:
         fixture.cleanup()
 
