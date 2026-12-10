@@ -351,6 +351,15 @@ class ManualSubmissionService:
         extraction: Extraction | None,
         extractor_name: str,
     ) -> bool:
+        """Publish the item, or link the submission to the item already stored.
+
+        A submission whose URL names an item that is already stored links to
+        that item instead of publishing a second one. An item the platform
+        took down is kept as evidence, so a resubmission of that URL is
+        published and linked to the item that was removed, and no new version
+        of the item is written.
+        """
+
         text = strip_control_chars(text)
         dedup_key = snapshot.item_dedup_key or dedup_key_for(snapshot.normalized_url)
         if self._existing_item_exists(dedup_key):

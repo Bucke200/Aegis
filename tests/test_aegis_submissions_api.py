@@ -1636,6 +1636,78 @@ def test_telegram_public_posts_still_publish_with_channel_author(
 
 
 @DB_REQUIRED
+def test_resubmission_of_a_removed_item_links_without_republishing(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    url = f"https://example-{suffix}.test/articles/removed-{suffix}"
+    removed_text = f"Fictional removed item text {suffix}"
+    item_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            account = Account(
+                source=Source.MANUAL,
+                platform_account_id=f"removed-{suffix}",
+                handle="Removed",
+                discovered_via=DiscoveredVia.MANUAL_PROFILE,
+                self_labels=[],
+            )
+            session.add(account)
+            session.flush()
+            account_id = account.id
+            item = Item(
+                dedup_key=dedup_key_for(url),
+                source=Source.MANUAL,
+                platform_item_id=url,
+                account_id=account_id,
+                item_type=ItemType.POST,
+                url=url,
+                text=removed_text,
+                engagement={},
+                relations={},
+                raw={},
+                removed_at=datetime.now(UTC),
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            session.commit()
+
+        response = client.post(
+            "/submissions",
+            json={"url": url, "analyst_text": f"Fictional resubmission text {suffix}"},
+            headers=_auth(context, "analyst"),
+        )
+        assert response.status_code == 202, response.text
+        submission_id = uuid.UUID(response.json()["id"])
+        row = _row(pg_engine, submission_id)
+        assert row.status is SubmissionStatus.PUBLISHED
+        assert row.item_dedup_key == dedup_key_for(url)
+        assert harness.fetcher.calls == []
+        assert harness.producer.messages == []
+
+        with Session(pg_engine) as session:
+            item = session.get(Item, item_id)
+            assert item is not None
+            assert item.removed_at is not None
+            assert item.text == removed_text
+            version_count = session.execute(
+                select(func.count()).select_from(ItemVersion).where(ItemVersion.item_id == item_id)
+            ).scalar_one()
+            assert version_count == 0
+    finally:
+        if item_id is not None:
+            with Session(pg_engine) as session:
+                session.execute(delete(Item).where(Item.id == item_id))
+                session.commit()
+        if account_id is not None:
+            with Session(pg_engine) as session:
+                session.execute(delete(Account).where(Account.id == account_id))
+                session.commit()
+
+
+@DB_REQUIRED
 def test_expire_stuck_job_fails_only_stale_queued_and_fetched(
     context: dict[str, Any], harness: SimpleNamespace, pg_engine
 ) -> None:
