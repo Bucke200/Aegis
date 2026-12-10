@@ -175,9 +175,10 @@ def get_submission(
     if row.item_dedup_key:
         item = session.execute(select(Item).where(Item.dedup_key == row.item_dedup_key)).scalar_one_or_none()
     scopes = scoped_vip_ids(session, user)
+    is_submitter = row.submitted_by == user.id
     item_visible = False
     if item is not None:
-        if scopes is None:
+        if scopes is None or is_submitter:
             item_visible = True
         else:
             item_visible = (
@@ -196,7 +197,7 @@ def get_submission(
         item=schemas.ItemSummary.model_validate(item) if item is not None and item_visible else None,
         incident=incident,
         account=schemas.AccountSummary.model_validate(account)
-        if account is not None and (scopes is None or item_visible)
+        if account is not None and (scopes is None or is_submitter or item_visible)
         else None,
     )
 

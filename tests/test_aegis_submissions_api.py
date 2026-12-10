@@ -785,6 +785,103 @@ def test_detail_item_scope_stricter_itemvip_rule(
 
 
 @DB_REQUIRED
+def test_submitter_sees_own_item_and_account_without_itemvip_link(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    url = f"https://example-{suffix}.test/articles/submitter-scope-{suffix}"
+    item_text = f"Fictional submitter item text {suffix}"
+    item_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    try:
+        created = client.post(
+            "/submissions",
+            json={"url": url, "analyst_text": f"Fictional submitter text {suffix}"},
+            headers=_auth(context, "lead"),
+        )
+        assert created.status_code == 202, created.text
+        submission_id = uuid.UUID(created.json()["id"])
+        with Session(pg_engine) as session:
+            account = Account(
+                source=Source.MANUAL,
+                platform_account_id=f"submitter-scope-{suffix}",
+                handle="SubmitterScope",
+                discovered_via=DiscoveredVia.MANUAL_PROFILE,
+                self_labels=[],
+            )
+            session.add(account)
+            session.flush()
+            account_id = account.id
+            item = Item(
+                dedup_key=dedup_key_for(url),
+                source=Source.MANUAL,
+                platform_item_id=url,
+                account_id=account_id,
+                item_type=ItemType.POST,
+                url=url,
+                text=item_text,
+                engagement={},
+                relations={},
+                raw={},
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            submission = session.get(Submission, submission_id)
+            assert submission is not None
+            submission.account_id = account_id
+            session.commit()
+
+        detail = client.get(f"/submissions/{submission_id}", headers=_auth(context, "lead"))
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["item"]["id"] == str(item_id)
+        assert detail.json()["item"]["text"] == item_text
+        assert detail.json()["account"]["id"] == str(account_id)
+
+        admin_detail = client.get(f"/submissions/{submission_id}", headers=_auth(context, "admin"))
+        assert admin_detail.status_code == 200, admin_detail.text
+        assert admin_detail.json()["item"]["id"] == str(item_id)
+        assert admin_detail.json()["account"]["id"] == str(account_id)
+    finally:
+        if item_id is not None:
+            with Session(pg_engine) as session:
+                session.execute(delete(Item).where(Item.id == item_id))
+                session.commit()
+        if account_id is not None:
+            with Session(pg_engine) as session:
+                session.execute(delete(Account).where(Account.id == account_id))
+                session.commit()
+
+
+@DB_REQUIRED
+def test_submitter_sees_own_profile_account(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    login = f"fictional-lead-profile-{suffix}"
+    api_url = f"https://api.github.com/users/{login}"
+    payload = json.loads((FIXTURES / "github-user.json").read_text(encoding="utf-8"))
+    payload["login"] = login
+    harness.fetcher.responses[api_url] = _result(api_url, json.dumps(payload).encode(), content_type="application/json")
+
+    created = client.post(
+        "/submissions",
+        json={"url": f"https://github.com/{login}"},
+        headers=_auth(context, "lead"),
+    )
+    assert created.status_code == 202, created.text
+    submission_id = uuid.UUID(created.json()["id"])
+    row = _row(pg_engine, submission_id)
+    assert row.status is SubmissionStatus.PUBLISHED
+    assert row.account_id is not None
+
+    detail = client.get(f"/submissions/{submission_id}", headers=_auth(context, "lead"))
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["item"] is None
+    assert detail.json()["account"]["id"] == str(row.account_id)
+
+
+@DB_REQUIRED
 def test_patch_existence_oracle_and_admin_still_works(
     client: TestClient, context: dict[str, Any], harness: SimpleNamespace
 ) -> None:
