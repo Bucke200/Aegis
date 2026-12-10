@@ -22,6 +22,7 @@ from aegis.common.events import IncidentChange, parse_incident_event
 from aegis.common.models.collected import Item
 from aegis.common.models.enums import (
     IncidentEventType,
+    IncidentStatus,
     IncidentSubject,
     Severity,
     Source,
@@ -280,6 +281,34 @@ def test_multi_vip_incident_hides_other_vips_from_a_scoped_lead(
     admin_body = admin_detail.json()["incident"]
     assert sorted(admin_body["vip_ids"]) == sorted([context["vip_a"], context["vip_b"]])
     assert context["vip_b_name"] in admin_body["explanation"]
+
+
+@DB_REQUIRED
+def test_bulk_transition_reports_per_item_errors(client: TestClient, context: dict[str, Any], pg_engine) -> None:
+    with Session(pg_engine) as session:
+        item_in_scope = _create_item(session, "bulk in scope item", seed=130)
+        incident_in_scope = _create_incident(session, item_in_scope, context["vip_a_uuid"])
+        item_out_of_scope = _create_item(session, "bulk out of scope item", seed=131)
+        incident_out_of_scope = _create_incident(session, item_out_of_scope, context["vip_b_uuid"])
+        session.commit()
+        in_scope_id = str(incident_in_scope.id)
+        out_of_scope_id = str(incident_out_of_scope.id)
+
+    response = client.post(
+        "/incidents/bulk/status",
+        json={"incident_ids": [in_scope_id, out_of_scope_id, str(uuid.uuid4())], "status": "under_review"},
+        headers=_auth(context, "lead"),
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["applied"] == 1
+    assert len(body["errors"]) == 2
+    assert any(out_of_scope_id in error for error in body["errors"])
+    assert any("not found" in error for error in body["errors"])
+
+    with Session(pg_engine) as session:
+        assert session.get(Incident, uuid.UUID(in_scope_id)).status == IncidentStatus.UNDER_REVIEW
+        assert session.get(Incident, uuid.UUID(out_of_scope_id)).status == IncidentStatus.NEW
 
 
 @DB_REQUIRED

@@ -414,6 +414,13 @@ class IncidentService:
         reason: str | None = None,
         outcome: IncidentOutcome | None = None,
     ) -> tuple[int, list[str]]:
+        """Apply one transition to every incident and report the failures per item.
+
+        The response carries an applied count and one error string per item,
+        so an incident the caller may not touch is reported like any other
+        failure instead of failing the whole request.
+        """
+
         applied = 0
         errors: list[str] = []
         targets: set[uuid.UUID] = set()
@@ -429,7 +436,12 @@ class IncidentService:
             try:
                 self.transition_status(user, live_id, target, reason=reason, outcome=outcome)
                 applied += 1
-            except (InvalidTransitionError, OutcomeRequiredError, MergeReadOnlyError) as error:
+            except (
+                InvalidTransitionError,
+                OutcomeRequiredError,
+                MergeReadOnlyError,
+                IncidentNotFoundError,
+            ) as error:
                 errors.append(f"{incident_id}: {error}")
         return applied, errors
 
