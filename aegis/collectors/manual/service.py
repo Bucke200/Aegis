@@ -38,7 +38,7 @@ from aegis.common.models.enums import DiscoveredVia, Source, SubmissionKind, Sub
 from aegis.common.models.submissions import Submission
 from aegis.common.safe_fetch import BlockedDestinationError, FetchError, SafeFetcher
 from aegis.common.schemas import Author, Collection, Content, ItemV1, load_item
-from aegis.common.text import strip_control_chars
+from aegis.common.text import MAX_EXTRACTED_TEXT_CHARS, strip_control_chars
 from aegis.common.topology import ITEMS_RAW
 
 SessionScopeFactory = Callable[[], AbstractContextManager[Session]]
@@ -364,6 +364,12 @@ class ManualSubmissionService:
             return True
         host = host_of(snapshot.normalized_url)
         platform_id, handle, display_name = self._author_identity(host, snapshot.normalized_url, extraction)
+        platform_id = _sanitized(platform_id) or ""
+        handle = _sanitized(handle) or ""
+        display_name = _sanitized(display_name)
+        bio = _sanitized(extraction.bio) if extraction is not None else None
+        if bio is not None:
+            bio = bio[:MAX_EXTRACTED_TEXT_CHARS]
         item_type = (
             extraction.item_type
             if extraction is not None and extraction.item_type is not None
@@ -393,7 +399,7 @@ class ManualSubmissionService:
                 platform_account_id=platform_id,
                 handle=handle,
                 display_name=display_name,
-                bio=extraction.bio if extraction is not None else None,
+                bio=bio,
                 followers=extraction.followers if extraction is not None else None,
                 following=extraction.following if extraction is not None else None,
                 verified=extraction.verified if extraction is not None else None,
@@ -442,15 +448,18 @@ class ManualSubmissionService:
 
     def _publish_profile(self, snapshot: _Snapshot, extraction: Extraction, extractor_name: str) -> None:
         host = host_of(snapshot.normalized_url)
-        raw_handle = (
-            extraction.handle or extraction.author_platform_account_id or profile_handle(snapshot.normalized_url) or ""
+        raw_handle = _sanitized(
+            extraction.handle or extraction.author_platform_account_id or profile_handle(snapshot.normalized_url)
         )
+        raw_handle = raw_handle or ""
         platform_id = raw_handle.lstrip("@")
         if host in _TELEGRAM_HOSTS or host in {"github.com", "www.github.com", "gist.github.com"}:
             platform_id = platform_id.lower()
         handle = f"@{platform_id}" if host in _TELEGRAM_HOSTS else raw_handle.lstrip("@")
         display_name = _sanitized(extraction.display_name)
         bio = _sanitized(extraction.bio or extraction.text)
+        if bio is not None:
+            bio = bio[:MAX_EXTRACTED_TEXT_CHARS]
         proposed_hash = _profile_hash(
             {
                 "handle": handle,

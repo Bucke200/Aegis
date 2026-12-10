@@ -1135,6 +1135,44 @@ def test_submission_input_bounds(client: TestClient, context: dict[str, Any], ha
 
 
 @DB_REQUIRED
+def test_extracted_author_controls_are_stripped_before_publish(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    url = f"https://example.test/articles/author-controls-{suffix}"
+    html = (FIXTURES / "generic.html").read_text(encoding="utf-8").replace("Sample Gazette", "Sample Gazette\x00")
+    harness.fetcher.responses[url] = _result(url, html.encode("utf-8"))
+
+    item_id: uuid.UUID | None = None
+    try:
+        response = client.post("/submissions", json={"url": url}, headers=_auth(context, "analyst"))
+        assert response.status_code == 202, response.text
+        submission_id = uuid.UUID(response.json()["id"])
+        row = _row(pg_engine, submission_id)
+        assert row.status is SubmissionStatus.PUBLISHED
+        assert row.error is None
+        payload = json.loads(harness.producer.messages[0][1])
+        item = load_item(payload)
+        assert item.author.display_name == "Sample Gazette"
+        assert "\x00" not in item.author.display_name
+
+        with Session(pg_engine) as session:
+            normalized = Normalizer().normalize(session, payload)
+            item_id = uuid.UUID(normalized.item_id)
+            account = session.get(Account, normalized.account_id)
+            assert account is not None
+            assert account.display_name == "Sample Gazette"
+            assert "\x00" not in (account.display_name or "")
+            session.commit()
+    finally:
+        if item_id is not None:
+            with Session(pg_engine) as session:
+                session.execute(delete(Item).where(Item.id == item_id))
+                session.execute(delete(Account).where(Account.platform_account_id == f"unknown:example-{suffix}.test"))
+                session.commit()
+
+
+@DB_REQUIRED
 def test_control_chars_in_url_are_rejected_before_storage(
     client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
 ) -> None:
