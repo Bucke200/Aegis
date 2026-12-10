@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime
 from typing import Any
@@ -387,6 +388,22 @@ class BulkStatusResponse(BaseModel):
     errors: list[str]
 
 
+SLACK_USER_ID_PATTERN = re.compile(r"^[UW][A-Z0-9]{8,16}$")
+
+
+def validate_slack_user_id(value: str | None) -> str | None:
+    """Return a stripped Slack user ID, or None for a blank clearing value."""
+
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if not SLACK_USER_ID_PATTERN.match(stripped):
+        raise ValueError("slack_user_id must match ^[UW][A-Z0-9]{8,16}$")
+    return stripped
+
+
 class UserCreate(BaseModel):
     email: str
     password: str = Field(min_length=8)
@@ -402,8 +419,8 @@ class UserUpdate(BaseModel):
 
     @field_validator("slack_user_id")
     @classmethod
-    def _strip_slack_user_id(cls, value: str | None) -> str | None:
-        return value.strip() if isinstance(value, str) else value
+    def _validate_slack_user_id(cls, value: str | None) -> str | None:
+        return validate_slack_user_id(value)
 
 
 class UserRead(BaseModel):
@@ -441,8 +458,8 @@ class MeUpdate(BaseModel):
 
     @field_validator("slack_user_id")
     @classmethod
-    def _strip_slack_user_id(cls, value: str | None) -> str | None:
-        return value.strip() if isinstance(value, str) else value
+    def _validate_slack_user_id(cls, value: str | None) -> str | None:
+        return validate_slack_user_id(value)
 
 
 class SubmissionCreate(BaseModel):

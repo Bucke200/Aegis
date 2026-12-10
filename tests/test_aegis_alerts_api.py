@@ -577,24 +577,24 @@ def test_rule_patch_and_delete_scope(client: TestClient, context: dict[str, Any]
 def test_slack_user_id_admin_patch_and_me(client: TestClient, context: dict[str, Any], pg_engine: Engine) -> None:
     analyst_id = str(context["user_ids"]["analyst"])
     patched = client.patch(
-        f"/users/{analyst_id}", json={"slack_user_id": "U_ADMIN_SET"}, headers=_auth(context, "admin")
+        f"/users/{analyst_id}", json={"slack_user_id": "UADMINSET1"}, headers=_auth(context, "admin")
     )
     assert patched.status_code == 200, patched.text
-    assert patched.json()["slack_user_id"] == "U_ADMIN_SET"
+    assert patched.json()["slack_user_id"] == "UADMINSET1"
 
     me = client.get("/auth/me", headers=_auth(context, "analyst"))
     assert me.status_code == 200
-    assert me.json()["user"]["slack_user_id"] == "U_ADMIN_SET"
+    assert me.json()["user"]["slack_user_id"] == "UADMINSET1"
 
-    updated = client.patch("/auth/me", json={"slack_user_id": "U_ME"}, headers=_auth(context, "analyst"))
+    updated = client.patch("/auth/me", json={"slack_user_id": "UME0000001"}, headers=_auth(context, "analyst"))
     assert updated.status_code == 200
-    assert updated.json()["user"]["slack_user_id"] == "U_ME"
+    assert updated.json()["user"]["slack_user_id"] == "UME0000001"
 
     cleared = client.patch("/auth/me", json={"slack_user_id": ""}, headers=_auth(context, "analyst"))
     assert cleared.status_code == 200
     assert cleared.json()["user"]["slack_user_id"] is None
 
-    set_again = client.patch("/auth/me", json={"slack_user_id": "U_ME2"}, headers=_auth(context, "analyst"))
+    set_again = client.patch("/auth/me", json={"slack_user_id": "UME0000002"}, headers=_auth(context, "analyst"))
     assert set_again.status_code == 200
     nulled = client.patch("/auth/me", json={"slack_user_id": None}, headers=_auth(context, "analyst"))
     assert nulled.status_code == 200
@@ -614,8 +614,52 @@ def test_slack_user_id_admin_patch_and_me(client: TestClient, context: dict[str,
         )
     assert actions
 
-    assert client.patch("/auth/me", json={"slack_user_id": "U_X"}).status_code == 401
+    assert client.patch("/auth/me", json={"slack_user_id": "UX00000001"}).status_code == 401
     forbidden = client.patch(
-        f"/users/{analyst_id}", json={"slack_user_id": "U_HACK"}, headers=_auth(context, "analyst")
+        f"/users/{analyst_id}", json={"slack_user_id": "UHACK00001"}, headers=_auth(context, "analyst")
     )
     assert forbidden.status_code == 403
+
+
+def test_slack_user_id_shared_validator() -> None:
+    from pydantic import ValidationError
+
+    from aegis.api.schemas import MeUpdate, UserUpdate, validate_slack_user_id
+
+    assert validate_slack_user_id("U12345678") == "U12345678"
+    assert validate_slack_user_id(" W12345678 ") == "W12345678"
+    assert validate_slack_user_id("") is None
+    assert validate_slack_user_id(None) is None
+    with pytest.raises(ValueError, match="slack_user_id"):
+        validate_slack_user_id("U123")
+    with pytest.raises(ValidationError):
+        MeUpdate(slack_user_id="bad-id")
+    with pytest.raises(ValidationError):
+        UserUpdate(slack_user_id="bad-id")
+
+
+@DB_REQUIRED
+def test_slack_user_id_format_and_duplicate_rejected(client: TestClient, context: dict[str, Any]) -> None:
+    for invalid in ("slack-user", "U123", "U1234567!", "X12345678"):
+        assert (
+            client.patch("/auth/me", json={"slack_user_id": invalid}, headers=_auth(context, "analyst")).status_code
+            == 422
+        )
+    lead_id = str(context["user_ids"]["lead"])
+    assert (
+        client.patch(f"/users/{lead_id}", json={"slack_user_id": "bad"}, headers=_auth(context, "admin")).status_code
+        == 422
+    )
+
+    duplicate_id = "UDUPLICATE1"
+    set_own = client.patch("/auth/me", json={"slack_user_id": duplicate_id}, headers=_auth(context, "analyst"))
+    assert set_own.status_code == 200, set_own.text
+    lead_attempt = client.patch("/auth/me", json={"slack_user_id": duplicate_id}, headers=_auth(context, "lead"))
+    assert lead_attempt.status_code == 409
+    viewer_id = str(context["user_ids"]["viewer"])
+    admin_attempt = client.patch(
+        f"/users/{viewer_id}", json={"slack_user_id": duplicate_id}, headers=_auth(context, "admin")
+    )
+    assert admin_attempt.status_code == 409
+    lead_me = client.get("/auth/me", headers=_auth(context, "lead"))
+    assert lead_me.json()["user"]["slack_user_id"] is None

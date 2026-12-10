@@ -6,8 +6,10 @@ import uuid
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from aegis.api.schemas import validate_slack_user_id
 from aegis.api.security import hash_password
 from aegis.common.audit import record
 from aegis.common.models.enums import UserRole
@@ -20,6 +22,10 @@ class UserNotFoundError(LookupError):
 
 class DuplicateUserError(ValueError):
     """Raised when an email is already registered."""
+
+
+class DuplicateSlackUserIdError(ValueError):
+    """Raised when a Slack user ID is already assigned to another user."""
 
 
 class RevealPermissionError(ValueError):
@@ -137,6 +143,7 @@ class UserService:
     ) -> User:
         user = self.get_user(user_id)
         changes: dict[str, Any] = {}
+        slack_user_id_changed_to: str | None = None
         if display_name is not None and display_name != user.display_name:
             changes["display_name"] = {"from": user.display_name, "to": display_name}
             user.display_name = display_name
@@ -149,10 +156,11 @@ class UserService:
             changes["is_active"] = {"from": user.is_active, "to": is_active}
             user.is_active = is_active
         if slack_user_id is not None:
-            normalized_slack_id = slack_user_id.strip() or None
+            normalized_slack_id = validate_slack_user_id(slack_user_id)
             if normalized_slack_id != user.slack_user_id:
                 changes["slack_user_id"] = {"from": user.slack_user_id, "to": normalized_slack_id}
                 user.slack_user_id = normalized_slack_id
+                slack_user_id_changed_to = normalized_slack_id
         if changes:
             record(
                 self.session,
@@ -161,7 +169,13 @@ class UserService:
                 details=changes,
                 actor_id=actor_id,
             )
-            self.session.flush()
+            try:
+                self.session.flush()
+            except IntegrityError as error:
+                self.session.rollback()
+                if slack_user_id_changed_to is not None and "slack_user_id" in str(error):
+                    raise DuplicateSlackUserIdError("slack_user_id already in use") from error
+                raise
         return user
 
     def reset_password(self, user_id: uuid.UUID, password: str) -> User:

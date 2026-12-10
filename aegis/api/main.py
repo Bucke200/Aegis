@@ -26,6 +26,7 @@ from aegis.api.services.incidents import (
     OutcomeRequiredError,
 )
 from aegis.api.services.users import (
+    DuplicateSlackUserIdError,
     DuplicateUserError,
     RevealPermissionError,
     UserNotFoundError,
@@ -100,6 +101,10 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(DuplicateUserError)
     async def _user_conflict(request: Request, exc: DuplicateUserError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.exception_handler(DuplicateSlackUserIdError)
+    async def _slack_user_id_conflict(request: Request, exc: DuplicateSlackUserIdError) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(RevealPermissionError)
