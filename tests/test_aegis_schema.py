@@ -395,21 +395,21 @@ def test_alert_delivery_kind_check_rejects_unknown_values(db_session: Session) -
     )
     db_session.commit()
 
-    db_session.execute(
-        text(
-            "INSERT INTO alert_deliveries (id, alert_id, channel, recipient, kind) "
-            "VALUES (gen_random_uuid(), :alert_id, 'email', 'team@example.test', 'carrier-pigeon')"
-        ),
-        {"alert_id": alert_id},
-    )
     with pytest.raises(IntegrityError):
+        db_session.execute(
+            text(
+                "INSERT INTO alert_deliveries (id, alert_id, channel, recipient, status, kind) "
+                "VALUES (gen_random_uuid(), :alert_id, 'email', 'team@example.test', 'pending', 'carrier-pigeon')"
+            ),
+            {"alert_id": alert_id},
+        )
         db_session.commit()
     db_session.rollback()
 
     db_session.execute(
         text(
-            "INSERT INTO alert_deliveries (id, alert_id, channel, recipient, kind) "
-            "VALUES (gen_random_uuid(), :alert_id, 'email', 'team@example.test', 'initial')"
+            "INSERT INTO alert_deliveries (id, alert_id, channel, recipient, status, kind) "
+            "VALUES (gen_random_uuid(), :alert_id, 'email', 'team@example.test', 'pending', 'initial')"
         ),
         {"alert_id": alert_id},
     )
