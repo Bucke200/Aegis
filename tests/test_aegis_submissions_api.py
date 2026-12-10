@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import threading
 import uuid
@@ -18,6 +19,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import pytest
+import structlog
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.orm import Session
@@ -156,6 +158,19 @@ def _cleanup_context(pg_engine: Any, user_ids: list[uuid.UUID], vip_ids: list[uu
         except Exception:
             session.rollback()
             raise
+
+
+@pytest.fixture
+def stdlib_structlog() -> Iterator[None]:
+    previous = structlog.get_config()
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.make_filtering_bound_logger(logging.DEBUG),
+    )
+    try:
+        yield
+    finally:
+        structlog.configure(**previous)
 
 
 @pytest.fixture
@@ -1829,6 +1844,52 @@ def test_expire_stuck_job_fails_only_stale_queued_and_fetched(
     assert _row(pg_engine, ids["fresh"]).status is SubmissionStatus.QUEUED
     assert _row(pg_engine, ids["fresh_fetched"]).status is SubmissionStatus.FETCHED
     assert _row(pg_engine, ids["old_needs_text"]).status is SubmissionStatus.NEEDS_TEXT
+
+
+@DB_REQUIRED
+def test_expire_stuck_logs_the_failed_submission_ids(
+    context: dict[str, Any], harness: SimpleNamespace, pg_engine, caplog, stdlib_structlog
+) -> None:
+    suffix = context["suffix"]
+    url = f"https://example.test/expire-log-{suffix}"
+    with Session(pg_engine) as session:
+        row = Submission(
+            url=url,
+            normalized_url=url,
+            kind=SubmissionKind.UNKNOWN,
+            submitted_by=context["user_ids"]["analyst"],
+            status=SubmissionStatus.QUEUED,
+            item_dedup_key=dedup_key_for(url),
+        )
+        session.add(row)
+        session.commit()
+        submission_id = row.id
+
+    stale_moment = datetime.now(UTC) - timedelta(minutes=11)
+    service = ManualSubmissionService(
+        session_scope_factory=harness.pg_scope,
+        fetcher=harness.fetcher,
+        producer=harness.producer,
+        clock=lambda: stale_moment,
+    )
+    service._update(submission_id, status=SubmissionStatus.FETCHED)
+
+    with Session(pg_engine) as session:
+        fetched = session.get(Submission, submission_id)
+        assert fetched is not None
+        assert fetched.status is SubmissionStatus.FETCHED
+        assert fetched.updated_at < datetime.now(UTC) - timedelta(minutes=10)
+
+    with caplog.at_level(logging.INFO):
+        expired = expire_stuck(session_scope_factory=harness.pg_scope, now=datetime.now(UTC))
+
+    assert expired >= 1
+    row = _row(pg_engine, submission_id)
+    assert row.status is SubmissionStatus.FAILED
+    assert row.error == "submission expired before processing"
+    records = [record for record in caplog.records if "submissions_expired" in record.getMessage()]
+    assert records
+    assert str(submission_id) in records[0].getMessage()
 
 
 @DB_REQUIRED
