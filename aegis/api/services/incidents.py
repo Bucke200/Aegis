@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from aegis.api.dependencies import scoped_vip_ids
 from aegis.common.events import IncidentChange, build_incident_event
+from aegis.common.logging import get_logger
 from aegis.common.masking import redact_vip_names
 from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import (
@@ -50,6 +51,8 @@ ALLOWED_TRANSITIONS: dict[IncidentStatus, set[IncidentStatus]] = {
 REOPEN_FROM = {IncidentStatus.RESOLVED, IncidentStatus.FALSE_POSITIVE}
 EDIT_ROLES = {UserRole.ANALYST, UserRole.LEAD, UserRole.ADMIN}
 REOPEN_ROLES = {UserRole.LEAD, UserRole.ADMIN}
+
+_log = get_logger("aegis.incidents")
 
 
 class IncidentNotFoundError(LookupError):
@@ -262,8 +265,16 @@ class IncidentService:
         return self._enrich([incident], scoped_vip_ids(self.session, user))[0]
 
     def _scoped_incident(self, incident_id: uuid.UUID, scopes: set[uuid.UUID] | None) -> Incident:
+        """Return the incident if the caller may see it.
+
+        A missing incident and an incident outside the caller's scope raise
+        the same error, so the response cannot tell a scoped reader which
+        incident ids exist. The real reason is logged server-side.
+        """
+
         incident = self.session.get(Incident, incident_id)
         if incident is None:
+            _log.warning("incident_not_found", incident_id=str(incident_id), reason="missing")
             raise IncidentNotFoundError(f"incident {incident_id} not found")
         if (
             scopes is not None
@@ -273,7 +284,8 @@ class IncidentService:
                 .where(IncidentVip.vip_id.in_(scopes))
             ).first()
         ):
-            raise IncidentNotFoundError(f"incident {incident_id} not in your scope")
+            _log.warning("incident_not_found", incident_id=str(incident_id), reason="out_of_scope")
+            raise IncidentNotFoundError(f"incident {incident_id} not found")
         return incident
 
     def detail(self, user: User, incident_id: uuid.UUID) -> dict[str, Any]:
@@ -447,7 +459,9 @@ class IncidentService:
 
         The response carries an applied count and one error string per item,
         so an incident the caller may not touch is reported like any other
-        failure instead of failing the whole request.
+        failure instead of failing the whole request. An incident that is
+        missing and one outside the caller's scope carry the same error
+        string, so the response cannot be used to probe for incident ids.
         """
 
         applied = 0
@@ -456,7 +470,7 @@ class IncidentService:
         for incident_id in incident_ids:
             incident = self.session.get(Incident, incident_id)
             if incident is None:
-                errors.append(f"{incident_id}: not found")
+                errors.append(f"incident {incident_id} not found")
                 continue
             live_id = incident.merged_into_id or incident.id
             if live_id in targets:
@@ -465,11 +479,12 @@ class IncidentService:
             try:
                 self._transition(user, live_id, target, reason=reason, outcome=outcome)
                 applied += 1
+            except IncidentNotFoundError:
+                errors.append(f"incident {incident_id} not found")
             except (
                 InvalidTransitionError,
                 OutcomeRequiredError,
                 MergeReadOnlyError,
-                IncidentNotFoundError,
             ) as error:
                 errors.append(f"{incident_id}: {error}")
         return applied, errors

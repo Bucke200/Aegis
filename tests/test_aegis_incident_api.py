@@ -354,6 +354,47 @@ def test_mutation_responses_carry_the_callers_vip_scope(client: TestClient, cont
 
 
 @DB_REQUIRED
+def test_missing_and_out_of_scope_incidents_are_indistinguishable(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    with Session(pg_engine) as session:
+        item = _create_item(session, "indistinguishable item", seed=150)
+        incident = _create_incident(session, item, context["vip_b_uuid"])
+        session.commit()
+        out_of_scope_id = str(incident.id)
+
+    missing_id = str(uuid.uuid4())
+    missing = client.get(f"/incidents/{missing_id}", headers=_auth(context, "lead"))
+    out_of_scope = client.get(f"/incidents/{out_of_scope_id}", headers=_auth(context, "lead"))
+    assert missing.status_code == out_of_scope.status_code == 404
+    assert missing.json().keys() == out_of_scope.json().keys()
+    assert missing.json()["detail"].replace(missing_id, "") == out_of_scope.json()["detail"].replace(
+        out_of_scope_id, ""
+    )
+
+    transition = client.post(
+        f"/incidents/{out_of_scope_id}/status",
+        json={"status": "under_review"},
+        headers=_auth(context, "lead"),
+    )
+    assert transition.status_code == 404
+    assert transition.json()["detail"] == missing.json()["detail"].replace(missing_id, out_of_scope_id)
+
+    bulk = client.post(
+        "/incidents/bulk/status",
+        json={"incident_ids": [missing_id, out_of_scope_id], "status": "under_review"},
+        headers=_auth(context, "lead"),
+    )
+    assert bulk.status_code == 200, bulk.text
+    errors = bulk.json()["errors"]
+    assert len(errors) == 2
+    assert errors[0].replace(missing_id, "") == errors[1].replace(out_of_scope_id, "")
+
+    with Session(pg_engine) as session:
+        assert session.get(Incident, uuid.UUID(out_of_scope_id)).status == IncidentStatus.NEW
+
+
+@DB_REQUIRED
 def test_bulk_transition_reports_per_item_errors(client: TestClient, context: dict[str, Any], pg_engine) -> None:
     with Session(pg_engine) as session:
         item_in_scope = _create_item(session, "bulk in scope item", seed=130)
