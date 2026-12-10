@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import uuid
 from collections.abc import Iterator
@@ -14,6 +15,7 @@ from typing import Any
 
 import pybreaker
 import pytest
+import structlog
 from sqlalchemy import delete, event, select
 from sqlalchemy.orm import Session
 
@@ -109,6 +111,19 @@ def _context(
         session_scope_factory=_fake_scope(store),
         settings=resolved,
     )
+
+
+@pytest.fixture
+def stdlib_structlog() -> Iterator[None]:
+    previous = structlog.get_config()
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.make_filtering_bound_logger(logging.DEBUG),
+    )
+    try:
+        yield
+    finally:
+        structlog.configure(**previous)
 
 
 def _item(platform_item_id: str | None = None, source: Source = Source.TELEGRAM) -> ItemV1:
@@ -311,6 +326,22 @@ def test_health_transitions() -> None:
     assert row.last_item_at == item_at
 
 
+def test_health_last_item_at_never_moves_backwards() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    reporter = HealthReporter(Source.TELEGRAM, session_scope_factory=_fake_scope(store))
+    newer = datetime(2026, 10, 2, 3, 4, 5, tzinfo=UTC)
+    older = datetime(2026, 10, 1, 3, 4, 5, tzinfo=UTC)
+
+    reporter.record_success(item_at=newer)
+    assert store[("source_health", "telegram")].last_item_at == newer
+
+    reporter.record_success(item_at=older)
+    assert store[("source_health", "telegram")].last_item_at == newer
+
+    reporter.record_success(item_at=newer + timedelta(days=1))
+    assert store[("source_health", "telegram")].last_item_at == newer + timedelta(days=1)
+
+
 async def test_token_bucket_waits_for_reset_header() -> None:
     now = [1000.0]
     sleeps: list[float] = []
@@ -359,6 +390,26 @@ def test_health_error_sanitized_at_write() -> None:
     assert sanitize_health_error("boom") == "str: boom"
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "HTTPS://user:s3cret@example.test/path",
+        "postgresql+psycopg://aegis:s3cret@db.example.test:5432/aegis",
+        "amqp://aegis:s3cret@rabbit.example.test/",
+    ],
+)
+def test_health_error_sanitizes_any_scheme_url(url: str) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    reporter = HealthReporter(Source.TELEGRAM, session_scope_factory=_fake_scope(store))
+    reporter.record_failure(RuntimeError(f"connection failed: {url}"))
+    stored = store[("source_health", "telegram")].last_error
+    assert stored is not None
+    assert "<url>" in stored
+    assert "://" not in stored
+    assert "s3cret" not in stored
+    assert "example.test" not in stored
+
+
 async def test_token_bucket_epoch_reset_is_absolute() -> None:
     now = [1_800_000_000.0]
     sleeps: list[float] = []
@@ -396,12 +447,59 @@ async def test_token_bucket_sleep_capped_at_max_wait() -> None:
         sleeps.append(seconds)
         now[0] += seconds
 
-    bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep, max_wait=60.0)
+    bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep, max_wait=60.0, total_max_wait_seconds=10000.0)
     bucket.update_from_headers({"retry-after": "5000"})
     await bucket.acquire()
     assert sleeps
     assert max(sleeps) <= 60.0
     assert now[0] >= 6000.0
+
+
+async def test_token_bucket_raises_when_total_wait_budget_is_exhausted() -> None:
+    now = [1000.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep, max_wait=60.0, total_max_wait_seconds=120.0)
+    bucket.update_from_headers({"X-RateLimit-Reset": "100000"})
+    with pytest.raises(CollectorRateLimitError) as excinfo:
+        await bucket.acquire()
+    assert excinfo.value.retry_after == 60.0
+    assert sum(sleeps) <= 120.0
+    assert len(sleeps) <= 2
+
+
+async def test_token_bucket_raises_on_infinite_reset() -> None:
+    now = [1000.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep, max_wait=60.0, total_max_wait_seconds=120.0)
+    bucket.update_from_headers({"X-RateLimit-Reset": "inf"})
+    with pytest.raises(CollectorRateLimitError):
+        await bucket.acquire()
+    assert len(sleeps) <= 2
+    assert sum(sleeps) <= 120.0
+
+
+async def test_token_bucket_small_wait_stays_within_budget() -> None:
+    now = [1000.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep, max_wait=60.0, total_max_wait_seconds=120.0)
+    bucket.update_from_headers({"retry-after": "30"})
+    await bucket.acquire()
+    assert sleeps == [30.0]
 
 
 async def test_breaker_rate_limit_errors_do_not_open_and_propagate() -> None:
@@ -498,6 +596,38 @@ async def test_breaker_half_open_concurrent_call_queues_behind_trial() -> None:
     assert context.breaker("fake-dep").current_state == "closed"
 
 
+async def test_breaker_queued_caller_rejected_when_half_open_trial_fails() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    context = _context(store, threshold=2)
+    calls: list[int] = []
+    await _open_breaker(context, "fake-dep", calls)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    bodies = 0
+
+    async def failing_trial() -> str:
+        nonlocal bodies
+        bodies += 1
+        entered.set()
+        await release.wait()
+        raise RuntimeError("dependency down")
+
+    first = asyncio.create_task(context.call_dependency("fake-dep", failing_trial))
+    await entered.wait()
+    second = asyncio.create_task(context.call_dependency("fake-dep", failing_trial))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not second.done()
+    assert bodies == 1
+    release.set()
+    with pytest.raises(pybreaker.CircuitBreakerError):
+        await first
+    with pytest.raises(pybreaker.CircuitBreakerError):
+        await second
+    assert bodies == 1
+    assert context.breaker("fake-dep").current_state == "open"
+
+
 async def test_breaker_opens_and_health_shows_degraded() -> None:
     store: dict[tuple[str, str], Any] = {}
     context = _context(store, threshold=2)
@@ -587,6 +717,48 @@ async def test_runner_skips_poll_when_no_enabled_targets() -> None:
     assert await run_collector(CountingCollector(), context, interval_seconds=0, max_polls=2) == 0
     assert polls == 0
     assert store == {}
+
+
+async def test_runner_polls_collector_that_does_not_need_targets() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    context = _context(store, source=Source.GITHUB)
+    polls = 0
+    seen_targets: list[list[CollectorTarget]] = []
+
+    class GlobalCollector(Collector):
+        source = Source.GITHUB
+        requires_targets = False
+
+        async def poll(self, ctx: CollectorContext) -> int:
+            nonlocal polls
+            polls += 1
+            seen_targets.append(list(ctx.targets))
+            return 0
+
+    assert await run_collector(GlobalCollector(), context, interval_seconds=0, max_polls=2) == 0
+    assert polls == 2
+    assert seen_targets == [[], []]
+
+
+async def test_runner_warns_once_when_no_enabled_targets(
+    caplog: pytest.LogCaptureFixture, stdlib_structlog: None
+) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    context = _context(store)
+    polls = 0
+
+    class CountingCollector(Collector):
+        source = Source.TELEGRAM
+
+        async def poll(self, ctx: CollectorContext) -> int:
+            nonlocal polls
+            polls += 1
+            return 0
+
+    assert await run_collector(CountingCollector(), context, interval_seconds=0, max_polls=3) == 0
+    assert polls == 0
+    warnings = [record for record in caplog.records if "collector_no_enabled_targets" in record.getMessage()]
+    assert len(warnings) == 1
 
 
 async def test_runner_auth_failure_stops_polling() -> None:

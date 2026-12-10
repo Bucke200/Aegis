@@ -97,11 +97,20 @@ def api(pg_engine) -> Iterator[dict[str, object]]:
         ("münchen.de", "xn--mnchen-3ya.de"),
         ("xn--mnchen-3ya.de", "xn--mnchen-3ya.de"),
         ("  Official.Example.Test  ", "official.example.test"),
+        ("faß.de", "xn--fa-hia.de"),
+        ("xn--fa-hia.de", "xn--fa-hia.de"),
+        ("FAß.DE", "xn--fa-hia.de"),
+        ("XN--FA-HIA.DE", "xn--fa-hia.de"),
     ],
 )
 def test_domain_canonicalisation(raw: str, expected: str) -> None:
     assert canonical_domain(raw) == expected
     assert DomainCreate(domain=raw).domain == expected
+
+
+def test_domain_canonicalisation_collapses_unicode_and_punycode() -> None:
+    assert canonical_domain("faß.de") == canonical_domain("xn--fa-hia.de") == "xn--fa-hia.de"
+    assert canonical_domain("FAß.DE") == canonical_domain("xn--fa-hia.de")
 
 
 @pytest.mark.parametrize(
@@ -120,6 +129,9 @@ def test_domain_canonicalisation(raw: str, expected: str) -> None:
         "example.com?x=1",
         "example.com#frag",
         "a" * 64 + ".com",
+        "xn--a",
+        "xn--",
+        "xn--not-valid",
     ],
 )
 def test_domain_canonicalisation_rejects_invalid(raw: str) -> None:
@@ -269,7 +281,16 @@ def test_vip_domain_delete_cascades_with_vip(api: dict[str, object]) -> None:
 def test_vip_domain_create_canonicalises_and_rejects_invalid(api: dict[str, object]) -> None:
     client: TestClient = api["client"]  # type: ignore[assignment]
     vip_id = api["vip_id"]
-    for raw in ("   ", "https://example.com/x", "exa mple.com", "a..b", "-bad.com", "bad-.com", "example.com:8080"):
+    for raw in (
+        "   ",
+        "https://example.com/x",
+        "exa mple.com",
+        "a..b",
+        "-bad.com",
+        "bad-.com",
+        "example.com:8080",
+        "xn--a",
+    ):
         response = client.post(f"/vips/{vip_id}/domains", json={"domain": raw}, headers=_headers(api, "lead"))
         assert response.status_code == 422, raw
 
@@ -288,6 +309,11 @@ def test_vip_domain_create_canonicalises_and_rejects_invalid(api: dict[str, obje
     )
     assert unicode_created.status_code == 201
     assert unicode_created.json()["domain"] == "xn--mnchen-3ya.de"
+
+    punycode_duplicate = client.post(
+        f"/vips/{vip_id}/domains", json={"domain": "XN--MNCHEN-3YA.de"}, headers=_headers(api, "lead")
+    )
+    assert punycode_duplicate.status_code == 409
 
     listed = client.get(f"/vips/{vip_id}/domains", headers=_headers(api, "admin"))
     assert listed.status_code == 200

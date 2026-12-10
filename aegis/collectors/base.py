@@ -52,6 +52,8 @@ SessionScopeFactory = Callable[[], AbstractContextManager[Session]]
 
 T = TypeVar("T")
 
+_URL_PATTERN = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
+
 
 class CollectorAuthError(Exception):
     """An external dependency rejected the collector's credentials."""
@@ -74,7 +76,7 @@ def sanitize_health_error(error: Exception | str) -> str:
     the ``/sources/health`` response.
     """
 
-    message = re.sub(r"https?://\S+", "<url>", str(error))
+    message = _URL_PATTERN.sub("<url>", str(error))
     message = re.sub(r"[\r\n]+", " ", message).strip()
     return f"{type(error).__name__}: {message}"[:200]
 
@@ -82,7 +84,11 @@ def sanitize_health_error(error: Exception | str) -> str:
 def _breaker_opened_at(breaker: pybreaker.CircuitBreaker) -> datetime | None:
     storage: Any = getattr(breaker, "_state_storage", None)
     opened_at: Any = getattr(storage, "opened_at", None) if storage is not None else None
-    return opened_at if isinstance(opened_at, datetime) else None
+    if not isinstance(opened_at, datetime):
+        return None
+    if opened_at.tzinfo is None:
+        return opened_at.replace(tzinfo=UTC)
+    return opened_at
 
 
 def poll_interval_for(settings: Settings, source: Source) -> float:
@@ -111,7 +117,10 @@ class TokenBucket:
     ``Retry-After`` may be delay-seconds or an HTTP-date. ``X-RateLimit-Reset``
     values greater than 1e9 are epoch seconds; smaller values are relative
     seconds from now. Every individual sleep is capped at ``max_wait``
-    seconds so a far-future reset cannot produce one unbounded sleep.
+    seconds so a far-future reset cannot produce one unbounded sleep, and
+    the waits of one ``acquire`` call are capped in total by
+    ``total_max_wait_seconds`` so a far-future reset cannot keep a poll
+    waiting forever: the call raises ``CollectorRateLimitError`` instead.
     """
 
     def __init__(
@@ -122,6 +131,7 @@ class TokenBucket:
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         max_wait: float = 3600.0,
+        total_max_wait_seconds: float = 3600.0,
     ) -> None:
         if capacity <= 0:
             raise ValueError("capacity must be positive")
@@ -129,9 +139,12 @@ class TokenBucket:
             raise ValueError("refill_rate_per_second must be positive")
         if max_wait <= 0:
             raise ValueError("max_wait must be positive")
+        if total_max_wait_seconds <= 0:
+            raise ValueError("total_max_wait_seconds must be positive")
         self.capacity = capacity
         self.refill_rate_per_second = refill_rate_per_second
         self.max_wait = max_wait
+        self.total_max_wait_seconds = total_max_wait_seconds
         self._clock = clock
         self._sleep = sleep
         self._tokens = float(capacity)
@@ -170,19 +183,30 @@ class TokenBucket:
         return moment.timestamp()
 
     async def acquire(self) -> None:
-        """Wait until one token is available and consume it."""
+        """Wait until one token is available and consume it.
 
+        Raises ``CollectorRateLimitError`` when the next wait would push
+        the total wait of this call past ``total_max_wait_seconds``.
+        """
+
+        started_at = self._clock()
         while True:
             now = self._clock()
             self._refill(now)
             if self._reset_at is not None and now < self._reset_at:
-                await self._sleep(min(self._reset_at - now, self.max_wait))
+                await self._wait(min(self._reset_at - now, self.max_wait), started_at)
                 continue
             self._reset_at = None
             if self._tokens >= 1:
                 self._tokens -= 1
                 return
-            await self._sleep(min((1 - self._tokens) / self.refill_rate_per_second, self.max_wait))
+            await self._wait(min((1 - self._tokens) / self.refill_rate_per_second, self.max_wait), started_at)
+
+    async def _wait(self, wait: float, started_at: float) -> None:
+        remaining = self.total_max_wait_seconds - (self._clock() - started_at)
+        if wait > remaining:
+            raise CollectorRateLimitError("rate limit wait budget exceeded", retry_after=wait)
+        await self._sleep(wait)
 
     def _refill(self, now: float) -> None:
         elapsed = max(now - self._updated_at, 0.0)
@@ -219,7 +243,7 @@ class HealthReporter:
             row.consecutive_failures = 0
             row.last_error = None
             row.checked_at = now
-            if item_at is not None:
+            if item_at is not None and (row.last_item_at is None or item_at > row.last_item_at):
                 row.last_item_at = item_at
             session.flush()
 
@@ -452,9 +476,18 @@ class CollectorContext:
 
 
 class Collector(ABC):
-    """Base class for source collectors; subclasses implement :meth:`poll`."""
+    """Base class for source collectors; subclasses implement :meth:`poll`.
+
+    ``requires_targets`` is ``True`` for collectors whose work is
+    target-driven: they poll each enabled ``collector_targets`` row and
+    have nothing to do without one. Collectors whose work is global or
+    derived from VIP aliases, handles, and domains rather than from
+    targets — the GitHub collector of WP-13, for example — set it to
+    ``False`` and run even when no target is enabled.
+    """
 
     source: Source
+    requires_targets: bool = True
 
     @abstractmethod
     async def poll(self, context: CollectorContext) -> int:

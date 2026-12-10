@@ -43,16 +43,25 @@ async def run_collector(
     interval_seconds: float,
     max_polls: int | None = None,
 ) -> int:
-    """Poll on the source interval until stopped, ``max_polls``, or auth failure."""
+    """Poll on the source interval until stopped, ``max_polls``, or auth failure.
+
+    A collector that needs targets is skipped, with a warning, while no
+    target is enabled; the warning is logged once per source for the life
+    of this loop. A collector that does not need targets polls with an
+    empty target list.
+    """
 
     log = get_logger("collectors.runner")
     polls = 0
+    warned_no_targets: set[str] = set()
     while max_polls is None or polls < max_polls:
         polls += 1
         try:
             context.targets = context.enabled_targets()
-            if not context.targets:
-                log.warning("collector_no_enabled_targets", source=collector.source.value)
+            if not context.targets and collector.requires_targets:
+                if collector.source.value not in warned_no_targets:
+                    warned_no_targets.add(collector.source.value)
+                    log.warning("collector_no_enabled_targets", source=collector.source.value)
             else:
                 await collector.run_once(context)
         except CollectorAuthError:
