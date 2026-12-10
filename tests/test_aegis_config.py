@@ -10,6 +10,7 @@ def test_defaults_load() -> None:
     assert settings.database_url.startswith("postgresql+psycopg://")
     assert settings.api_port == 8000
     assert settings.minio_media_bucket == "aegis-media"
+    assert settings.dashboard_base_url == "http://localhost:5173"
 
 
 def test_environment_override(monkeypatch) -> None:

@@ -108,6 +108,7 @@ class Settings(BaseSettings):
     collector_stale_after_seconds: int = 900
     collector_stale_after_seconds_telegram: int = 900
     collector_stale_after_seconds_github: int = 21600
+    dashboard_base_url: str = "http://localhost:5173"
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod

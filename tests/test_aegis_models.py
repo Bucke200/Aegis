@@ -8,7 +8,10 @@ from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 import aegis.common.models  # noqa: F401
 from aegis.common.db import Base
 from aegis.common.models.enums import (
+    AlertDeliveryKind,
+    AlertKind,
     DetectionScope,
+    DigestInterval,
     IncidentStatus,
     IncidentSubject,
     InputVariant,
@@ -46,6 +49,7 @@ EXPECTED_TABLES = {
     "media",
     "official_accounts",
     "outbox",
+    "processed_events",
     "reference_media",
     "refresh_tokens",
     "saved_searches",
@@ -72,6 +76,51 @@ def test_enum_columns_store_values() -> None:
     assert IncidentSubject.ACCOUNT.value == "account"
     assert DetectionScope.ITEM.value == "item"
     assert InputVariant.OCR_TEXT.value == "ocr_text"
+    assert {kind.value for kind in AlertKind} == {"immediate", "digest", "escalation", "assignment"}
+    assert {kind.value for kind in AlertDeliveryKind} == {"initial", "update", "escalation", "digest", "assignment"}
+    assert {interval.value for interval in DigestInterval} == {"hourly", "daily"}
+
+
+def test_alerting_columns_and_processed_events() -> None:
+    alert_rules = Base.metadata.tables["alert_rules"]
+    assert {
+        "name",
+        "enabled",
+        "recipients",
+        "digest_severities",
+        "digest_interval",
+        "timezone",
+        "created_by",
+    } <= set(alert_rules.c.keys())
+    assert alert_rules.c.timezone.nullable is False
+    assert alert_rules.c.enabled.nullable is False
+
+    alerts = Base.metadata.tables["alerts"]
+    assert {
+        "group_key",
+        "vip_id",
+        "severity",
+        "threat_type",
+        "kind",
+        "window_ends_at",
+        "last_update_sent_at",
+        "acknowledged_at",
+        "acknowledged_by",
+        "escalated_at",
+        "digest_sent_at",
+    } <= set(alerts.c.keys())
+    assert alerts.c.group_key.nullable is False
+    index_columns = {(idx.name, tuple(col.name for col in idx.columns)) for idx in alerts.indexes}
+    assert ("ix_alerts_group_key_window_ends_at", ("group_key", "window_ends_at")) in index_columns
+
+    deliveries = Base.metadata.tables["alert_deliveries"]
+    assert {"kind", "next_attempt_at", "external_ref", "rendered"} <= set(deliveries.c.keys())
+
+    assert "slack_user_id" in Base.metadata.tables["users"].c
+
+    processed = Base.metadata.tables["processed_events"]
+    assert [column.name for column in processed.primary_key.columns] == ["consumer", "event_id"]
+    assert processed.c.processed_at.nullable is False
 
 
 def test_items_use_jsonb_and_tsvector() -> None:

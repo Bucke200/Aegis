@@ -221,6 +221,26 @@ class AlertDeliveryStatus(StrEnum):
     ACKNOWLEDGED = "acknowledged"
 
 
+class AlertKind(StrEnum):
+    IMMEDIATE = "immediate"
+    DIGEST = "digest"
+    ESCALATION = "escalation"
+    ASSIGNMENT = "assignment"
+
+
+class AlertDeliveryKind(StrEnum):
+    INITIAL = "initial"
+    UPDATE = "update"
+    ESCALATION = "escalation"
+    DIGEST = "digest"
+    ASSIGNMENT = "assignment"
+
+
+class DigestInterval(StrEnum):
+    HOURLY = "hourly"
+    DAILY = "daily"
+
+
 class LabelKind(StrEnum):
     FALSE_POSITIVE = "fp"
     TRUE_POSITIVE = "tp"

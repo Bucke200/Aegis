@@ -96,7 +96,7 @@ def test_schema_objects_exist(pg_engine: Engine) -> None:
                 "WHERE table_schema = 'public' AND table_name <> 'alembic_version'"
             )
         ).scalar_one()
-        assert table_count == 45
+        assert table_count == 46
 
         table_names = {
             row[0]
@@ -107,7 +107,22 @@ def test_schema_objects_exist(pg_engine: Engine) -> None:
                 )
             )
         }
-        assert {"collector_targets", "vip_domains"} <= table_names
+        assert {"collector_targets", "vip_domains", "processed_events"} <= table_names
+        column_names = {
+            (row[0], row[1])
+            for row in connection.execute(
+                text(
+                    "SELECT table_name, column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name IN ('alert_rules', 'alerts', 'alert_deliveries', 'users')"
+                )
+            )
+        }
+        assert ("alert_rules", "digest_interval") in column_names
+        assert ("alert_rules", "timezone") in column_names
+        assert ("alerts", "group_key") in column_names
+        assert ("alerts", "window_ends_at") in column_names
+        assert ("alert_deliveries", "rendered") in column_names
+        assert ("users", "slack_user_id") in column_names
 
         index_names = {
             row[0] for row in connection.execute(text("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'"))
@@ -118,6 +133,7 @@ def test_schema_objects_exist(pg_engine: Engine) -> None:
             "ix_media_embedding_hnsw",
             "ix_items_tsv",
             "ix_accounts_handle_trgm",
+            "ix_alerts_group_key_window_ends_at",
         ):
             assert expected in index_names
 
@@ -343,6 +359,31 @@ def test_enum_check_constraint(db_session: Session) -> None:
     )
     with pytest.raises(IntegrityError):
         db_session.execute(statement, {"dedup": uuid.uuid4().hex})
+    db_session.rollback()
+
+
+@pytest.mark.parametrize(
+    ("statement", "params"),
+    [
+        (
+            "INSERT INTO alert_rules (id, scope, min_severity, channels, digest_interval) "
+            "VALUES (gen_random_uuid(), 'vip', 'high', '{}', 'weekly')",
+            {},
+        ),
+        (
+            "INSERT INTO alerts (id, incident_ids, group_key, kind) VALUES (gen_random_uuid(), '{}', 'k', 'whenever')",
+            {},
+        ),
+        (
+            "INSERT INTO alerts (id, incident_ids, group_key, severity) "
+            "VALUES (gen_random_uuid(), '{}', 'k', 'severe')",
+            {},
+        ),
+    ],
+)
+def test_alerting_enum_checks_reject_unknown_values(db_session: Session, statement: str, params: dict) -> None:
+    with pytest.raises(IntegrityError):
+        db_session.execute(text(statement), params)
     db_session.rollback()
 
 
