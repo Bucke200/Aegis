@@ -26,6 +26,7 @@ TRACKING_QUERY_PARAMS = frozenset({"fbclid", "gclid"})
 BLOCKED_HOSTS = frozenset({"x.com", "twitter.com", "instagram.com", "facebook.com", "linkedin.com"})
 
 _TELEGRAM_HOSTS = frozenset({"t.me", "www.t.me", "telegram.me", "www.telegram.me"})
+_TELEGRAM_RESERVED_SEGMENTS = frozenset({"joinchat", "login"})
 _GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 _GIST_HOSTS = frozenset({"gist.github.com"})
 _GITHUB_RESERVED = frozenset(
@@ -125,6 +126,25 @@ def is_blocked_host(host: str) -> bool:
     return any(lowered == blocked or lowered.endswith(f".{blocked}") for blocked in BLOCKED_HOSTS)
 
 
+def is_reserved_profile_segment(segment: str) -> bool:
+    """Return whether a path segment names an invite or a login page.
+
+    Telegram invite links (``t.me/+token``) and the join and login pages
+    name no profile, so they must not become a handle or an author.
+    """
+
+    return segment.startswith("+") or segment.lower() in _TELEGRAM_RESERVED_SEGMENTS
+
+
+def is_reserved_profile_url(url: str) -> bool:
+    """Return whether the URL points at a Telegram invite or a login page."""
+
+    if host_of(url) not in _TELEGRAM_HOSTS:
+        return False
+    segments = path_segments(url)
+    return bool(segments) and is_reserved_profile_segment(segments[0])
+
+
 def platform_item_id(normalized_url: str) -> str:
     """Return the canonical platform item id for a manual submission."""
 
@@ -150,13 +170,15 @@ def _detect_kind(normalized_url: str) -> SubmissionKind:
     host = host_of(normalized_url)
     segments = path_segments(normalized_url)
     if host in _TELEGRAM_HOSTS:
+        if segments and is_reserved_profile_segment(segments[0]):
+            return SubmissionKind.UNKNOWN
         if segments and segments[0] == "s":
             if len(segments) >= 3 and segments[2].isdigit():
                 return SubmissionKind.POST
             return SubmissionKind.UNKNOWN
-        if len(segments) >= 2 and segments[0] not in {"joinchat"} and segments[1].isdigit():
+        if len(segments) >= 2 and segments[1].isdigit():
             return SubmissionKind.POST
-        if len(segments) == 1 and segments[0] not in {"joinchat", "login"}:
+        if len(segments) == 1:
             return SubmissionKind.PROFILE
         return SubmissionKind.UNKNOWN
     if host in _GIST_HOSTS:
@@ -216,6 +238,8 @@ def _profile_handle(normalized_url: str) -> str | None:
     if not segments:
         return None
     if host in _TELEGRAM_HOSTS:
+        if is_reserved_profile_segment(segments[0]):
+            return None
         if segments[0] == "s":
             return segments[1] if len(segments) > 1 else None
         return segments[0]

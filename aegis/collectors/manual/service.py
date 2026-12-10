@@ -23,7 +23,13 @@ from aegis.collectors.manual.extract import (
     get_extractor_for_url,
     strip_control_chars,
 )
-from aegis.collectors.manual.urls import dedup_key_for, host_of, is_blocked_host, profile_handle
+from aegis.collectors.manual.urls import (
+    dedup_key_for,
+    host_of,
+    is_blocked_host,
+    is_reserved_profile_url,
+    profile_handle,
+)
 from aegis.common.config import Settings, get_settings
 from aegis.common.db import session_scope
 from aegis.common.logging import get_logger
@@ -519,6 +525,9 @@ class ManualSubmissionService:
         platform_id: str | None = extraction.author_platform_account_id if extraction is not None else None
         handle: str | None = extraction.handle if extraction is not None else None
         display_name = extraction.display_name if extraction is not None else None
+        if is_reserved_profile_url(normalized_url):
+            platform_id = None
+            handle = None
         if not platform_id and not handle:
             path_handle = profile_handle(normalized_url)
             if path_handle:

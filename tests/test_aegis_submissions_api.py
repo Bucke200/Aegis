@@ -1419,6 +1419,81 @@ def test_percent_encoded_host_is_rejected_without_fetch(
 
 
 @DB_REQUIRED
+def test_telegram_invite_url_creates_no_account(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    response = client.post(
+        "/submissions",
+        json={"url": "https://t.me/+AbCd123", "analyst_text": "Fictional invite link text"},
+        headers=_auth(context, "analyst"),
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["kind"] == "unknown"
+    row = _row(pg_engine, uuid.UUID(body["id"]))
+    assert row.status is SubmissionStatus.PUBLISHED
+    item = load_item(json.loads(harness.producer.messages[0][1]))
+    assert item.author.platform_account_id == "unknown:t.me"
+    assert item.author.handle == "@unknown:t.me"
+    with Session(pg_engine) as session:
+        count = session.execute(
+            select(func.count()).select_from(Account).where(Account.platform_account_id.like("%AbCd123%"))
+        ).scalar_one()
+    assert count == 0
+
+
+@DB_REQUIRED
+def test_telegram_joinchat_url_creates_no_author(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    embed_url = "https://t.me/joinchat/fictionaltoken?embed=1"
+    harness.fetcher.responses[embed_url] = _result(embed_url, (FIXTURES / "telegram-post.html").read_bytes())
+
+    response = client.post(
+        "/submissions",
+        json={"url": "https://t.me/joinchat/fictionaltoken"},
+        headers=_auth(context, "analyst"),
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["kind"] == "unknown"
+    row = _row(pg_engine, uuid.UUID(body["id"]))
+    assert row.status is SubmissionStatus.PUBLISHED
+    item = load_item(json.loads(harness.producer.messages[0][1]))
+    assert item.author.platform_account_id == "unknown:t.me"
+    assert item.author.handle == "@unknown:t.me"
+    with Session(pg_engine) as session:
+        count = session.execute(
+            select(func.count()).select_from(Account).where(Account.platform_account_id == "joinchat")
+        ).scalar_one()
+    assert count == 0
+
+
+@DB_REQUIRED
+def test_telegram_public_posts_still_publish_with_channel_author(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    embed_url = "https://t.me/s/fictionalchannel/42?embed=1"
+    harness.fetcher.responses[embed_url] = _result(embed_url, (FIXTURES / "telegram-post.html").read_bytes())
+
+    response = client.post(
+        "/submissions",
+        json={"url": "https://t.me/s/fictionalchannel/42"},
+        headers=_auth(context, "analyst"),
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["kind"] == "post"
+    row = _row(pg_engine, uuid.UUID(body["id"]))
+    assert row.status is SubmissionStatus.PUBLISHED
+    assert row.extractor == "telegram"
+    item = load_item(json.loads(harness.producer.messages[0][1]))
+    assert item.author.platform_account_id == "fictionalchannel"
+    assert item.author.handle == "@fictionalchannel"
+    assert harness.fetcher.calls == [embed_url]
+
+
+@DB_REQUIRED
 def test_expire_stuck_job_fails_only_stale_queued_and_fetched(
     context: dict[str, Any], harness: SimpleNamespace, pg_engine
 ) -> None:

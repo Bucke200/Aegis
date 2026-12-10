@@ -107,6 +107,32 @@ def test_profile_handle_extraction() -> None:
 @pytest.mark.parametrize(
     "url",
     [
+        "https://t.me/+AbCd123",
+        "https://t.me/joinchat/fictionaltoken",
+        "https://t.me/joinchat/12345",
+        "https://t.me/login",
+        "https://telegram.me/+AbCd123",
+    ],
+)
+def test_telegram_invite_and_reserved_paths_name_no_profile(url: str) -> None:
+    normalized = normalize_url(url)
+    assert detect_kind(normalized) is SubmissionKind.UNKNOWN
+    assert profile_handle(normalized) is None
+
+
+def test_telegram_public_posts_still_resolve() -> None:
+    preview = normalize_url("https://t.me/s/fictionalchannel/42")
+    assert detect_kind(preview) is SubmissionKind.POST
+    assert profile_handle(preview) == "fictionalchannel"
+    direct = normalize_url("https://t.me/fictionalchannel/42")
+    assert detect_kind(direct) is SubmissionKind.POST
+    assert profile_handle(direct) == "fictionalchannel"
+    assert profile_handle(normalize_url("https://t.me/fictionalchannel")) == "fictionalchannel"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
         "http://127.0.0.1/",
         "http://10.0.0.5/path",
         "http://172.16.3.4/",
@@ -253,6 +279,18 @@ async def test_telegram_extractor_fetches_embed_page() -> None:
     assert extraction.item_type is ItemType.MESSAGE
     assert extraction.text is not None
     assert "Mira Sen" in extraction.text
+    assert extraction.author_platform_account_id == "fictionalchannel"
+
+
+async def test_telegram_invite_url_extracts_no_channel() -> None:
+    url = "https://t.me/+AbCd123"
+    embed_url = "https://t.me/+AbCd123?embed=1"
+    body = (FIXTURES / "telegram-post.html").read_bytes()
+    fetcher = FakeFetcher({embed_url: _result(embed_url, body)})
+    extraction = await TelegramExtractor().extract(url, SubmissionKind.UNKNOWN, fetcher)
+    assert fetcher.calls == [embed_url]
+    assert extraction.author_platform_account_id is None
+    assert extraction.handle is None
 
 
 def test_github_user_and_gist_payload_fixtures() -> None:
