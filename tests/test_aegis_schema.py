@@ -403,7 +403,6 @@ def test_alert_delivery_kind_check_rejects_unknown_values(db_session: Session) -
             ),
             {"alert_id": alert_id},
         )
-        db_session.commit()
     db_session.rollback()
 
     db_session.execute(
