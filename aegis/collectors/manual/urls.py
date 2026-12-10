@@ -138,12 +138,20 @@ def is_reserved_profile_segment(segment: str) -> bool:
 
 
 def is_reserved_profile_url(url: str) -> bool:
-    """Return whether the URL points at a Telegram invite or a login page."""
+    """Return whether the URL points at a Telegram invite or a login page.
+
+    The preview form names the channel in its second segment, so that is
+    the segment the reserved check looks at there.
+    """
 
     if host_of(url) not in _TELEGRAM_HOSTS:
         return False
     segments = path_segments(url)
-    return bool(segments) and is_reserved_profile_segment(segments[0])
+    if not segments:
+        return False
+    if segments[0] == "s":
+        return len(segments) > 1 and is_reserved_profile_segment(segments[1])
+    return is_reserved_profile_segment(segments[0])
 
 
 def platform_item_id(normalized_url: str) -> str:
@@ -242,6 +250,8 @@ def _profile_handle(normalized_url: str) -> str | None:
         if is_reserved_profile_segment(segments[0]):
             return None
         if segments[0] == "s":
+            if len(segments) > 1 and is_reserved_profile_segment(segments[1]):
+                return None
             return segments[1] if len(segments) > 1 else None
         return segments[0]
     if host in _GIST_HOSTS:

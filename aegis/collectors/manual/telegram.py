@@ -124,15 +124,19 @@ def _embed_url(normalized_url: str) -> str:
 
 def _channel_and_message(normalized_url: str) -> tuple[str, str]:
     segments = path_segments(normalized_url)
-    if segments and is_reserved_profile_segment(segments[0]):
+    if not segments:
         return "", ""
-    if len(segments) >= 3 and segments[0] == "s":
-        return segments[1], segments[2]
+    if is_reserved_profile_segment(segments[0]):
+        return "", ""
+    if segments[0] == "s":
+        if len(segments) < 2 or is_reserved_profile_segment(segments[1]):
+            return "", ""
+        if len(segments) >= 3:
+            return segments[1], segments[2]
+        return segments[1], ""
     if len(segments) >= 2:
         return segments[0], segments[1]
-    if segments:
-        return segments[0], ""
-    return "", ""
+    return segments[0], ""
 
 
 class TelegramExtractor:

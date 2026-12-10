@@ -112,11 +112,25 @@ def test_profile_handle_extraction() -> None:
         "https://t.me/joinchat/12345",
         "https://t.me/login",
         "https://telegram.me/+AbCd123",
+        "https://t.me/s/+AbCd123",
     ],
 )
 def test_telegram_invite_and_reserved_paths_name_no_profile(url: str) -> None:
     normalized = normalize_url(url)
     assert detect_kind(normalized) is SubmissionKind.UNKNOWN
+    assert profile_handle(normalized) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://t.me/s/joinchat/123",
+        "https://t.me/s/login/123",
+    ],
+)
+def test_telegram_preview_reserved_channel_names_no_profile(url: str) -> None:
+    normalized = normalize_url(url)
+    assert detect_kind(normalized) is SubmissionKind.POST
     assert profile_handle(normalized) is None
 
 
@@ -128,6 +142,17 @@ def test_telegram_public_posts_still_resolve() -> None:
     assert detect_kind(direct) is SubmissionKind.POST
     assert profile_handle(direct) == "fictionalchannel"
     assert profile_handle(normalize_url("https://t.me/fictionalchannel")) == "fictionalchannel"
+
+
+async def test_telegram_preview_reserved_channel_extracts_no_author() -> None:
+    url = "https://t.me/s/joinchat/123"
+    embed_url = "https://t.me/s/joinchat/123?embed=1"
+    body = (FIXTURES / "telegram-post.html").read_bytes()
+    fetcher = FakeFetcher({embed_url: _result(embed_url, body)})
+    extraction = await TelegramExtractor().extract(url, SubmissionKind.POST, fetcher)
+    assert fetcher.calls == [embed_url]
+    assert extraction.author_platform_account_id is None
+    assert extraction.handle is None
 
 
 def test_facebook_profile_url_names_the_numeric_profile_id() -> None:

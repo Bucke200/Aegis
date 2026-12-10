@@ -1639,6 +1639,38 @@ def test_telegram_joinchat_url_creates_no_author(
 
 
 @DB_REQUIRED
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://t.me/s/+AbCd123",
+        "https://t.me/s/joinchat/123",
+        "https://t.me/s/login/123",
+    ],
+)
+def test_telegram_preview_reserved_paths_create_no_account(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine, url: str
+) -> None:
+    embed_url = f"{url}?embed=1"
+    harness.fetcher.responses[embed_url] = _result(embed_url, (FIXTURES / "telegram-post.html").read_bytes())
+
+    response = client.post("/submissions", json={"url": url}, headers=_auth(context, "analyst"))
+    assert response.status_code == 202, response.text
+    body = response.json()
+    row = _row(pg_engine, uuid.UUID(body["id"]))
+    assert row.status is SubmissionStatus.PUBLISHED
+    item = load_item(json.loads(harness.producer.messages[0][1]))
+    assert item.author.platform_account_id == "unknown:t.me"
+    assert item.author.handle == "@unknown:t.me"
+    with Session(pg_engine) as session:
+        count = session.execute(
+            select(func.count())
+            .select_from(Account)
+            .where(Account.platform_account_id.in_(["joinchat", "login", "+AbCd123"]))
+        ).scalar_one()
+    assert count == 0
+
+
+@DB_REQUIRED
 def test_telegram_public_posts_still_publish_with_channel_author(
     client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
 ) -> None:
