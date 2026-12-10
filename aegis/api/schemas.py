@@ -22,6 +22,8 @@ from aegis.common.models.enums import (
     Severity,
     Source,
     SourceHealthStatus,
+    SubmissionKind,
+    SubmissionStatus,
     UserRole,
 )
 
@@ -417,3 +419,57 @@ class UserScopeRead(BaseModel):
 class MeResponse(BaseModel):
     user: UserRead
     scopes: list[UserScopeRead]
+
+
+class SubmissionCreate(BaseModel):
+    url: str = Field(min_length=1)
+    vip_id: uuid.UUID | None = None
+    note: str | None = None
+    analyst_text: str | None = None
+
+    @field_validator("analyst_text", "note")
+    @classmethod
+    def _blank_to_none(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+
+class SubmissionPatch(BaseModel):
+    analyst_text: str = Field(min_length=1)
+
+    @field_validator("analyst_text")
+    @classmethod
+    def _strip_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("analyst_text must not be blank")
+        return stripped
+
+
+class SubmissionRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    url: str
+    normalized_url: str
+    kind: SubmissionKind
+    submitted_by: uuid.UUID
+    vip_id: uuid.UUID | None
+    note: str | None
+    analyst_text: str | None
+    status: SubmissionStatus
+    extractor: str | None
+    error: str | None
+    item_dedup_key: str | None
+    account_id: uuid.UUID | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class SubmissionDetailResponse(BaseModel):
+    submission: SubmissionRead
+    item: ItemSummary | None = None
+    incident: IncidentRead | None = None
+    account: AccountSummary | None = None
