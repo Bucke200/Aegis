@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -13,8 +12,7 @@ from typing import Any, Protocol
 from aegis.collectors.manual.urls import host_of, path_segments
 from aegis.common.models.enums import ItemType, SubmissionKind
 from aegis.common.safe_fetch import FetchResult
-
-MAX_EXTRACTED_TEXT_CHARS = 50_000
+from aegis.common.text import MAX_EXTRACTED_TEXT_CHARS, strip_control_chars
 
 
 class Fetcher(Protocol):
@@ -48,12 +46,6 @@ def decode_body(body: bytes) -> str:
     """Decode a fetched body as UTF-8, replacing invalid sequences."""
 
     return body.decode("utf-8", errors="replace")
-
-
-def strip_control_chars(text: str) -> str:
-    """Remove C0/C1 control characters except tab, newline, and carriage return."""
-
-    return "".join(char for char in text if unicodedata.category(char) != "Cc" or char in "\t\n\r")
 
 
 def clean_text(text: str) -> str:

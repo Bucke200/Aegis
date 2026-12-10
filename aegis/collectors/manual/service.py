@@ -21,7 +21,6 @@ from aegis.collectors.manual.extract import (
     Fetcher,
     default_item_type_for_url,
     get_extractor_for_url,
-    strip_control_chars,
 )
 from aegis.collectors.manual.urls import (
     dedup_key_for,
@@ -39,6 +38,7 @@ from aegis.common.models.enums import DiscoveredVia, Source, SubmissionKind, Sub
 from aegis.common.models.submissions import Submission
 from aegis.common.safe_fetch import BlockedDestinationError, FetchError, SafeFetcher
 from aegis.common.schemas import Author, Collection, Content, ItemV1, load_item
+from aegis.common.text import strip_control_chars
 from aegis.common.topology import ITEMS_RAW
 
 SessionScopeFactory = Callable[[], AbstractContextManager[Session]]

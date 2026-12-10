@@ -16,7 +16,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 from aegis.collectors.manual.extract import (
-    MAX_EXTRACTED_TEXT_CHARS,
     Extraction,
     Fetcher,
     decode_body,
@@ -25,6 +24,7 @@ from aegis.collectors.manual.extract import (
 )
 from aegis.collectors.manual.urls import host_of, path_segments
 from aegis.common.models.enums import ItemType, SubmissionKind
+from aegis.common.text import MAX_EXTRACTED_TEXT_CHARS
 
 _GITHUB_RESERVED = frozenset({"login", "settings", "explore", "trending", "search", "new", "orgs", "users"})
 

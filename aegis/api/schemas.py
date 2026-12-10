@@ -9,7 +9,6 @@ from typing import Any
 import idna
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from aegis.collectors.manual.extract import MAX_EXTRACTED_TEXT_CHARS, strip_control_chars
 from aegis.common.models.enums import (
     AliasKind,
     FingerprintKind,
@@ -27,6 +26,7 @@ from aegis.common.models.enums import (
     SubmissionStatus,
     UserRole,
 )
+from aegis.common.text import MAX_EXTRACTED_TEXT_CHARS, strip_control_chars
 
 
 class VipCreate(BaseModel):
