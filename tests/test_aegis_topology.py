@@ -22,6 +22,7 @@ from aegis.common.messaging import (
     broker_channel,
     decode_message,
     encode_message,
+    message_context_of,
 )
 from aegis.common.topology import (
     ACCOUNT_EMBEDDED,
@@ -118,6 +119,17 @@ def test_attempts_header_default_and_set() -> None:
     assert attempts_of(message) == 0
     message.headers = {ATTEMPTS_HEADER: 2}
     assert attempts_of(message) == 2
+
+
+def test_message_context_carries_event_id_and_type() -> None:
+    message = Mock()
+    message.message_id = "event-123"
+    message.headers = {"event_type": "incident.created"}
+
+    context = message_context_of(message)
+
+    assert context.event_id == "event-123"
+    assert context.event_type == "incident.created"
 
 
 def test_decode_message_rejects_non_object() -> None:

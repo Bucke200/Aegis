@@ -1,0 +1,326 @@
+"""Alerting service integration tests.
+
+These run only when the disposable test services are configured. Database
+rows are removed in ``finally`` blocks so repeated runs stay isolated.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+import uuid
+from datetime import UTC, datetime
+
+import pytest
+from sqlalchemy import Engine, delete, func, select
+from sqlalchemy.orm import Session
+
+from aegis.alerting.service import AlertingService, process_event
+from aegis.common.events import IncidentChange, build_incident_event
+from aegis.common.messaging import QueueConsumer, broker_channel
+from aegis.common.models.collected import Account, Item
+from aegis.common.models.enums import (
+    AlertDeliveryStatus,
+    AlertScope,
+    DiscoveredVia,
+    IncidentSubject,
+    ItemType,
+    Severity,
+    Source,
+    UserRole,
+)
+from aegis.common.models.incidents import Incident, IncidentVip
+from aegis.common.models.ops import (
+    Alert,
+    AlertDelivery,
+    AlertRule,
+    Outbox,
+    ProcessedEvent,
+    User,
+    UserVipScope,
+)
+from aegis.common.models.reference import VIP
+from aegis.common.outbox import INCIDENT_CREATED, enqueue
+from aegis.common.topology import ALERTING_INCIDENTS_QUEUE, QUORUM, declare_topology
+from aegis.pipeline.outbox_publisher import publish_once
+
+DB_REQUIRED = pytest.mark.skipif(
+    not os.environ.get("AEGIS_TEST_DATABASE_URL"),
+    reason="AEGIS_TEST_DATABASE_URL is not set",
+)
+STACK_REQUIRED = pytest.mark.skipif(
+    not (os.environ.get("AEGIS_TEST_DATABASE_URL") and os.environ.get("AEGIS_TEST_RABBITMQ_URL")),
+    reason="AEGIS_TEST_DATABASE_URL and AEGIS_TEST_RABBITMQ_URL are required",
+)
+
+
+class Fixture:
+    def __init__(self, engine: Engine) -> None:
+        self.engine = engine
+        self.vip_ids: list[uuid.UUID] = []
+        self.user_ids: list[uuid.UUID] = []
+        self.rule_ids: list[uuid.UUID] = []
+        self.incident_ids: list[uuid.UUID] = []
+        self.item_ids: list[uuid.UUID] = []
+        self.account_ids: list[uuid.UUID] = []
+        self.outbox_ids: list[uuid.UUID] = []
+        self.event_ids: list[str] = []
+
+    def cleanup(self) -> None:
+        with Session(self.engine) as session:
+            session.rollback()
+            if self.event_ids:
+                session.execute(
+                    delete(ProcessedEvent).where(
+                        ProcessedEvent.consumer == "alerting",
+                        ProcessedEvent.event_id.in_(self.event_ids),
+                    )
+                )
+            if self.outbox_ids:
+                session.execute(delete(Outbox).where(Outbox.id.in_(self.outbox_ids)))
+            if self.rule_ids:
+                session.execute(delete(Alert).where(Alert.rule_id.in_(self.rule_ids)))
+                session.execute(delete(AlertRule).where(AlertRule.id.in_(self.rule_ids)))
+            if self.user_ids:
+                session.execute(delete(AlertRule).where(AlertRule.scope_id.in_(self.user_ids)))
+                session.execute(delete(UserVipScope).where(UserVipScope.user_id.in_(self.user_ids)))
+                session.execute(delete(User).where(User.id.in_(self.user_ids)))
+            if self.incident_ids:
+                session.execute(delete(IncidentVip).where(IncidentVip.incident_id.in_(self.incident_ids)))
+                session.execute(delete(Incident).where(Incident.id.in_(self.incident_ids)))
+            if self.item_ids:
+                session.execute(delete(Item).where(Item.id.in_(self.item_ids)))
+            if self.account_ids:
+                session.execute(delete(Account).where(Account.id.in_(self.account_ids)))
+            if self.vip_ids:
+                session.execute(delete(Alert).where(Alert.vip_id.in_(self.vip_ids)))
+                session.execute(delete(UserVipScope).where(UserVipScope.vip_id.in_(self.vip_ids)))
+                session.execute(delete(VIP).where(VIP.id.in_(self.vip_ids)))
+            session.commit()
+
+
+def _make_incident(fixture: Fixture, session: Session, *, severity: Severity) -> tuple[Incident, dict]:
+    vip = VIP(name=f"Alert Integration VIP {uuid.uuid4().hex[:8]}")
+    session.add(vip)
+    session.flush()
+    fixture.vip_ids.append(vip.id)
+    account = Account(
+        source=Source.TELEGRAM,
+        platform_account_id=uuid.uuid4().hex,
+        discovered_via=DiscoveredVia.AUTHORED_ITEM,
+    )
+    session.add(account)
+    session.flush()
+    fixture.account_ids.append(account.id)
+    item = Item(
+        source=Source.TELEGRAM,
+        platform_item_id=uuid.uuid4().hex,
+        dedup_key=uuid.uuid4().hex,
+        account_id=account.id,
+        item_type=ItemType.POST,
+        text="a threatening message mentioning the protected person",
+        collected_at=datetime(2026, 10, 13, 11, 0, tzinfo=UTC),
+    )
+    session.add(item)
+    session.flush()
+    fixture.item_ids.append(item.id)
+    incident = Incident(
+        subject_type=IncidentSubject.ITEM,
+        item_id=item.id,
+        source=Source.TELEGRAM,
+        severity=severity,
+        threat_types=["violent_threat"],
+        explanation="High risk 0.81; signals: text_lexicon (0.90).",
+        created_at=datetime(2026, 10, 13, 11, 5, tzinfo=UTC),
+    )
+    session.add(incident)
+    session.flush()
+    fixture.incident_ids.append(incident.id)
+    session.add(IncidentVip(incident_id=incident.id, vip_id=vip.id))
+    session.flush()
+    payload = build_incident_event(session, incident, IncidentChange.CREATED).model_dump(mode="json", by_alias=True)
+    return incident, payload
+
+
+def _make_vip_rule(session: Session, fixture: Fixture, vip_id: uuid.UUID) -> AlertRule:
+    rule = AlertRule(
+        scope=AlertScope.VIP,
+        scope_id=vip_id,
+        min_severity=Severity.HIGH,
+        enabled=True,
+        recipients=[{"channel": "email", "address": "team@example.test"}],
+    )
+    session.add(rule)
+    session.flush()
+    fixture.rule_ids.append(rule.id)
+    return rule
+
+
+def _alert_count(engine: Engine, rule_id: uuid.UUID) -> int:
+    with Session(engine) as session:
+        return int(
+            session.execute(select(func.count()).select_from(Alert).where(Alert.rule_id == rule_id)).scalar_one()
+        )
+
+
+def _pending_delivery_count(engine: Engine, rule_id: uuid.UUID) -> int:
+    with Session(engine) as session:
+        return int(
+            session.execute(
+                select(func.count())
+                .select_from(AlertDelivery)
+                .join(Alert, AlertDelivery.alert_id == Alert.id)
+                .where(Alert.rule_id == rule_id, AlertDelivery.status == AlertDeliveryStatus.PENDING)
+            ).scalar_one()
+        )
+
+
+@DB_REQUIRED
+def test_duplicate_event_creates_one_alert(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    event_id = f"test-alert-duplicate-{uuid.uuid4().hex}"
+    fixture.event_ids.append(event_id)
+    try:
+        with Session(pg_engine) as session:
+            incident, payload = _make_incident(fixture, session, severity=Severity.HIGH)
+            rule = _make_vip_rule(session, fixture, fixture.vip_ids[0])
+            session.commit()
+            rule_id = rule.id
+
+        with Session(pg_engine) as session:
+            first = process_event(
+                session,
+                payload,
+                event_id=event_id,
+                event_type=INCIDENT_CREATED,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session.commit()
+        with Session(pg_engine) as session:
+            second = process_event(
+                session,
+                payload,
+                event_id=event_id,
+                event_type=INCIDENT_CREATED,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session.commit()
+
+        assert first.duplicate is False
+        assert len(first.alert_ids) == 1
+        assert first.deliveries_created == 1
+        assert second.duplicate is True
+        assert second.alert_ids == []
+        assert _alert_count(pg_engine, rule_id) == 1
+        assert _pending_delivery_count(pg_engine, rule_id) == 1
+
+        with Session(pg_engine) as session:
+            rendered = session.execute(
+                select(AlertDelivery.rendered).where(AlertDelivery.recipient == "team@example.test")
+            ).scalar_one()
+            assert rendered is not None
+            assert rendered["dashboard_url"].endswith(f"/incidents/{payload['incident_id']}")
+            assert rendered["snippet"] is not None
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_user_scope_without_vip_scope_never_matches(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            incident, payload = _make_incident(fixture, session, severity=Severity.HIGH)
+            vip_id = fixture.vip_ids[0]
+            unscoped = User(
+                email=f"unscoped-{uuid.uuid4().hex[:8]}@example.test",
+                password_hash="x",
+                role=UserRole.ANALYST,
+            )
+            scoped = User(
+                email=f"scoped-{uuid.uuid4().hex[:8]}@example.test",
+                password_hash="x",
+                role=UserRole.ANALYST,
+            )
+            session.add_all([unscoped, scoped])
+            session.flush()
+            fixture.user_ids.extend([unscoped.id, scoped.id])
+            session.add(UserVipScope(user_id=scoped.id, vip_id=vip_id))
+            unscoped_rule = AlertRule(
+                scope=AlertScope.USER,
+                scope_id=unscoped.id,
+                min_severity=Severity.LOW,
+                enabled=True,
+            )
+            scoped_rule = AlertRule(
+                scope=AlertScope.USER,
+                scope_id=scoped.id,
+                min_severity=Severity.LOW,
+                enabled=True,
+            )
+            session.add_all([unscoped_rule, scoped_rule])
+            session.flush()
+            fixture.rule_ids.extend([unscoped_rule.id, scoped_rule.id])
+            session.commit()
+            unscoped_rule_id = unscoped_rule.id
+            scoped_rule_id = scoped_rule.id
+
+        unscoped_event = f"test-alert-unscoped-{uuid.uuid4().hex}"
+        fixture.event_ids.append(unscoped_event)
+        with Session(pg_engine) as session:
+            result = process_event(
+                session,
+                payload,
+                event_id=unscoped_event,
+                event_type=INCIDENT_CREATED,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session.commit()
+        assert result.alert_ids == []
+        assert _alert_count(pg_engine, unscoped_rule_id) == 0
+        assert _alert_count(pg_engine, scoped_rule_id) == 1
+    finally:
+        fixture.cleanup()
+
+
+@STACK_REQUIRED
+async def test_outbox_event_produces_alert_within_five_seconds(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            incident, payload = _make_incident(fixture, session, severity=Severity.HIGH)
+            rule = _make_vip_rule(session, fixture, fixture.vip_ids[0])
+            outbox_row = enqueue(session, INCIDENT_CREATED, payload)
+            session.flush()
+            fixture.outbox_ids.append(outbox_row.id)
+            fixture.event_ids.append(str(outbox_row.id))
+            session.commit()
+            rule_id = rule.id
+
+        async with broker_channel(os.environ["AEGIS_TEST_RABBITMQ_URL"]) as channel:
+            await declare_topology(channel)
+            queue = await channel.declare_queue(ALERTING_INCIDENTS_QUEUE, durable=True, arguments=dict(QUORUM))
+            await queue.purge()
+            consumer = QueueConsumer(
+                channel,
+                ALERTING_INCIDENTS_QUEUE,
+                AlertingService().handle,
+                pass_message_context=True,
+            )
+            await consumer.start()
+            try:
+                started = time.monotonic()
+                while time.monotonic() - started < 5.0:
+                    await publish_once(channel)
+                    if await asyncio.to_thread(_alert_count, pg_engine, rule_id) >= 1:
+                        break
+                    await asyncio.sleep(0.1)
+                elapsed = time.monotonic() - started
+                assert _alert_count(pg_engine, rule_id) == 1
+                assert _pending_delivery_count(pg_engine, rule_id) == 1
+                assert elapsed < 5.0, f"outbox to alert took {elapsed:.2f}s"
+            finally:
+                await queue.purge()
+    finally:
+        fixture.cleanup()

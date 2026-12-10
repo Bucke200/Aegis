@@ -38,6 +38,17 @@ REDRIVEN_HEADER = "x-aegis-redriven"
 Handler = Callable[[dict[str, Any]], Awaitable[None]]
 
 
+@dataclass(frozen=True)
+class MessageContext:
+    """Outbox identity and routing carried alongside a decoded payload."""
+
+    event_id: str | None
+    event_type: str | None = None
+
+
+ContextHandler = Callable[[dict[str, Any], MessageContext], Awaitable[None]]
+
+
 class PermanentMessageError(Exception):
     """A handler failure that goes straight to the DLQ without retries."""
 
@@ -96,6 +107,17 @@ def event_id_of(message: AbstractIncomingMessage) -> str | None:
     headers = message.headers or {}
     event_id = headers.get("event_id")
     return str(event_id) if event_id is not None else None
+
+
+def message_context_of(message: AbstractIncomingMessage) -> MessageContext:
+    """Return the event id and event type carried by a message."""
+
+    headers = message.headers or {}
+    event_type = headers.get("event_type")
+    return MessageContext(
+        event_id=event_id_of(message),
+        event_type=str(event_type) if event_type is not None else None,
+    )
 
 
 def default_exchange(channel: AbstractChannel) -> AbstractExchange:
@@ -177,14 +199,16 @@ class QueueConsumer:
         self,
         channel: AbstractChannel,
         queue_name: str,
-        handler: Handler,
+        handler: Handler | ContextHandler,
         *,
         retry_policy: RetryPolicy | None = None,
         arguments: dict[str, Any] | None = None,
+        pass_message_context: bool = False,
     ) -> None:
         self.channel = channel
         self.queue_name = queue_name
         self.handler = handler
+        self.pass_message_context = pass_message_context
         self.retry_policy = retry_policy or RetryPolicy()
         self.arguments = arguments if arguments is not None else work_queue_arguments(queue_name)
         self.producer = Producer(channel)
@@ -202,7 +226,11 @@ class QueueConsumer:
 
     async def _on_message(self, message: AbstractIncomingMessage) -> None:
         try:
-            await self.handler(decode_message(message))
+            payload = decode_message(message)
+            if self.pass_message_context:
+                await cast(ContextHandler, self.handler)(payload, message_context_of(message))
+            else:
+                await cast(Handler, self.handler)(payload)
         except PermanentMessageError as error:
             await self._handle_failure(message, error, permanent=True)
         except Exception as error:
