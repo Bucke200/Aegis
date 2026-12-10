@@ -10,6 +10,10 @@ import idna
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from aegis.common.models.enums import (
+    AlertChannel,
+    AlertDeliveryKind,
+    AlertDeliveryStatus,
+    AlertKind,
     AliasKind,
     FingerprintKind,
     IncidentEventType,
@@ -481,3 +485,34 @@ class SubmissionDetailResponse(BaseModel):
     item: ItemSummary | None = None
     incident: IncidentRead | None = None
     account: AccountSummary | None = None
+
+
+class AlertDeliveryRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    channel: AlertChannel
+    status: AlertDeliveryStatus
+    kind: AlertDeliveryKind | None
+    attempts: int
+    sent_at: datetime | None
+
+
+class AlertRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    rule_id: uuid.UUID | None
+    incident_ids: list[uuid.UUID]
+    group_key: str
+    vip_id: uuid.UUID | None
+    severity: Severity | None
+    threat_type: str | None
+    kind: AlertKind | None
+    window_ends_at: datetime | None
+    created_at: datetime
+    acknowledged_at: datetime | None
+    acknowledged_by: uuid.UUID | None
+    escalated_at: datetime | None
+    digest_sent_at: datetime | None
+    deliveries: list[AlertDeliveryRead] = Field(default_factory=list)

@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from aegis import __version__
 from aegis.api.middleware import AuditMiddleware, RateLimiter, RateLimitMiddleware
+from aegis.api.routers.alerts import router as alerts_router
 from aegis.api.routers.auth import router as auth_router
 from aegis.api.routers.incidents import router as incidents_router
 from aegis.api.routers.sources import router as sources_router
@@ -76,6 +77,7 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(health_router)
+    app.include_router(alerts_router)
     app.include_router(auth_router)
     app.include_router(users_router)
     app.include_router(vips_router)
