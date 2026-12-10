@@ -258,6 +258,37 @@ def test_a_failing_job_records_error_and_does_not_stop_the_runner(
 
 
 @DB_REQUIRED
+def test_record_failure_releases_the_lock_and_clears_the_running_job(
+    pg_engine: Engine, job_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scheduler_module, "resolve_target", _resolve({"test.ok": lambda: None}))
+    _seed_last_start(pg_engine, job_name, datetime.now(UTC) - timedelta(minutes=5))
+    job = Job(name=job_name, schedule=Every(60), target="test.ok", timeout_seconds=30)
+    runner = SchedulerRunner([job], engine=pg_engine, poll_seconds=0.01)
+
+    def failing_write(*args: Any) -> None:
+        raise RuntimeError("record boom")
+
+    original_write_run = runner._write_run
+    monkeypatch.setattr(runner, "_write_run", failing_write)
+
+    assert runner.run_once() == (job_name,)
+    runner.drain()
+
+    assert runner.running_jobs == ()
+
+    monkeypatch.setattr(runner, "_write_run", original_write_run)
+    _seed_last_start(pg_engine, job_name, datetime.now(UTC) - timedelta(minutes=5))
+    assert runner.run_once() == (job_name,)
+    runner.drain()
+
+    run = _read_run(pg_engine, job_name)
+    assert run is not None
+    assert run["last_status"] == "ok"
+    assert run["run_count"] == 1
+
+
+@DB_REQUIRED
 def test_a_job_exceeding_its_timeout_records_timeout(
     pg_engine: Engine, job_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

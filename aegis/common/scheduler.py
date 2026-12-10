@@ -216,6 +216,8 @@ class SchedulerRunner:
                 anchor = self._observed_since.setdefault(job.name, now)
             if not is_due(job.schedule, anchor, now):
                 continue
+            if self._stop.is_set():
+                break
             if self._start(job, now):
                 started.append(job.name)
         return tuple(started)
@@ -246,7 +248,7 @@ class SchedulerRunner:
     def _start(self, job: Job, now: datetime) -> bool:
         connection = self._acquire(job)
         if connection is None:
-            self._log.info("job_skipped_locked", job=job.name)
+            self._log.debug("job_skipped_locked", job=job.name)
             return False
         run = _Run(job=job, connection=connection, started_at=now)
         self._running[job.name] = run
@@ -275,9 +277,13 @@ class SchedulerRunner:
     def _settle(self, run: _Run) -> None:
         job = run.job
         if run.finished_at is not None:
-            self._record(run, run.status if run.status is not None else JobRunStatus.ERROR, run.error)
-            self._release(run)
-            self._running.pop(job.name, None)
+            try:
+                self._record(run, run.status if run.status is not None else JobRunStatus.ERROR, run.error)
+            except Exception:
+                self._log.warning("job_run_record_failed", job=job.name, exc_info=True)
+            finally:
+                self._release(run)
+                self._running.pop(job.name, None)
             self._log.info(
                 "job_finished",
                 job=job.name,
@@ -288,7 +294,13 @@ class SchedulerRunner:
             return
         if not run.timed_out and _seconds_since(run.started_at) >= job.timeout_seconds:
             run.timed_out = True
-            self._record(run, JobRunStatus.TIMEOUT, f"exceeded {job.timeout_seconds:g} seconds")
+            try:
+                self._record(run, JobRunStatus.TIMEOUT, f"exceeded {job.timeout_seconds:g} seconds")
+            except Exception:
+                self._log.warning("job_run_record_failed", job=job.name, exc_info=True)
+                self._release(run)
+                self._running.pop(job.name, None)
+                return
             self._log.warning("job_timeout", job=job.name, timeout_seconds=job.timeout_seconds)
 
     def _record(self, run: _Run, status: JobRunStatus, error: str | None) -> None:
@@ -305,7 +317,10 @@ class SchedulerRunner:
             if connection.in_transaction():
                 connection.commit()
         except Exception:
-            connection.close()
+            try:
+                connection.invalidate()
+            finally:
+                connection.close()
             raise
         if not acquired:
             connection.close()
