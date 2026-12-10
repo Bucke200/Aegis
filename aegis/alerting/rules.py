@@ -44,8 +44,9 @@ def effective_change(event: IncidentEvent, event_type: str | None = None) -> Inc
 
     Fallback chain: a payload ``change`` wins when present; otherwise the
     outbox ``event_type`` header (from ``MessageContext``) classifies a v1
-    ``incident.created`` event as created. Headerless v1 payloads resolve
-    to no change and never fire as creations.
+    ``incident.created`` event as created. A producer of v1 payloads has to
+    publish that header, because a v1 payload carries no change of its own;
+    headerless v1 payloads resolve to no change and never fire as creations.
     """
 
     if event.change is not None:

@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from aegis.alerting.service import AlertingService, process_event
 from aegis.common.events import IncidentChange, build_incident_event
-from aegis.common.messaging import QueueConsumer, broker_channel
+from aegis.common.messaging import MessageContext, QueueConsumer, broker_channel
 from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import (
     AlertDeliveryStatus,
@@ -426,6 +426,43 @@ def test_v1_events_enrich_accounts_before_grouping(pg_engine: Engine) -> None:
             assert str(expected_account_id) in alert.group_key
             assert alert.group_key.endswith(":violent_threat")
         assert {str(account_id) for account_id in account_ids} == {alert.group_key.split(":")[1] for alert in alerts}
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+async def test_message_context_event_type_fires_a_v1_payload(pg_engine: Engine) -> None:
+    """The outbox event_type header classifies a v1 payload; without it nothing fires."""
+
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            incident, _ = _make_incident(fixture, session, severity=Severity.HIGH)
+            rule = _make_vip_rule(session, fixture, fixture.vip_ids[0])
+            session.commit()
+            vip_id = fixture.vip_ids[0]
+            incident_id = incident.id
+            rule_id = rule.id
+
+        payload = {
+            "incident_id": str(incident_id),
+            "severity": "high",
+            "risk_score": 0.81,
+            "vip_ids": [str(vip_id)],
+        }
+
+        headerless_event = f"test-alert-v1-no-header-{uuid.uuid4().hex}"
+        fixture.event_ids.append(headerless_event)
+        await AlertingService().handle(payload, MessageContext(event_id=headerless_event))
+        assert _alert_count(pg_engine, rule_id) == 0
+
+        header_event = f"test-alert-v1-header-{uuid.uuid4().hex}"
+        fixture.event_ids.append(header_event)
+        await AlertingService().handle(
+            payload,
+            MessageContext(event_id=header_event, event_type=INCIDENT_CREATED),
+        )
+        assert _alert_count(pg_engine, rule_id) == 1
     finally:
         fixture.cleanup()
 

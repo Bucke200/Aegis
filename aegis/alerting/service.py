@@ -107,14 +107,16 @@ def process_event(
     Fallback chain for v1 payloads: the payload ``change`` field wins when
     present; otherwise the outbox ``event_type`` header carried by
     ``MessageContext`` (``event_type`` here) classifies a v1 created event.
-    Dedupe prefers the message id and falls back to a payload hash for
-    headerless producers, with the identical-payload limitation documented
-    on ``_fallback_event_id``. Missing v2 grouping fields are enriched from
-    the incident row, and every group key is advisory-locked in sorted
-    order before any open-alert lookup. The window clock is read once the
-    locks are held, so a transaction that waited for a group measures the
-    window from the moment it took the lock and not from the start of its
-    transaction.
+    A producer of v1 payloads therefore has to publish them with that
+    header: a v1 payload carries no change of its own, so a headerless one
+    never fires. Dedupe prefers the message id and falls back to a payload
+    hash for headerless producers, with the identical-payload limitation
+    documented on ``_fallback_event_id``. Missing v2 grouping fields are
+    enriched from the incident row, and every group key is advisory-locked
+    in sorted order before any open-alert lookup. The window clock is read
+    once the locks are held, so a transaction that waited for a group
+    measures the window from the moment it took the lock and not from the
+    start of its transaction.
     """
 
     event = parse_incident_event(payload)
