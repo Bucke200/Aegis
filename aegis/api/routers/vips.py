@@ -74,16 +74,15 @@ def get_vip(
     return schemas.VipRead.model_validate(service.get_vip(vip_id))
 
 
-@router.patch(
-    "/{vip_id}",
-    response_model=schemas.VipRead,
-    dependencies=[AdminOrLead],
-)
+@router.patch("/{vip_id}", response_model=schemas.VipRead)
 def update_vip(
     vip_id: uuid.UUID,
     payload: schemas.VipUpdate,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
 ) -> schemas.VipRead:
+    ensure_vip_access(session, user, vip_id)
     return schemas.VipRead.model_validate(service.update_vip(vip_id, payload))
 
 
@@ -91,13 +90,15 @@ def update_vip(
     "/{vip_id}/aliases",
     response_model=schemas.AliasRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[AdminOrLead],
 )
 def add_alias(
     vip_id: uuid.UUID,
     payload: schemas.AliasCreate,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
 ) -> schemas.AliasRead:
+    ensure_vip_access(session, user, vip_id)
     return schemas.AliasRead.model_validate(service.add_alias(vip_id, payload))
 
 
@@ -115,14 +116,16 @@ def list_aliases(
 @router.delete(
     "/{vip_id}/aliases/{kind}/{alias}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[AdminOrLead],
 )
 def remove_alias(
     vip_id: uuid.UUID,
     kind: AliasKind,
     alias: str,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
 ) -> None:
+    ensure_vip_access(session, user, vip_id)
     service.remove_alias(vip_id, alias, kind)
 
 
@@ -130,13 +133,15 @@ def remove_alias(
     "/{vip_id}/context-keywords",
     response_model=schemas.ContextKeywordRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[AdminOrLead],
 )
 def add_context_keyword(
     vip_id: uuid.UUID,
     payload: schemas.ContextKeywordCreate,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
 ) -> schemas.ContextKeywordRead:
+    ensure_vip_access(session, user, vip_id)
     return schemas.ContextKeywordRead.model_validate(service.add_context_keyword(vip_id, payload))
 
 
@@ -154,13 +159,15 @@ def list_context_keywords(
 @router.delete(
     "/{vip_id}/context-keywords/{keyword}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[AdminOrLead],
 )
 def remove_context_keyword(
     vip_id: uuid.UUID,
     keyword: str,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
 ) -> None:
+    ensure_vip_access(session, user, vip_id)
     service.remove_context_keyword(vip_id, keyword)
 
 
@@ -168,38 +175,41 @@ def remove_context_keyword(
     "/{vip_id}/domains",
     response_model=schemas.DomainRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[AdminOrLead],
 )
 def add_domain(
     vip_id: uuid.UUID,
     payload: schemas.DomainCreate,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
 ) -> schemas.DomainRead:
+    ensure_vip_access(session, user, vip_id)
     return schemas.DomainRead.model_validate(service.add_domain(vip_id, payload))
 
 
-@router.get(
-    "/{vip_id}/domains",
-    response_model=list[schemas.DomainRead],
-    dependencies=[AdminOrLead],
-)
+@router.get("/{vip_id}/domains", response_model=list[schemas.DomainRead])
 def list_domains(
     vip_id: uuid.UUID,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
 ) -> list[schemas.DomainRead]:
+    ensure_vip_access(session, user, vip_id)
     return [schemas.DomainRead.model_validate(row) for row in service.list_domains(vip_id)]
 
 
 @router.delete(
     "/{vip_id}/domains/{domain}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[AdminOrLead],
 )
 def remove_domain(
     vip_id: uuid.UUID,
     domain: str,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
 ) -> None:
+    ensure_vip_access(session, user, vip_id)
     service.remove_domain(vip_id, domain)
 
 
@@ -207,13 +217,15 @@ def remove_domain(
     "/{vip_id}/official-accounts",
     response_model=schemas.OfficialAccountRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[AdminOrLead],
 )
 def add_official_account(
     vip_id: uuid.UUID,
     payload: schemas.OfficialAccountCreate,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
 ) -> schemas.OfficialAccountRead:
+    ensure_vip_access(session, user, vip_id)
     return schemas.OfficialAccountRead.model_validate(service.add_official_account(vip_id, payload))
 
 
@@ -231,13 +243,15 @@ def list_official_accounts(
 @router.delete(
     "/{vip_id}/official-accounts/{account_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[AdminOrLead],
 )
 def remove_official_account(
     vip_id: uuid.UUID,
     account_id: uuid.UUID,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
 ) -> None:
+    ensure_vip_access(session, user, vip_id)
     service.remove_official_account(vip_id, account_id)
 
 
@@ -245,15 +259,17 @@ def remove_official_account(
     "/{vip_id}/reference-media",
     response_model=schemas.ReferenceMediaRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[AdminOrLead],
 )
 async def upload_reference_media(
     vip_id: uuid.UUID,
     file: UploadFile = File(...),
     kind: ReferenceMediaKind = Form(ReferenceMediaKind.PORTRAIT),
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
     storage: ObjectStorage = Depends(get_object_storage),
 ) -> schemas.ReferenceMediaRead:
+    ensure_vip_access(session, user, vip_id)
     if file.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(status_code=415, detail="unsupported image type")
     data = await file.read(MAX_REFERENCE_MEDIA_BYTES + 1)
@@ -283,13 +299,15 @@ def list_reference_media(
 @router.delete(
     "/{vip_id}/reference-media/{media_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[AdminOrLead],
 )
 def remove_reference_media(
     vip_id: uuid.UUID,
     media_id: uuid.UUID,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: VipService = Depends(get_vip_service),
 ) -> None:
+    ensure_vip_access(session, user, vip_id)
     service.remove_reference_media(vip_id, media_id)
 
 
@@ -297,20 +315,19 @@ def remove_reference_media(
     "/{vip_id}/sensitive-fingerprints",
     response_model=schemas.FingerprintRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[AdminOrLead],
 )
 def register_fingerprint(
     vip_id: uuid.UUID,
     payload: schemas.FingerprintCreate,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: FingerprintService = Depends(get_fingerprint_service),
 ) -> schemas.FingerprintRead:
+    ensure_vip_access(session, user, vip_id)
     return schemas.FingerprintRead.model_validate(service.register(vip_id, payload))
 
 
-@router.get(
-    "/{vip_id}/sensitive-fingerprints",
-    response_model=list[schemas.FingerprintRead],
-)
+@router.get("/{vip_id}/sensitive-fingerprints", response_model=list[schemas.FingerprintRead])
 def list_fingerprints(
     vip_id: uuid.UUID,
     user: User = Depends(get_current_user),
@@ -324,11 +341,13 @@ def list_fingerprints(
 @router.delete(
     "/{vip_id}/sensitive-fingerprints/{fingerprint_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[AdminOrLead],
 )
 def remove_fingerprint(
     vip_id: uuid.UUID,
     fingerprint_id: uuid.UUID,
+    user: User = AdminOrLead,
+    session: Session = Depends(get_session),
     service: FingerprintService = Depends(get_fingerprint_service),
 ) -> None:
+    ensure_vip_access(session, user, vip_id)
     service.remove(vip_id, fingerprint_id)

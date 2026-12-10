@@ -14,6 +14,8 @@ from sqlalchemy.orm import Session
 
 from aegis.api.dependencies import scoped_vip_ids
 from aegis.common.events import IncidentChange, build_incident_event
+from aegis.common.logging import get_logger
+from aegis.common.masking import redact_vip_names, scoped_vip_names
 from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import (
     IncidentEventType,
@@ -49,6 +51,8 @@ REOPEN_FROM = {IncidentStatus.RESOLVED, IncidentStatus.FALSE_POSITIVE}
 EDIT_ROLES = {UserRole.ANALYST, UserRole.LEAD, UserRole.ADMIN}
 REOPEN_ROLES = {UserRole.LEAD, UserRole.ADMIN}
 
+_log = get_logger("aegis.incidents")
+
 
 class IncidentNotFoundError(LookupError):
     """Raised when an incident is missing or outside the user's scope."""
@@ -81,14 +85,32 @@ class IncidentFilters:
     include_merged: bool = False
 
 
+@dataclass(frozen=True)
+class IncidentView:
+    """An incident as one caller may see it.
+
+    The VIP ids are the caller's own VIPs only, and the explanation has the
+    names of the other VIPs redacted, so a scoped reader never learns about a
+    VIP outside their scope.
+    """
+
+    incident: Incident
+    explanation: str | None
+    vip_ids: list[uuid.UUID]
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "incident":
+            raise AttributeError(name)
+        return getattr(self.incident, name)
+
+
 class IncidentService:
     """Read and workflow operations over incidents, scoped to the caller."""
 
     def __init__(self, session: Session) -> None:
         self.session = session
 
-    def _scope_condition(self, user: User) -> Any:
-        scopes = scoped_vip_ids(self.session, user)
+    def _scope_condition(self, scopes: set[uuid.UUID] | None) -> Any:
         if scopes is None:
             return None
         return Incident.id.in_(select(IncidentVip.incident_id).where(IncidentVip.vip_id.in_(scopes)))
@@ -120,17 +142,23 @@ class IncidentService:
             stmt = stmt.where(Incident.created_at <= filters.created_to)
         return stmt
 
-    def _enrich(self, incidents: list[Incident]) -> list[Incident]:
-        """Attach VIP ids, item, account, and assignee for the API response."""
+    def _enrich(self, incidents: list[Incident], scopes: set[uuid.UUID] | None) -> list[IncidentView]:
+        """Attach VIP ids, item, account, and assignee for the API response.
+
+        The names of the VIPs the caller may not see are collected once for
+        the whole batch, so a list of fifty incidents does not scan the VIP
+        table fifty times.
+        """
 
         if not incidents:
-            return incidents
+            return []
         incident_ids = [incident.id for incident in incidents]
         vip_map: dict[uuid.UUID, list[uuid.UUID]] = {incident_id: [] for incident_id in incident_ids}
         for incident_id, vip_id in self.session.execute(
             select(IncidentVip.incident_id, IncidentVip.vip_id).where(IncidentVip.incident_id.in_(incident_ids))
         ):
             vip_map[incident_id].append(vip_id)
+        hidden_names, visible_names = scoped_vip_names(self.session, scopes)
 
         item_ids = {incident.item_id for incident in incidents if incident.item_id is not None}
         items = (
@@ -155,17 +183,23 @@ class IncidentService:
             else {}
         )
 
+        views: list[IncidentView] = []
         for incident in incidents:
             item = items.get(incident.item_id) if incident.item_id is not None else None
             account = accounts.get(incident.account_id) if incident.account_id is not None else None
             if account is None and item is not None and item.account_id is not None:
                 account = accounts.get(item.account_id)
-            setattr(incident, "vip_ids", sorted(vip_map[incident.id], key=str))  # noqa: B010
+            linked = vip_map[incident.id]
+            allowed = list(linked) if scopes is None else [vip_id for vip_id in linked if vip_id in scopes]
+            visible = sorted(allowed, key=str)
+            explanation = redact_vip_names(incident.explanation, hidden_names, visible_names)
+            setattr(incident, "vip_ids", visible)  # noqa: B010
             setattr(incident, "item", item)  # noqa: B010
             setattr(incident, "account", account)  # noqa: B010
             assignee = assignees.get(incident.assignee_id) if incident.assignee_id is not None else None
             setattr(incident, "assignee", assignee)  # noqa: B010
-        return incidents
+            views.append(IncidentView(incident=incident, explanation=explanation, vip_ids=visible))
+        return views
 
     def list_incidents(
         self,
@@ -175,9 +209,10 @@ class IncidentService:
         sort: str = "time",
         cursor: str | None = None,
         limit: int = 50,
-    ) -> tuple[list[Incident], str | None]:
+    ) -> tuple[list[IncidentView], str | None]:
+        scopes = scoped_vip_ids(self.session, user)
         stmt = self._apply_filters(select(Incident), filters)
-        scope = self._scope_condition(user)
+        scope = self._scope_condition(scopes)
         if scope is not None:
             stmt = stmt.where(scope)
 
@@ -213,13 +248,32 @@ class IncidentService:
             rows = rows[:limit]
             last = rows[-1]
             next_cursor = _encode_cursor(sort, SEVERITY_RANKS.get(last.severity.value, 0), last.created_at, last.id)
-        return self._enrich(rows), next_cursor
+        return self._enrich(rows, scopes), next_cursor
 
     def get_incident(self, user: User, incident_id: uuid.UUID) -> Incident:
+        return self._scoped_incident(incident_id, scoped_vip_ids(self.session, user))
+
+    def view_for(self, user: User, incident: Incident) -> IncidentView:
+        """Return the incident as this caller may see it.
+
+        The view carries only the caller's own VIP ids and an explanation with
+        the names of the other VIPs redacted.
+        """
+
+        return self._enrich([incident], scoped_vip_ids(self.session, user))[0]
+
+    def _scoped_incident(self, incident_id: uuid.UUID, scopes: set[uuid.UUID] | None) -> Incident:
+        """Return the incident if the caller may see it.
+
+        A missing incident and an incident outside the caller's scope raise
+        the same error, so the response cannot tell a scoped reader which
+        incident ids exist. The real reason is logged server-side.
+        """
+
         incident = self.session.get(Incident, incident_id)
         if incident is None:
+            _log.warning("incident_not_found", incident_id=str(incident_id), reason="missing")
             raise IncidentNotFoundError(f"incident {incident_id} not found")
-        scopes = scoped_vip_ids(self.session, user)
         if (
             scopes is not None
             and not self.session.execute(
@@ -228,12 +282,14 @@ class IncidentService:
                 .where(IncidentVip.vip_id.in_(scopes))
             ).first()
         ):
-            raise IncidentNotFoundError(f"incident {incident_id} not in your scope")
+            _log.warning("incident_not_found", incident_id=str(incident_id), reason="out_of_scope")
+            raise IncidentNotFoundError(f"incident {incident_id} not found")
         return incident
 
     def detail(self, user: User, incident_id: uuid.UUID) -> dict[str, Any]:
-        incident = self.get_incident(user, incident_id)
-        self._enrich([incident])
+        scopes = scoped_vip_ids(self.session, user)
+        incident = self._scoped_incident(incident_id, scopes)
+        view = self._enrich([incident], scopes)[0]
         detections = list(
             self.session.execute(
                 select(Detection).where(
@@ -268,7 +324,7 @@ class IncidentService:
             ).scalars()
         )
         return {
-            "incident": incident,
+            "incident": view,
             "detections": detections,
             "account": account,
             "campaign": campaign,
@@ -278,6 +334,20 @@ class IncidentService:
         }
 
     def transition_status(
+        self,
+        user: User,
+        incident_id: uuid.UUID,
+        target: IncidentStatus,
+        *,
+        reason: str | None = None,
+        outcome: IncidentOutcome | None = None,
+    ) -> IncidentView:
+        """Move an incident to another status and return it as the caller sees it."""
+
+        incident = self._transition(user, incident_id, target, reason=reason, outcome=outcome)
+        return self.view_for(user, incident)
+
+    def _transition(
         self,
         user: User,
         incident_id: uuid.UUID,
@@ -332,7 +402,13 @@ class IncidentService:
         self._publish_update(incident, IncidentChange.STATUS, actor_id=user.id)
         return incident
 
-    def assign(self, user: User, incident_id: uuid.UUID, assignee_id: uuid.UUID) -> Incident:
+    def assign(self, user: User, incident_id: uuid.UUID, assignee_id: uuid.UUID) -> IncidentView:
+        """Assign an incident and return it as the caller sees it."""
+
+        incident = self._assign(user, incident_id, assignee_id)
+        return self.view_for(user, incident)
+
+    def _assign(self, user: User, incident_id: uuid.UUID, assignee_id: uuid.UUID) -> Incident:
         incident = self.get_incident(user, incident_id)
         if user.role not in EDIT_ROLES:
             raise InvalidTransitionError("viewers cannot assign incidents")
@@ -377,22 +453,37 @@ class IncidentService:
         reason: str | None = None,
         outcome: IncidentOutcome | None = None,
     ) -> tuple[int, list[str]]:
+        """Apply one transition to every incident and report the failures per item.
+
+        The response carries an applied count and one error string per item,
+        so an incident the caller may not touch is reported like any other
+        failure instead of failing the whole request. An incident that is
+        missing and one outside the caller's scope carry the same error
+        string, so the response cannot be used to probe for incident ids.
+        """
+
         applied = 0
         errors: list[str] = []
         targets: set[uuid.UUID] = set()
         for incident_id in incident_ids:
             incident = self.session.get(Incident, incident_id)
             if incident is None:
-                errors.append(f"{incident_id}: not found")
+                errors.append(f"incident {incident_id} not found")
                 continue
             live_id = incident.merged_into_id or incident.id
             if live_id in targets:
                 continue
             targets.add(live_id)
             try:
-                self.transition_status(user, live_id, target, reason=reason, outcome=outcome)
+                self._transition(user, live_id, target, reason=reason, outcome=outcome)
                 applied += 1
-            except (InvalidTransitionError, OutcomeRequiredError, MergeReadOnlyError) as error:
+            except IncidentNotFoundError:
+                errors.append(f"incident {incident_id} not found")
+            except (
+                InvalidTransitionError,
+                OutcomeRequiredError,
+                MergeReadOnlyError,
+            ) as error:
                 errors.append(f"{incident_id}: {error}")
         return applied, errors
 

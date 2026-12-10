@@ -27,12 +27,15 @@ from aegis.common.db import Base
 from aegis.common.models.base import CreatedAtMixin, UUIDPrimaryKeyMixin, enum_column
 from aegis.common.models.enums import (
     AlertChannel,
+    AlertDeliveryKind,
     AlertDeliveryStatus,
+    AlertKind,
     AlertScope,
     CaptureStatus,
     CaptureTrigger,
     CustodyAction,
     CustodyTargetType,
+    DigestInterval,
     EvidenceKind,
     LabelKind,
     RemovalResult,
@@ -144,13 +147,42 @@ class AlertRule(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
     quiet_hours: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     escalation_after: Mapped[int | None] = mapped_column(Integer)
     secondary_recipient: Mapped[str | None] = mapped_column(Text)
+    name: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default=text("''"))
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    recipients: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    digest_severities: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=list, server_default=text("'{}'::text[]")
+    )
+    digest_interval: Mapped[DigestInterval | None] = mapped_column(
+        enum_column(DigestInterval, name="alert_digest_interval"), nullable=True
+    )
+    timezone: Mapped[str] = mapped_column(
+        Text, nullable=False, default="Asia/Kolkata", server_default=text("'Asia/Kolkata'")
+    )
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 
 
 class Alert(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
     __tablename__ = "alerts"
+    __table_args__ = (Index("ix_alerts_group_key_window_ends_at", "group_key", "window_ends_at"),)
 
     rule_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("alert_rules.id", ondelete="SET NULL"), nullable=True)
     incident_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(UUID(as_uuid=True)), nullable=False, default=list)
+    group_key: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default=text("''"))
+    vip_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("vips.id", ondelete="SET NULL"), nullable=True)
+    severity: Mapped[Severity | None] = mapped_column(enum_column(Severity, name="alert_severity"), nullable=True)
+    threat_type: Mapped[str | None] = mapped_column(Text)
+    kind: Mapped[AlertKind | None] = mapped_column(enum_column(AlertKind, name="alert_kind"), nullable=True)
+    window_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_update_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acknowledged_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    escalated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    digest_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class AlertDelivery(Base, UUIDPrimaryKeyMixin):
@@ -168,6 +200,12 @@ class AlertDelivery(Base, UUIDPrimaryKeyMixin):
     last_error: Mapped[str | None] = mapped_column(Text)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    kind: Mapped[AlertDeliveryKind | None] = mapped_column(
+        enum_column(AlertDeliveryKind, name="alert_delivery_kind"), nullable=True
+    )
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    external_ref: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    rendered: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
 
 class Label(Base, UUIDPrimaryKeyMixin):
@@ -210,6 +248,7 @@ class User(Base, UUIDPrimaryKeyMixin):
         enum_column(UserRole, name="user_role"), nullable=False, default=UserRole.VIEWER
     )
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    slack_user_id: Mapped[str | None] = mapped_column(Text)
     totp_secret: Mapped[str | None] = mapped_column(Text)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -276,3 +315,11 @@ class JobRun(Base):
     last_status: Mapped[str] = mapped_column(Text, nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text)
     run_count: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class ProcessedEvent(Base):
+    __tablename__ = "processed_events"
+
+    consumer: Mapped[str] = mapped_column(Text, primary_key=True)
+    event_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

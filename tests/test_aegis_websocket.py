@@ -14,12 +14,14 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 from starlette.websockets import WebSocketDisconnect
 
+from aegis.api.dependencies import scoped_vip_ids
 from aegis.api.main import app
 from aegis.api.security import create_access_token
 from aegis.api.services.users import UserService
 from aegis.api.websocket import ConnectionManager
 from aegis.common.db import get_session
 from aegis.common.models.enums import UserRole
+from aegis.common.models.ops import User
 from aegis.common.models.reference import VIP
 
 try:
@@ -75,6 +77,26 @@ def test_broadcast_filters_by_vip_scope() -> None:
     assert scoped_a.sent[0]["type"] == "created"
     assert scoped_b.sent == []
     assert len(unscoped.sent) == 1
+
+
+def test_broadcast_filters_vip_ids_to_the_connection_scope() -> None:
+    manager = ConnectionManager()
+    scoped = FakeWebSocket()
+    unscoped = FakeWebSocket()
+    manager.register(uuid.uuid4(), {VIP_A}, scoped)  # type: ignore[arg-type]
+    manager.register(uuid.uuid4(), None, unscoped)  # type: ignore[arg-type]
+
+    event = {
+        "incident_id": "inc-1",
+        "severity": "high",
+        "risk_score": 0.8,
+        "vip_ids": [str(VIP_A), str(VIP_B)],
+    }
+    sent = asyncio.run(manager.broadcast("incident.created", event))
+
+    assert sent == 2
+    assert scoped.sent[0]["vip_ids"] == [str(VIP_A)]
+    assert unscoped.sent[0]["vip_ids"] == [str(VIP_A), str(VIP_B)]
 
 
 def test_dead_connection_is_dropped() -> None:
@@ -138,15 +160,29 @@ def context(pg_engine) -> dict[str, Any]:
             password="password",
             role=UserRole.ANALYST,
         )
+        unscoped_lead = service.create_user(
+            email=f"ws-lead-unscoped-{suffix}@example.test",
+            password="password",
+            role=UserRole.LEAD,
+        )
+        scoped_lead = service.create_user(
+            email=f"ws-lead-scoped-{suffix}@example.test",
+            password="password",
+            role=UserRole.LEAD,
+        )
         vip_a = VIP(name=f"Vip WS A {suffix}")
         vip_b = VIP(name=f"Vip WS B {suffix}")
         session.add_all([vip_a, vip_b])
         session.flush()
         service.set_scope(analyst.id, vip_a.id)
+        service.set_scope(scoped_lead.id, vip_a.id)
         session.commit()
         return {
             "admin_token": create_access_token(admin.id, admin.role.value),
             "analyst_token": create_access_token(analyst.id, analyst.role.value),
+            "admin_id": admin.id,
+            "unscoped_lead_id": unscoped_lead.id,
+            "scoped_lead_id": scoped_lead.id,
             "vip_a": str(vip_a.id),
             "vip_b": str(vip_b.id),
         }
@@ -169,6 +205,47 @@ def _receive_with_timeout(websocket: Any, timeout: float = 10.0) -> dict[str, An
     thread.join(timeout)
     assert "message" in result, "no websocket message within timeout"
     return result["message"]
+
+
+@DB_REQUIRED
+def test_lead_without_vip_scope_receives_no_push(pg_engine: Any, context: dict[str, Any]) -> None:
+    manager = ConnectionManager()
+    unscoped_socket = FakeWebSocket()
+    scoped_socket = FakeWebSocket()
+    admin_socket = FakeWebSocket()
+    with Session(pg_engine) as session:
+        for key, socket in (
+            ("unscoped_lead_id", unscoped_socket),
+            ("scoped_lead_id", scoped_socket),
+            ("admin_id", admin_socket),
+        ):
+            user = session.get(User, context[key])
+            assert user is not None
+            manager.register(user.id, scoped_vip_ids(session, user), socket)  # type: ignore[arg-type]
+
+    event_a = {
+        "incident_id": "inc-a",
+        "severity": "high",
+        "risk_score": 0.8,
+        "vip_ids": [context["vip_a"]],
+    }
+    sent_a = asyncio.run(manager.broadcast("incident.created", event_a))
+    assert sent_a == 2
+    assert unscoped_socket.sent == []
+    assert len(scoped_socket.sent) == 1
+    assert len(admin_socket.sent) == 1
+
+    event_b = {
+        "incident_id": "inc-b",
+        "severity": "high",
+        "risk_score": 0.8,
+        "vip_ids": [context["vip_b"]],
+    }
+    sent_b = asyncio.run(manager.broadcast("incident.created", event_b))
+    assert sent_b == 1
+    assert unscoped_socket.sent == []
+    assert len(scoped_socket.sent) == 1
+    assert len(admin_socket.sent) == 2
 
 
 @pytest.mark.ws_consumer

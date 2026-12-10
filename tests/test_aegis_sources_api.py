@@ -52,18 +52,21 @@ def api(pg_engine) -> Iterator[dict[str, object]]:
     try:
         with Session(pg_engine) as setup:
             service = UserService(setup)
+            users: dict[UserRole, User] = {}
             for role in (UserRole.ADMIN, UserRole.LEAD, UserRole.ANALYST, UserRole.VIEWER):
                 user = service.create_user(
                     email=f"{role.value}-{suffix}@example.test",
                     password="sources-pass",
                     role=role,
                 )
+                users[role] = user
                 user_ids.append(user.id)
                 tokens[role.value] = create_access_token(user.id, role.value)
             vip = VIP(name=f"Vip Sources {suffix}")
             setup.add(vip)
             setup.flush()
             vip_id = vip.id
+            service.set_scope(users[UserRole.LEAD].id, vip.id)
             setup.commit()
 
         with TestClient(app) as client:

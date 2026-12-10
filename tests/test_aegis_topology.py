@@ -2,34 +2,54 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import os
+import uuid
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 from aio_pika import DeliveryMode
+from aio_pika.abc import AbstractIncomingMessage
 
 from aegis.common.messaging import (
     ATTEMPTS_HEADER,
+    Producer,
+    QueueConsumer,
     RetryPolicy,
     attempts_of,
+    broker_channel,
     decode_message,
     encode_message,
+    message_context_of,
 )
 from aegis.common.topology import (
     ACCOUNT_EMBEDDED,
     ACCOUNT_EMBEDDED_ROUTING_KEY,
+    ALERTING_INCIDENTS_QUEUE,
     CONFIG_RECOMPUTE,
     EVENTS_ACCOUNTS,
     EVENTS_CONFIG,
     EVENTS_INCIDENTS,
+    INCIDENT_EVENT_QUEUES,
     ITEMS_NORMALIZED,
     ITEMS_RAW,
     PRIORITY_QUEUES,
+    QUORUM,
     WORK_QUEUES,
+    WS_INCIDENTS_QUEUE,
     dead_letter_queue,
+    declare_topology,
     retry_delay_seconds,
     retry_queue,
     retry_queue_arguments,
     work_queue_arguments,
+)
+
+RABBITMQ_REQUIRED = pytest.mark.skipif(
+    not os.environ.get("AEGIS_TEST_RABBITMQ_URL"),
+    reason="AEGIS_TEST_RABBITMQ_URL is not set",
 )
 
 
@@ -46,6 +66,16 @@ def test_names_and_exchanges() -> None:
     )
     assert ACCOUNT_EMBEDDED_ROUTING_KEY == "account.embedded"
     assert CONFIG_RECOMPUTE == "config.recompute"
+
+
+def test_incident_event_queues_have_retry_and_dlq_names() -> None:
+    assert INCIDENT_EVENT_QUEUES == (WS_INCIDENTS_QUEUE, ALERTING_INCIDENTS_QUEUE)
+    for queue_name in INCIDENT_EVENT_QUEUES:
+        assert retry_queue(queue_name) == f"{queue_name}.retry"
+        assert dead_letter_queue(queue_name) == f"{queue_name}.dlq"
+        assert retry_queue_arguments(queue_name)["x-dead-letter-routing-key"] == queue_name
+    assert retry_queue(ALERTING_INCIDENTS_QUEUE) == "events.incidents.alerting.retry"
+    assert dead_letter_queue(ALERTING_INCIDENTS_QUEUE) == "events.incidents.alerting.dlq"
 
 
 def test_work_queue_arguments_include_priority() -> None:
@@ -91,8 +121,74 @@ def test_attempts_header_default_and_set() -> None:
     assert attempts_of(message) == 2
 
 
+def test_message_context_carries_event_id_and_type() -> None:
+    message = Mock()
+    message.message_id = "event-123"
+    message.headers = {"event_type": "incident.created"}
+
+    context = message_context_of(message)
+
+    assert context.event_id == "event-123"
+    assert context.event_type == "incident.created"
+
+
 def test_decode_message_rejects_non_object() -> None:
     message = Mock()
     message.body = b"[1, 2]"
     with pytest.raises(ValueError, match="JSON object"):
         decode_message(message)
+
+
+@RABBITMQ_REQUIRED
+async def test_failing_alerting_handler_lands_in_alerting_dlq() -> None:
+    marker = uuid.uuid4().hex
+    async with broker_channel(os.environ["AEGIS_TEST_RABBITMQ_URL"]) as channel:
+        topology = await declare_topology(channel)
+        alerting_queue = await channel.declare_queue(ALERTING_INCIDENTS_QUEUE, durable=True, arguments=dict(QUORUM))
+        dlq = await channel.declare_queue(
+            dead_letter_queue(ALERTING_INCIDENTS_QUEUE), durable=True, arguments=dict(QUORUM)
+        )
+        retry = await channel.declare_queue(
+            retry_queue(ALERTING_INCIDENTS_QUEUE),
+            durable=True,
+            arguments=retry_queue_arguments(ALERTING_INCIDENTS_QUEUE),
+        )
+        await alerting_queue.purge()
+        await dlq.purge()
+        await retry.purge()
+
+        async def failing_handler(payload: dict[str, Any]) -> None:
+            raise RuntimeError("alerting handler failed")
+
+        consumer = QueueConsumer(
+            channel,
+            ALERTING_INCIDENTS_QUEUE,
+            failing_handler,
+            retry_policy=RetryPolicy(max_attempts=1, base_delay_seconds=0.1, max_delay_seconds=1),
+            arguments=dict(QUORUM),
+        )
+        await consumer.start()
+        try:
+            await Producer(channel).publish(
+                topology.incidents,
+                "incident.created",
+                {"marker": marker},
+                headers={"event_type": "incident.created"},
+            )
+            found: AbstractIncomingMessage | None = None
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 15.0
+            while found is None and loop.time() < deadline:
+                message = await dlq.get(fail=False, timeout=0.5)
+                if message is not None:
+                    if json.loads(message.body.decode()).get("marker") == marker:
+                        found = message
+                    else:
+                        await message.ack()
+            assert found is not None
+            assert attempts_of(found) == 1
+            await found.ack()
+        finally:
+            await alerting_queue.purge()
+            await dlq.purge()
+            await retry.purge()

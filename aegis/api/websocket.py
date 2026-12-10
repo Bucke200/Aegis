@@ -2,8 +2,10 @@
 
 The gateway consumes ``events.incidents`` and forwards ``created``, ``updated``
 and ``merged`` events to every connection whose VIP scope intersects the
-event's VIPs. Clients then refetch details over REST, so permission checks stay
-in one place; a reconnect simply refetches since the client's last-seen event.
+event's VIPs. A forwarded payload lists only the VIP ids inside the
+connection's scope, so a scoped dashboard never learns about another VIP.
+Clients then refetch details over REST, so permission checks stay in one
+place; a reconnect simply refetches since the client's last-seen event.
 Payloads are parsed as version 2 incidents events; a payload that fails
 validation is forwarded unchanged so a legacy producer cannot stop the gateway.
 """
@@ -32,6 +34,13 @@ from aegis.common.models.ops import User
 from aegis.common.topology import QUORUM, WS_INCIDENTS_QUEUE, declare_topology
 
 EVENT_TYPE_PREFIX = "incident."
+
+
+def _in_scope(value: Any, scope: set[uuid.UUID]) -> bool:
+    try:
+        return uuid.UUID(str(value)) in scope
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -74,6 +83,19 @@ class ConnectionManager:
         event_vips = {uuid.UUID(str(value)) for value in event.get("vip_ids", [])}
         return bool(connection.vip_scope & event_vips)
 
+    def payload_for(self, connection: Connection, payload: dict[str, Any]) -> dict[str, Any]:
+        """Cut the VIP ids of a payload down to the ones the connection may see."""
+
+        if connection.vip_scope is None:
+            return payload
+        vip_ids = payload.get("vip_ids", [])
+        visible = [value for value in vip_ids if _in_scope(value, connection.vip_scope)]
+        if len(visible) == len(vip_ids):
+            return payload
+        scoped = dict(payload)
+        scoped["vip_ids"] = visible
+        return scoped
+
     async def broadcast(self, event_type: str, event: dict[str, Any]) -> int:
         payload = self.event_payload(event_type, event)
         sent = 0
@@ -81,7 +103,7 @@ class ConnectionManager:
             if not self.visible_to(connection, event):
                 continue
             try:
-                await connection.websocket.send_json(payload)
+                await connection.websocket.send_json(self.payload_for(connection, payload))
                 sent += 1
             except Exception:
                 self.unregister(connection)

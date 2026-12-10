@@ -192,6 +192,22 @@ services:
       minio-init:
         condition: service_completed_successfully
 
+  alerting:
+    <<: *app-base
+    build:
+      context: .
+      target: analysis
+    image: aegis-analysis
+    container_name: aegis_alerting
+    command: ["aegis-alerting"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
   collector-telegram:
     <<: *app-base
     build:

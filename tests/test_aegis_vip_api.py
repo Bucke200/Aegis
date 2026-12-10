@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
 
@@ -30,6 +31,15 @@ DB_REQUIRED = pytest.mark.skipif(
     not os.environ.get("AEGIS_TEST_DATABASE_URL"),
     reason="AEGIS_TEST_DATABASE_URL is not set",
 )
+
+
+def _official_account() -> dict[str, Any]:
+    return {
+        "source": "telegram",
+        "platform_account_id": f"tg-{uuid.uuid4().hex}",
+        "handle": "@official",
+        "verification_evidence": "https://example.test/badge",
+    }
 
 
 def _png() -> bytes:
@@ -74,7 +84,36 @@ def fake_storage() -> FakeStorage:
 
 
 @pytest.fixture
-def client(pg_engine, fake_storage: FakeStorage) -> Iterator[TestClient]:
+def credentials(pg_engine) -> dict[str, Any]:
+    suffix = uuid.uuid4().hex[:8]
+    with Session(pg_engine) as setup:
+        service = UserService(setup)
+        admin = service.create_user(
+            email=f"admin-{suffix}@example.test",
+            password="admin-pass",
+            role=UserRole.ADMIN,
+        )
+        lead = service.create_user(
+            email=f"lead-{suffix}@example.test",
+            password="lead-pass",
+            role=UserRole.LEAD,
+        )
+        scoped_lead = service.create_user(
+            email=f"lead-scoped-{suffix}@example.test",
+            password="lead-pass",
+            role=UserRole.LEAD,
+        )
+        setup.commit()
+        return {
+            "admin": create_access_token(admin.id, admin.role.value),
+            "lead": create_access_token(lead.id, lead.role.value),
+            "scoped_lead": create_access_token(scoped_lead.id, scoped_lead.role.value),
+            "user_ids": {"admin": admin.id, "lead": lead.id, "scoped_lead": scoped_lead.id},
+        }
+
+
+@pytest.fixture
+def client(pg_engine, fake_storage: FakeStorage, credentials: dict[str, Any]) -> Iterator[TestClient]:
     def override_session() -> Iterator[Session]:
         session = Session(bind=pg_engine, expire_on_commit=False)
         try:
@@ -89,18 +128,9 @@ def client(pg_engine, fake_storage: FakeStorage) -> Iterator[TestClient]:
     app.dependency_overrides[get_session] = override_session
     app.dependency_overrides[get_object_storage] = lambda: fake_storage
 
-    with Session(pg_engine) as setup:
-        admin = UserService(setup).create_user(
-            email=f"admin-{uuid.uuid4().hex[:8]}@example.test",
-            password="admin-pass",
-            role=UserRole.ADMIN,
-        )
-        setup.commit()
-        token = create_access_token(admin.id, admin.role.value)
-
     try:
         with TestClient(app) as test_client:
-            test_client.headers["Authorization"] = f"Bearer {token}"
+            test_client.headers["Authorization"] = f"Bearer {credentials['admin']}"
             yield test_client
     finally:
         app.dependency_overrides.clear()
@@ -110,6 +140,117 @@ def _create_vip(client: TestClient, name: str = "Vip API") -> str:
     response = client.post("/vips", json={"name": name})
     assert response.status_code == 201
     return str(response.json()["id"])
+
+
+def _scope_user(pg_engine, user_id: uuid.UUID, vip_id: str) -> None:
+    with Session(pg_engine) as session:
+        UserService(session).set_scope(user_id, uuid.UUID(vip_id))
+        session.commit()
+
+
+@dataclass(frozen=True)
+class VipRoute:
+    """One VIP-scoped route and the request that exercises it."""
+
+    method: str
+    path: str
+    expected_status: int
+    body: dict[str, Any] | Callable[[], dict[str, Any]] | None = None
+    child: str | None = None
+    upload: bool = False
+
+
+VIP_ROUTES: tuple[VipRoute, ...] = (
+    VipRoute("GET", "/vips/{vip_id}", 200),
+    VipRoute("PATCH", "/vips/{vip_id}", 200, body={"monitoring_active": False}),
+    VipRoute("GET", "/vips/{vip_id}/aliases", 200),
+    VipRoute("POST", "/vips/{vip_id}/aliases", 201, body={"alias": "vs", "kind": "nickname"}),
+    VipRoute("DELETE", "/vips/{vip_id}/aliases/{child}", 204, child="alias"),
+    VipRoute("GET", "/vips/{vip_id}/context-keywords", 200),
+    VipRoute("POST", "/vips/{vip_id}/context-keywords", 201, body={"keyword": "politics"}),
+    VipRoute("DELETE", "/vips/{vip_id}/context-keywords/{child}", 204, child="keyword"),
+    VipRoute("GET", "/vips/{vip_id}/domains", 200),
+    VipRoute("POST", "/vips/{vip_id}/domains", 201, body={"domain": "official.example.test"}),
+    VipRoute("DELETE", "/vips/{vip_id}/domains/{child}", 204, child="domain"),
+    VipRoute("GET", "/vips/{vip_id}/official-accounts", 200),
+    VipRoute("POST", "/vips/{vip_id}/official-accounts", 201, body=_official_account),
+    VipRoute("DELETE", "/vips/{vip_id}/official-accounts/{child}", 204, child="official_account"),
+    VipRoute("GET", "/vips/{vip_id}/reference-media", 200),
+    VipRoute("POST", "/vips/{vip_id}/reference-media", 201, upload=True),
+    VipRoute("DELETE", "/vips/{vip_id}/reference-media/{child}", 204, child="reference_media"),
+    VipRoute("GET", "/vips/{vip_id}/sensitive-fingerprints", 200),
+    VipRoute(
+        "POST",
+        "/vips/{vip_id}/sensitive-fingerprints",
+        201,
+        body={"kind": "phone", "value": "+91 50000 00001"},
+    ),
+    VipRoute("DELETE", "/vips/{vip_id}/sensitive-fingerprints/{child}", 204, child="fingerprint"),
+)
+
+ROUTE_IDS = [f"{route.method} {route.path}" for route in VIP_ROUTES]
+
+
+def _seed_child(client: TestClient, vip_id: str, child: str) -> str:
+    """Create the child row a DELETE route removes and return its path segment."""
+
+    if child == "alias":
+        response = client.post(f"/vips/{vip_id}/aliases", json={"alias": "vs", "kind": "nickname"})
+        assert response.status_code == 201
+        return "nickname/vs"
+    if child == "keyword":
+        response = client.post(f"/vips/{vip_id}/context-keywords", json={"keyword": "politics"})
+        assert response.status_code == 201
+        return "politics"
+    if child == "domain":
+        response = client.post(f"/vips/{vip_id}/domains", json={"domain": "official.example.test"})
+        assert response.status_code == 201
+        return "official.example.test"
+    if child == "official_account":
+        response = client.post(f"/vips/{vip_id}/official-accounts", json=_official_account())
+        assert response.status_code == 201
+        return str(response.json()["id"])
+    if child == "reference_media":
+        response = client.post(
+            f"/vips/{vip_id}/reference-media",
+            files={"file": ("ref.png", _png(), "image/png")},
+            data={"kind": "portrait"},
+        )
+        assert response.status_code == 201
+        return str(response.json()["id"])
+    if child == "fingerprint":
+        response = client.post(
+            f"/vips/{vip_id}/sensitive-fingerprints",
+            json={"kind": "phone", "value": "+91 50000 00001"},
+        )
+        assert response.status_code == 201
+        return str(response.json()["id"])
+    raise AssertionError(f"unknown child kind {child}")
+
+
+def _placeholder_child(route: VipRoute) -> str:
+    """A path segment that passes route validation without touching the database."""
+
+    if route.child == "alias":
+        return "nickname/vs"
+    if route.child == "keyword":
+        return "politics"
+    if route.child == "domain":
+        return "official.example.test"
+    return str(uuid.uuid4())
+
+
+def _call(client: TestClient, route: VipRoute, vip_id: str, child: str | None = None) -> Any:
+    path = route.path.format(vip_id=vip_id, child=child if child is not None else _placeholder_child(route))
+    body = route.body() if callable(route.body) else route.body
+    if route.upload:
+        return client.request(
+            route.method,
+            path,
+            files={"file": ("ref.png", _png(), "image/png")},
+            data={"kind": "portrait"},
+        )
+    return client.request(route.method, path, json=body)
 
 
 def test_vip_create_defaults() -> None:
@@ -125,6 +266,53 @@ def test_vip_create_requires_a_name() -> None:
 
 def test_vip_update_is_all_optional() -> None:
     assert schemas.VipUpdate().model_dump(exclude_unset=True) == {}
+
+
+@DB_REQUIRED
+@pytest.mark.parametrize("route", VIP_ROUTES, ids=ROUTE_IDS)
+def test_unscoped_lead_is_denied_on_every_vip_route(
+    client: TestClient, credentials: dict[str, Any], route: VipRoute
+) -> None:
+    vip_id = _create_vip(client, "Vip Scope Denied")
+    client.headers["Authorization"] = f"Bearer {credentials['lead']}"
+
+    response = _call(client, route, vip_id)
+
+    assert response.status_code == 403, response.text
+
+
+@DB_REQUIRED
+@pytest.mark.parametrize("route", VIP_ROUTES, ids=ROUTE_IDS)
+def test_scoped_lead_may_use_every_vip_route(
+    client: TestClient, credentials: dict[str, Any], pg_engine, route: VipRoute
+) -> None:
+    vip_id = _create_vip(client, "Vip Scope Allowed")
+    _scope_user(pg_engine, credentials["user_ids"]["scoped_lead"], vip_id)
+    child = _seed_child(client, vip_id, route.child) if route.child else None
+    client.headers["Authorization"] = f"Bearer {credentials['scoped_lead']}"
+
+    response = _call(client, route, vip_id, child)
+
+    assert response.status_code == route.expected_status, response.text
+
+
+@DB_REQUIRED
+@pytest.mark.parametrize("route", VIP_ROUTES, ids=ROUTE_IDS)
+def test_admin_may_use_every_vip_route(client: TestClient, route: VipRoute) -> None:
+    vip_id = _create_vip(client, "Vip Scope Admin")
+    child = _seed_child(client, vip_id, route.child) if route.child else None
+
+    response = _call(client, route, vip_id, child)
+
+    assert response.status_code == route.expected_status, response.text
+
+
+@DB_REQUIRED
+@pytest.mark.parametrize("route", VIP_ROUTES, ids=ROUTE_IDS)
+def test_admin_gets_404_for_a_missing_vip(client: TestClient, route: VipRoute) -> None:
+    response = _call(client, route, str(uuid.uuid4()))
+
+    assert response.status_code == 404, response.text
 
 
 @DB_REQUIRED
@@ -145,12 +333,7 @@ def test_vip_lifecycle_writes_audit_rows(client: TestClient, pg_engine) -> None:
 
     account = client.post(
         f"/vips/{vip_id}/official-accounts",
-        json={
-            "source": "telegram",
-            "platform_account_id": "tg-1",
-            "handle": "@official",
-            "verification_evidence": "https://example.test/badge",
-        },
+        json=_official_account(),
     )
     assert account.status_code == 201
     assert account.json()["verified_at"] is not None

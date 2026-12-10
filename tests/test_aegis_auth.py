@@ -173,6 +173,42 @@ def test_analyst_cannot_read_an_unassigned_vip(client: TestClient, identity: dic
 
 
 @DB_REQUIRED
+def test_lead_is_scoped_to_assigned_vips(client: TestClient, identity: dict[str, str], pg_engine) -> None:
+    suffix = uuid.uuid4().hex[:8]
+    with Session(pg_engine) as session:
+        service = UserService(session)
+        unscoped_lead = service.create_user(
+            email=f"lead-unscoped-{suffix}@example.test",
+            password="lead-pass",
+            role=UserRole.LEAD,
+        )
+        scoped_lead = service.create_user(
+            email=f"lead-scoped-{suffix}@example.test",
+            password="lead-pass",
+            role=UserRole.LEAD,
+        )
+        service.set_scope(scoped_lead.id, uuid.UUID(identity["vip_a"]))
+        session.commit()
+        unscoped_token = create_access_token(unscoped_lead.id, unscoped_lead.role.value)
+        scoped_token = create_access_token(scoped_lead.id, scoped_lead.role.value)
+
+    assert client.get(f"/vips/{identity['vip_a']}", headers=_auth(unscoped_token)).status_code == 403
+    assert client.get(f"/vips/{identity['vip_b']}", headers=_auth(unscoped_token)).status_code == 403
+    unscoped_listed = client.get("/vips", headers=_auth(unscoped_token))
+    assert unscoped_listed.status_code == 200
+    listed_ids = {row["id"] for row in unscoped_listed.json()}
+    assert identity["vip_a"] not in listed_ids
+    assert identity["vip_b"] not in listed_ids
+
+    assert client.get(f"/vips/{identity['vip_a']}", headers=_auth(scoped_token)).status_code == 200
+    assert client.get(f"/vips/{identity['vip_b']}", headers=_auth(scoped_token)).status_code == 403
+
+    admin_token = _login(client, identity["admin_email"], "admin-pass")
+    assert client.get(f"/vips/{identity['vip_a']}", headers=_auth(admin_token)).status_code == 200
+    assert client.get(f"/vips/{identity['vip_b']}", headers=_auth(admin_token)).status_code == 200
+
+
+@DB_REQUIRED
 def test_admin_flow_and_audit_middleware(client: TestClient, identity: dict[str, str], pg_engine) -> None:
     token = _login(client, identity["admin_email"], "admin-pass")
     created = client.post("/vips", json={"name": "Vip Admin"}, headers=_auth(token))
