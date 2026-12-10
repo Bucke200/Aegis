@@ -23,6 +23,7 @@ import inspect
 import signal
 import threading
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
@@ -280,10 +281,15 @@ class SchedulerRunner:
             try:
                 self._record(run, run.status if run.status is not None else JobRunStatus.ERROR, run.error)
             except Exception:
-                self._log.warning("job_run_record_failed", job=job.name, exc_info=True)
+                with suppress(Exception):
+                    self._log.warning("job_run_record_failed", job=job.name, exc_info=True)
             finally:
-                self._release(run)
                 self._running.pop(job.name, None)
+                try:
+                    self._release(run)
+                except Exception:
+                    with suppress(Exception):
+                        self._log.warning("advisory_lock_release_failed", job=job.name, exc_info=True)
             self._log.info(
                 "job_finished",
                 job=job.name,
@@ -297,9 +303,14 @@ class SchedulerRunner:
             try:
                 self._record(run, JobRunStatus.TIMEOUT, f"exceeded {job.timeout_seconds:g} seconds")
             except Exception:
-                self._log.warning("job_run_record_failed", job=job.name, exc_info=True)
-                self._release(run)
                 self._running.pop(job.name, None)
+                with suppress(Exception):
+                    self._log.warning("job_run_record_failed", job=job.name, exc_info=True)
+                try:
+                    self._release(run)
+                except Exception:
+                    with suppress(Exception):
+                        self._log.warning("advisory_lock_release_failed", job=job.name, exc_info=True)
                 return
             self._log.warning("job_timeout", job=job.name, timeout_seconds=job.timeout_seconds)
 

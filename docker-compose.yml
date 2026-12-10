@@ -183,7 +183,7 @@ services:
     image: aegis-analysis
     container_name: aegis_scheduler
     command: ["aegis-scheduler"]
-    stop_grace_period: 300s
+    stop_grace_period: 330s
     depends_on:
       postgres:
         condition: service_healthy
