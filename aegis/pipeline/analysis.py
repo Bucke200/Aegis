@@ -10,25 +10,30 @@ degrades, so the scorer always has a signal to fall back to.
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from aio_pika.abc import AbstractChannel, AbstractExchange, AbstractIncomingMessage, AbstractQueue
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aegis.common.config import get_settings
 from aegis.common.db import session_scope
+from aegis.common.events import parse_config_changed
 from aegis.common.llm_budget import BudgetExhaustedError, charge_tokens
 from aegis.common.logging import configure_logging, get_logger
-from aegis.common.messaging import PermanentMessageError, QueueConsumer, broker_channel
+from aegis.common.messaging import PermanentMessageError, QueueConsumer, broker_channel, decode_message
 from aegis.common.models.collected import Account, Item, ItemVip
 from aegis.common.models.enums import DetectionScope
 from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP
-from aegis.common.topology import ITEMS_NORMALIZED, declare_topology
+from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, declare_topology
 from aegis.detectors.intent import IntentClassifier, OpenAICompatibleClient, run_stage2
-from aegis.detectors.mentions import resolve_for_item
+from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
 from aegis.detectors.persistence import upsert_detection
 from aegis.detectors.text import DetectionDraft, run_stage1
 from aegis.detectors.toxicity import ToxicityScorer, get_toxicity_scorer
@@ -39,6 +44,55 @@ from aegis.pipeline.incidents import (
     upsert_item_incident,
 )
 from aegis.pipeline.scoring import VipLink, score_item
+
+
+class VipConfigCache:
+    """TTL cache of the mention resolver, invalidated by ``config.changed``."""
+
+    def __init__(
+        self,
+        ttl_seconds: float | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.ttl_seconds = get_settings().vip_config_cache_ttl_seconds if ttl_seconds is None else ttl_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._resolver: MentionResolver | None = None
+        self._configs: list[VipConfig] = []
+        self._built_at: float | None = None
+        self._invalidated = False
+
+    @property
+    def configs(self) -> list[VipConfig]:
+        with self._lock:
+            return list(self._configs)
+
+    def get_resolver(self) -> MentionResolver:
+        with self._lock:
+            resolver = self._resolver
+            if (
+                resolver is None
+                or self._invalidated
+                or self._built_at is None
+                or self._clock() - self._built_at >= self.ttl_seconds
+            ):
+                resolver = self._rebuild()
+            return resolver
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._invalidated = True
+
+    def _rebuild(self) -> MentionResolver:
+        with session_scope() as session:
+            configs = load_vip_configs(session)
+        resolver = MentionResolver(configs)
+        self._configs = configs
+        self._resolver = resolver
+        self._built_at = self._clock()
+        self._invalidated = False
+        return resolver
 
 
 @dataclass(frozen=True)
@@ -103,6 +157,7 @@ def prepare_analysis(
     payload: dict[str, Any],
     *,
     toxicity_scorer: ToxicityScorer | None = None,
+    resolver: MentionResolver | None = None,
 ) -> AnalysisContext | None:
     """Resolve mentions and persist Stage 1 detections, or return None to skip."""
 
@@ -111,7 +166,7 @@ def prepare_analysis(
         raise PermanentMessageError("normalized payload is missing item_id")
     item = _load_item(session, uuid.UUID(str(item_id_value)))
 
-    matches = resolve_for_item(session, item)
+    matches = resolve_for_item(session, item, resolver=resolver)
     links = _vip_links(session, item.id)
     if not links and not matches:
         return None
@@ -193,10 +248,12 @@ class AnalysisWorker:
         toxicity_scorer: ToxicityScorer | None = None,
         classifier: IntentClassifier | None = None,
         trigger: str = "engagement_reach",
+        vip_config_cache: VipConfigCache | None = None,
     ) -> None:
         self.toxicity_scorer = toxicity_scorer
         self.classifier = classifier
         self.trigger = trigger
+        self.vip_config_cache = vip_config_cache if vip_config_cache is not None else VipConfigCache()
 
     async def handle(self, payload: dict[str, Any]) -> AnalysisOutcome:
         context = await asyncio.to_thread(self._prepare, payload)
@@ -236,8 +293,9 @@ class AnalysisWorker:
         )
 
     def _prepare(self, payload: dict[str, Any]) -> AnalysisContext | None:
+        resolver = self.vip_config_cache.get_resolver()
         with session_scope() as session:
-            return prepare_analysis(session, payload, toxicity_scorer=self.toxicity_scorer)
+            return prepare_analysis(session, payload, toxicity_scorer=self.toxicity_scorer, resolver=resolver)
 
     def _finalize(
         self,
@@ -268,6 +326,69 @@ class AnalysisWorker:
         settings = get_settings()
         with session_scope() as session:
             charge_tokens(session, tokens, budget=settings.llm_daily_token_budget)
+
+
+def invalidate_cache_from_payload(cache: VipConfigCache, payload: dict[str, Any]) -> None:
+    """Invalidate the cache from a ``config.changed`` payload, even if unparseable."""
+
+    log = get_logger("analysis-worker")
+    try:
+        event = parse_config_changed(payload)
+        log.info(
+            "config_changed_received",
+            vip_id=str(event.vip_id),
+            config_version=event.config_version,
+            change=event.change,
+        )
+    except Exception as error:
+        log.warning("config_changed_unparsed", error=str(error))
+    finally:
+        cache.invalidate()
+
+
+async def handle_config_recompute(payload: dict[str, Any]) -> None:
+    """Temporary no-op for ``config.recompute`` until WP-25 replaces it; never raises."""
+
+    log = get_logger("analysis-worker")
+    try:
+        event = parse_config_changed(payload)
+    except Exception as error:
+        log.warning("config_recompute_ignored_unparsed", error=str(error))
+        return
+    log.info(
+        "config_recompute_ignored",
+        vip_id=str(event.vip_id),
+        config_version=event.config_version,
+        change=event.change,
+    )
+
+
+async def start_config_invalidation_consumer(
+    channel: AbstractChannel,
+    exchange: AbstractExchange,
+    cache: VipConfigCache,
+) -> AbstractQueue:
+    """Declare this instance's exclusive auto-delete queue on ``events.config`` and consume it."""
+
+    queue = await channel.declare_queue(
+        f"events.config.{uuid.uuid4().hex}",
+        durable=False,
+        exclusive=True,
+        auto_delete=True,
+    )
+    await queue.bind(exchange)
+
+    async def on_message(message: AbstractIncomingMessage) -> None:
+        try:
+            payload = decode_message(message)
+        except Exception as error:
+            get_logger("analysis-worker").warning("config_changed_undecodable", error=str(error))
+            payload = {}
+        invalidate_cache_from_payload(cache, payload)
+        await message.ack()
+
+    await queue.consume(on_message)
+    return queue
 
 
 def build_classifier() -> IntentClassifier | None:
@@ -307,9 +428,12 @@ async def run_worker() -> None:
             )
 
     async with broker_channel() as channel:
-        await declare_topology(channel)
+        topology = await declare_topology(channel)
+        await start_config_invalidation_consumer(channel, topology.config, worker.vip_config_cache)
         consumer = QueueConsumer(channel, ITEMS_NORMALIZED, handle)
+        recompute_consumer = QueueConsumer(channel, CONFIG_RECOMPUTE, handle_config_recompute)
         await consumer.start()
+        await recompute_consumer.start()
         log.info("analysis_worker_started")
         await asyncio.Event().wait()
 

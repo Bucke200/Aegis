@@ -343,13 +343,15 @@ def resolve_for_item(
     session: Session,
     item: Item,
     configs: list[VipConfig] | None = None,
+    resolver: MentionResolver | None = None,
 ) -> list[VipMatch]:
     """Resolve, persist, and return the item's VIP mentions."""
 
-    configs = configs if configs is not None else load_vip_configs(session)
-    if not configs:
-        return []
-    resolver = MentionResolver(configs)
+    if resolver is None:
+        configs = configs if configs is not None else load_vip_configs(session)
+        if not configs:
+            return []
+        resolver = MentionResolver(configs)
     relations = item.relations or {}
     matches = resolver.resolve(
         item.text or "",
