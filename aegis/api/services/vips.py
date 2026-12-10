@@ -25,6 +25,7 @@ from aegis.common.models.reference import (
     ReferenceMedia,
     VipAlias,
     VipContextKeyword,
+    VipDomain,
 )
 from aegis.common.outbox import CONFIG_CHANGED, enqueue
 from aegis.common.storage import ObjectStorage, sha256_hex
@@ -193,6 +194,49 @@ class VipService:
             action="vip.context_keyword_removed",
             target=str(vip.id),
             details={"keyword": keyword},
+        )
+
+    def list_domains(self, vip_id: uuid.UUID) -> list[VipDomain]:
+        self.get_vip(vip_id)
+        return list(
+            self.session.execute(
+                select(VipDomain).where(VipDomain.vip_id == vip_id).order_by(VipDomain.domain)
+            ).scalars()
+        )
+
+    def add_domain(self, vip_id: uuid.UUID, payload: schemas.DomainCreate) -> VipDomain:
+        vip = self.get_vip(vip_id)
+        domain = VipDomain(vip_id=vip.id, domain=schemas.canonical_domain(payload.domain))
+        self.session.add(domain)
+        try:
+            self.session.flush()
+        except IntegrityError as error:
+            raise DuplicateVipConfigError("domain already exists") from error
+        self._bump(vip, "vip.domain_added")
+        record(
+            self.session,
+            action="vip.domain_added",
+            target=str(vip.id),
+            details={"domain": domain.domain},
+        )
+        return domain
+
+    def remove_domain(self, vip_id: uuid.UUID, domain: str) -> None:
+        vip = self.get_vip(vip_id)
+        try:
+            normalized = schemas.canonical_domain(domain)
+        except ValueError as error:
+            raise VipNotFoundError("domain not found") from error
+        row = self.session.get(VipDomain, (vip_id, normalized))
+        if row is None:
+            raise VipNotFoundError("domain not found")
+        self.session.delete(row)
+        self._bump(vip, "vip.domain_removed")
+        record(
+            self.session,
+            action="vip.domain_removed",
+            target=str(vip.id),
+            details={"domain": normalized},
         )
 
     def list_official_accounts(self, vip_id: uuid.UUID) -> list[OfficialAccount]:

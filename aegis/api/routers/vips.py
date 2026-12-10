@@ -165,6 +165,45 @@ def remove_context_keyword(
 
 
 @router.post(
+    "/{vip_id}/domains",
+    response_model=schemas.DomainRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[AdminOrLead],
+)
+def add_domain(
+    vip_id: uuid.UUID,
+    payload: schemas.DomainCreate,
+    service: VipService = Depends(get_vip_service),
+) -> schemas.DomainRead:
+    return schemas.DomainRead.model_validate(service.add_domain(vip_id, payload))
+
+
+@router.get(
+    "/{vip_id}/domains",
+    response_model=list[schemas.DomainRead],
+    dependencies=[AdminOrLead],
+)
+def list_domains(
+    vip_id: uuid.UUID,
+    service: VipService = Depends(get_vip_service),
+) -> list[schemas.DomainRead]:
+    return [schemas.DomainRead.model_validate(row) for row in service.list_domains(vip_id)]
+
+
+@router.delete(
+    "/{vip_id}/domains/{domain}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[AdminOrLead],
+)
+def remove_domain(
+    vip_id: uuid.UUID,
+    domain: str,
+    service: VipService = Depends(get_vip_service),
+) -> None:
+    service.remove_domain(vip_id, domain)
+
+
+@router.post(
     "/{vip_id}/official-accounts",
     response_model=schemas.OfficialAccountRead,
     status_code=status.HTTP_201_CREATED,

@@ -14,6 +14,7 @@ from aegis import __version__
 from aegis.api.middleware import AuditMiddleware, RateLimiter, RateLimitMiddleware
 from aegis.api.routers.auth import router as auth_router
 from aegis.api.routers.incidents import router as incidents_router
+from aegis.api.routers.sources import router as sources_router
 from aegis.api.routers.users import router as users_router
 from aegis.api.routers.vips import router as vips_router
 from aegis.api.services.incidents import (
@@ -78,6 +79,7 @@ def create_app() -> FastAPI:
     app.include_router(users_router)
     app.include_router(vips_router)
     app.include_router(incidents_router)
+    app.include_router(sources_router)
     app.include_router(websocket_router)
 
     @app.exception_handler(VipNotFoundError)

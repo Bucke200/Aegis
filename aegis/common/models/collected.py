@@ -10,14 +10,18 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
+    Enum,
     ForeignKey,
     Index,
     Integer,
+    String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column
@@ -202,6 +206,36 @@ class SourceHealth(Base):
     last_error: Mapped[str | None] = mapped_column(Text)
     consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class CollectorTarget(Base, UUIDPrimaryKeyMixin):
+    __tablename__ = "collector_targets"
+    __table_args__ = (
+        CheckConstraint(
+            f"source IN ({', '.join(repr(source.value) for source in Source)})",
+            name="ck_collector_targets_source",
+        ),
+        UniqueConstraint("source", "target", name="uq_collector_targets_source_target"),
+        Index("ix_collector_targets_source_enabled", "source", "enabled"),
+    )
+
+    source: Mapped[Source] = mapped_column(
+        Enum(
+            Source,
+            name="collector_target_source",
+            native_enum=False,
+            length=32,
+            create_constraint=False,
+            validate_strings=True,
+            values_callable=lambda cls: [member.value for member in cls],
+        ),
+        nullable=False,
+    )
+    target: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    added_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class LlmBudgetUsage(Base):

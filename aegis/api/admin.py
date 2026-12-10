@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import uuid
 from collections.abc import Sequence
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from aegis.api.services.users import UserService
 from aegis.common.db import session_scope
 from aegis.common.logging import configure_logging
-from aegis.common.models.enums import UserRole
+from aegis.common.models.collected import CollectorTarget
+from aegis.common.models.enums import Source, UserRole
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -40,6 +45,22 @@ def build_parser() -> argparse.ArgumentParser:
     reveal = subparsers.add_parser("grant-reveal", help="grant reveal permission for a VIP")
     reveal.add_argument("--email", required=True)
     reveal.add_argument("--vip-id", required=True)
+
+    targets = subparsers.add_parser("targets", help="manage collector targets")
+    target_subparsers = targets.add_subparsers(dest="target_command", required=True)
+
+    target_add = target_subparsers.add_parser("add", help="add a collector target")
+    target_add.add_argument("--source", required=True, choices=[source.value for source in Source])
+    target_add.add_argument("--target", required=True)
+    target_add.add_argument("--kind", required=True)
+    target_add.add_argument("--added-by", required=True, help="email of the user adding the target")
+
+    target_list = target_subparsers.add_parser("list", help="list collector targets")
+    target_list.add_argument("--source", choices=[source.value for source in Source], default=None)
+
+    target_disable = target_subparsers.add_parser("disable", help="disable a collector target")
+    target_disable.add_argument("--source", required=True, choices=[source.value for source in Source])
+    target_disable.add_argument("--target", required=True)
 
     return parser
 
@@ -78,13 +99,51 @@ def _run(args: argparse.Namespace) -> int:
             user = service.get_user_by_email(args.email)
             scope = service.grant_reveal(user.id, uuid.UUID(args.vip_id))
             print(f"reveal granted to {user.email} for VIP {scope.vip_id}")
+        elif args.command == "targets":
+            if args.target_command == "add":
+                user = service.get_user_by_email(args.added_by)
+                target = CollectorTarget(
+                    source=Source(args.source),
+                    target=args.target,
+                    kind=args.kind,
+                    enabled=True,
+                    added_by=user.id,
+                )
+                session.add(target)
+                session.flush()
+                print(f"added {target.source.value} target {target.target} ({target.kind}) {target.id}")
+            elif args.target_command == "list":
+                statement = select(CollectorTarget).order_by(CollectorTarget.source, CollectorTarget.target)
+                if args.source is not None:
+                    statement = statement.where(CollectorTarget.source == Source(args.source))
+                for target in session.execute(statement).scalars():
+                    state = "enabled" if target.enabled else "disabled"
+                    print(f"{target.source.value}\t{target.target}\t{target.kind}\t{state}\t{target.id}")
+            elif args.target_command == "disable":
+                existing = session.execute(
+                    select(CollectorTarget)
+                    .where(CollectorTarget.source == Source(args.source))
+                    .where(CollectorTarget.target == args.target)
+                ).scalar_one_or_none()
+                if existing is None:
+                    raise LookupError(f"collector target {args.target!r} not found for source {args.source!r}")
+                existing.enabled = False
+                session.flush()
+                print(f"disabled {existing.source.value} target {existing.target}")
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     configure_logging()
     args = build_parser().parse_args(argv)
-    return _run(args)
+    try:
+        return _run(args)
+    except LookupError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    except IntegrityError:
+        print("error: operation conflicts with existing data (duplicate target or user)", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
