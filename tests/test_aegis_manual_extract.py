@@ -290,6 +290,11 @@ def test_validate_static_rejects_hosts_that_cannot_be_encoded(url: str) -> None:
         validate_static_url(url, Settings())
 
 
+def test_validate_static_rejects_control_characters_in_the_url() -> None:
+    with pytest.raises(ValueError, match="URL is not allowed"):
+        validate_static_url("https://example.test/articles/controls\x00url", Settings())
+
+
 @pytest.mark.parametrize(
     "url",
     [
