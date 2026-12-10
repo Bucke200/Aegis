@@ -18,20 +18,25 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aegis.common.db import Base
+from aegis.common.events import CaptureTrigger
 from aegis.common.models.base import CreatedAtMixin, UUIDPrimaryKeyMixin, enum_column
 from aegis.common.models.enums import (
     AlertChannel,
     AlertDeliveryStatus,
     AlertScope,
+    CaptureStatus,
     CustodyAction,
     CustodyTargetType,
     EvidenceKind,
     LabelKind,
+    RemovalResult,
+    RemovalStage,
     Severity,
     SuppressionScope,
     UserRole,
@@ -40,6 +45,15 @@ from aegis.common.models.enums import (
 
 class EvidenceArtifact(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "evidence_artifacts"
+    __table_args__ = (
+        Index(
+            "uq_evidence_artifacts_incident_kind_sha256",
+            "incident_id",
+            "kind",
+            "sha256",
+            unique=True,
+        ),
+    )
 
     incident_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False)
     kind: Mapped[EvidenceKind] = mapped_column(enum_column(EvidenceKind, name="evidence_kind"), nullable=False)
@@ -59,6 +73,36 @@ class EvidenceManifest(Base):
     prev_manifest_sha256: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     tsa_token: Mapped[str | None] = mapped_column(Text)
+
+
+class EvidenceCapture(Base, UUIDPrimaryKeyMixin):
+    __tablename__ = "evidence_captures"
+    __table_args__ = (Index("ix_evidence_captures_incident_requested", "incident_id", text("requested_at DESC")),)
+
+    incident_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False)
+    request_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, unique=True)
+    trigger: Mapped[CaptureTrigger] = mapped_column(enum_column(CaptureTrigger, name="capture_trigger"), nullable=False)
+    status: Mapped[CaptureStatus] = mapped_column(
+        enum_column(CaptureStatus, name="capture_status"), nullable=False, default=CaptureStatus.QUEUED
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    manifest_version: Mapped[int | None] = mapped_column(Integer)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SourceRemovalCheck(Base):
+    __tablename__ = "source_removal_checks"
+
+    incident_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), primary_key=True)
+    stage: Mapped[RemovalStage] = mapped_column(enum_column(RemovalStage, name="removal_stage"), primary_key=True)
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    result: Mapped[RemovalResult | None] = mapped_column(enum_column(RemovalResult, name="removal_result"))
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
 class CustodyLog(Base, UUIDPrimaryKeyMixin):

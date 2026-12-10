@@ -100,6 +100,7 @@ class Settings(BaseSettings):
     fetch_allowed_ports: str = "80,443"
     fetch_extra_blocked_cidrs: str = ""
     vip_config_cache_ttl_seconds: float = 60.0
+    evidence_retention_days: int = 365
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod
