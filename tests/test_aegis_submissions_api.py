@@ -923,19 +923,100 @@ def test_patch_existence_oracle_and_admin_still_works(
 
 
 @DB_REQUIRED
-def test_patch_profile_without_derivable_handle_is_422(
+def test_profile_without_derivable_handle_fails_terminally(
     client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
 ) -> None:
-    suffix = context["suffix"]
     created = client.post(
         "/submissions",
-        json={"url": f"https://facebook.com/profile.php?id=123{suffix}"},
+        json={"url": "https://facebook.com/profile.php"},
         headers=_auth(context, "analyst"),
     )
     assert created.status_code == 202, created.text
     submission_id = uuid.UUID(created.json()["id"])
-    assert _row(pg_engine, submission_id).status is SubmissionStatus.NEEDS_TEXT
+    row = _row(pg_engine, submission_id)
+    assert row.status is SubmissionStatus.FAILED
+    assert row.error == "submission failed"
     assert harness.fetcher.calls == []
+
+    patched = client.patch(
+        f"/submissions/{submission_id}",
+        json={"analyst_text": "Fictional profile bio without a handle"},
+        headers=_auth(context, "analyst"),
+    )
+    assert patched.status_code == 409, patched.text
+    assert _row(pg_engine, submission_id).status is SubmissionStatus.FAILED
+
+
+@DB_REQUIRED
+def test_profile_analyst_text_without_handle_fails_terminally(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    created = client.post(
+        "/submissions",
+        json={"url": "https://facebook.com/profile.php", "analyst_text": "Fictional profile bio"},
+        headers=_auth(context, "analyst"),
+    )
+    assert created.status_code == 202, created.text
+    submission_id = uuid.UUID(created.json()["id"])
+    row = _row(pg_engine, submission_id)
+    assert row.status is SubmissionStatus.FAILED
+    assert row.error == "submission failed"
+    assert harness.producer.messages == []
+    assert harness.fetcher.calls == []
+
+
+@DB_REQUIRED
+def test_facebook_numeric_profile_id_publishes_one_account(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    numeric_id = str(int(context["suffix"], 16))
+    url = f"https://facebook.com/profile.php?id={numeric_id}"
+    try:
+        created = client.post(
+            "/submissions",
+            json={"url": url, "analyst_text": "Fictional facebook profile bio"},
+            headers=_auth(context, "analyst"),
+        )
+        assert created.status_code == 202, created.text
+        submission_id = uuid.UUID(created.json()["id"])
+        row = _row(pg_engine, submission_id)
+        assert row.status is SubmissionStatus.PUBLISHED
+        assert row.account_id is not None
+        assert harness.fetcher.calls == []
+
+        with Session(pg_engine) as session:
+            account = session.get(Account, row.account_id)
+            assert account is not None
+            assert account.platform_account_id == numeric_id
+            assert account.source is Source.FACEBOOK
+            assert account.discovered_via is DiscoveredVia.MANUAL_PROFILE
+            assert account.bio == "Fictional facebook profile bio"
+            count = session.execute(
+                select(func.count()).select_from(Account).where(Account.platform_account_id == numeric_id)
+            ).scalar_one()
+            assert count == 1
+    finally:
+        with Session(pg_engine) as session:
+            session.execute(delete(Account).where(Account.platform_account_id == numeric_id))
+            session.commit()
+
+
+@DB_REQUIRED
+def test_patch_profile_without_handle_marks_the_row_failed(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    url = "https://facebook.com/profile.php"
+    with Session(pg_engine) as session:
+        row = Submission(
+            url=url,
+            normalized_url=url,
+            kind=SubmissionKind.PROFILE,
+            submitted_by=context["user_ids"]["analyst"],
+            status=SubmissionStatus.NEEDS_TEXT,
+        )
+        session.add(row)
+        session.commit()
+        submission_id = row.id
 
     patched = client.patch(
         f"/submissions/{submission_id}",
@@ -944,7 +1025,9 @@ def test_patch_profile_without_derivable_handle_is_422(
     )
     assert patched.status_code == 422, patched.text
     assert patched.json() == {"detail": "missing profile handle"}
-    assert _row(pg_engine, submission_id).status is SubmissionStatus.NEEDS_TEXT
+    row = _row(pg_engine, submission_id)
+    assert row.status is SubmissionStatus.FAILED
+    assert row.error == "missing profile handle"
 
 
 @DB_REQUIRED

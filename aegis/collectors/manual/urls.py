@@ -253,8 +253,27 @@ def _profile_handle(normalized_url: str) -> str | None:
         return segments[0]
     if host == "linkedin.com" or host.endswith(".linkedin.com"):
         return segments[1] if len(segments) > 1 and segments[0] == "in" else None
-    if (host == "facebook.com" or host.endswith(".facebook.com")) and segments[0] != "profile.php":
+    if host == "facebook.com" or host.endswith(".facebook.com"):
+        if segments[0] == "profile.php":
+            return _facebook_profile_id(normalized_url)
         return segments[0] if len(segments) == 1 else None
+    return None
+
+
+def _facebook_profile_id(normalized_url: str) -> str | None:
+    """Return the numeric profile id a Facebook profile URL carries.
+
+    A Facebook profile URL names the profile by its numeric id in the
+    query string, so that id is the only identity the URL carries.
+    """
+
+    try:
+        query = urlsplit(normalized_url).query
+    except ValueError:
+        return None
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        if key.lower() == "id" and value.isdigit():
+            return value
     return None
 
 

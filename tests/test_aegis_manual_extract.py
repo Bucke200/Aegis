@@ -130,6 +130,13 @@ def test_telegram_public_posts_still_resolve() -> None:
     assert profile_handle(normalize_url("https://t.me/fictionalchannel")) == "fictionalchannel"
 
 
+def test_facebook_profile_url_names_the_numeric_profile_id() -> None:
+    assert detect_kind(normalize_url("https://facebook.com/profile.php?id=123456")) is SubmissionKind.PROFILE
+    assert profile_handle(normalize_url("https://facebook.com/profile.php?id=123456")) == "123456"
+    assert profile_handle(normalize_url("https://facebook.com/profile.php")) is None
+    assert profile_handle(normalize_url("https://facebook.com/profile.php?id=notanumber")) is None
+
+
 @pytest.mark.parametrize(
     "url",
     [

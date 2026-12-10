@@ -61,6 +61,20 @@ def _sanitized(value: str | None) -> str | None:
 _TELEGRAM_HOSTS = frozenset({"t.me", "www.t.me", "telegram.me", "www.telegram.me"})
 
 
+def _account_source_for(host: str) -> Source:
+    """Return the account source for a submitted host.
+
+    A Facebook profile names its account by a bare numeric id, which
+    says nothing about the platform on its own, so the account is filed
+    under the Facebook source. The other platforms name their accounts by
+    a handle and keep the manual source.
+    """
+
+    if host == "facebook.com" or host.endswith(".facebook.com"):
+        return Source.FACEBOOK
+    return Source.MANUAL
+
+
 class Publisher(Protocol):
     """The subset of ``Producer`` used to publish confirmed items."""
 
@@ -141,6 +155,7 @@ class ManualSubmissionService:
         if snapshot.kind is SubmissionKind.PROFILE:
             extraction = self._profile_extraction_from_text(snapshot, text)
             if extraction is None:
+                self._update(submission_id, status=SubmissionStatus.FAILED, error=PROFILE_HANDLE_ERROR)
                 raise MissingProfileHandleError(PROFILE_HANDLE_ERROR)
             self._publish_profile(snapshot, extraction, snapshot.extractor or "analyst_text")
             return SubmissionStatus.PUBLISHED
@@ -164,11 +179,11 @@ class ManualSubmissionService:
                 if profile_extraction is None:
                     self._update(
                         submission_id,
-                        status=SubmissionStatus.NEEDS_TEXT,
+                        status=SubmissionStatus.FAILED,
                         extractor="analyst_text",
-                        error=None,
+                        error=GENERIC_ERROR,
                     )
-                    return SubmissionStatus.NEEDS_TEXT
+                    return SubmissionStatus.FAILED
                 self._publish_profile(snapshot, profile_extraction, "analyst_text")
                 return SubmissionStatus.PUBLISHED
             published = await self._build_and_publish(
@@ -179,6 +194,14 @@ class ManualSubmissionService:
             )
             return SubmissionStatus.PUBLISHED if published else SubmissionStatus.FAILED
         if is_blocked_host(host_of(snapshot.normalized_url)):
+            if snapshot.kind is SubmissionKind.PROFILE and profile_handle(snapshot.normalized_url) is None:
+                self._update(
+                    submission_id,
+                    status=SubmissionStatus.FAILED,
+                    extractor=None,
+                    error=GENERIC_ERROR,
+                )
+                return SubmissionStatus.FAILED
             self._update(
                 submission_id,
                 status=SubmissionStatus.NEEDS_TEXT,
@@ -290,11 +313,11 @@ class ManualSubmissionService:
                 return SubmissionStatus.PUBLISHED
         self._update(
             snapshot.submission_id,
-            status=SubmissionStatus.NEEDS_TEXT,
+            status=SubmissionStatus.FAILED,
             extractor=extractor.name,
-            error=None,
+            error=GENERIC_ERROR,
         )
-        return SubmissionStatus.NEEDS_TEXT
+        return SubmissionStatus.FAILED
 
     def _clean_snapshot(self, snapshot: _Snapshot) -> _Snapshot:
         analyst_text = _sanitized(snapshot.analyst_text)
@@ -441,7 +464,7 @@ class ManualSubmissionService:
         )
         insert_stmt = pg_insert(Account).values(
             id=uuid.uuid4(),
-            source=Source.MANUAL,
+            source=_account_source_for(host),
             platform_account_id=platform_id,
             handle=handle,
             display_name=display_name,
