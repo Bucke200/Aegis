@@ -160,6 +160,42 @@ def test_manual_edit_collision_preserves_first_text_without_version(db_session) 
 
 
 @DB_REQUIRED
+def test_manual_cross_script_collision_keeps_language_and_script(db_session) -> None:
+    normalizer = Normalizer()
+    payload = _payload()
+    payload["source"] = "manual"
+    payload["dedup_key"] = compute_dedup_key(Source.MANUAL, payload["platform_item_id"])
+    first = normalizer.normalize(db_session, payload)
+
+    db_session.expire_all()
+    item = db_session.execute(select(Item).where(Item.dedup_key == first.dedup_key)).scalar_one()
+    assert item.language == "en"
+    assert item.script == "Latin"
+    first_text = item.text
+    first_tsv = item.tsv
+
+    duplicate = dict(payload)
+    duplicate["content"] = {**payload["content"], "text": "नमस्ते दुनिया फ़िक्शनल पुस्तकालय"}
+    duplicate["engagement"] = {"likes": 7, "shares": 0, "replies": 0, "views": None}
+    result = normalizer.normalize(db_session, duplicate)
+
+    assert result.created is False
+    assert result.edited is False
+    db_session.expire_all()
+    item = db_session.execute(select(Item).where(Item.dedup_key == first.dedup_key)).scalar_one()
+    assert item.text == first_text
+    assert item.language == "en"
+    assert item.script == "Latin"
+    assert item.tsv == first_tsv
+    assert (
+        db_session.execute(
+            select(func.count()).select_from(ItemVersion).where(ItemVersion.item_id == item.id)
+        ).scalar_one()
+        == 0
+    )
+
+
+@DB_REQUIRED
 def test_invalid_payload_is_permanent(db_session) -> None:
     with pytest.raises(PermanentMessageError, match="schema validation failed"):
         Normalizer().normalize(db_session, {"schema_version": "1.0"})

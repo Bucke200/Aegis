@@ -3,7 +3,8 @@
 Validates against schema v1 (invalid items are dead-lettered immediately),
 upserts the account and item, detects language and script, records engagement
 snapshots and text edits, and flags items whose reach grew enough to need a
-re-score.
+re-score. Language and script are detected where the text is written, so a
+duplicate whose text is discarded leaves the stored values alone.
 """
 
 from __future__ import annotations
@@ -109,9 +110,10 @@ class Normalizer:
         account = self._upsert_account(session, item_data)
         item, created, edited, rescore = self._upsert_item(session, item_data, account)
 
-        detected = detect_language(item_data.content.text)
-        item.language = detected.language
-        item.script = detected.script
+        if created or edited:
+            detected = detect_language(item_data.content.text)
+            item.language = detected.language
+            item.script = detected.script
         session.flush()
         self._update_search_vector(session, item.id)
 
