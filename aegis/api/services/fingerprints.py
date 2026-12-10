@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aegis.api import schemas
-from aegis.api.services.vips import VipNotFoundError
+from aegis.api.services.vips import VipNotFoundError, bump_config_version
 from aegis.common.audit import record
 from aegis.common.fingerprints import active_salts, hash_value, normalize_value
 from aegis.common.models.enums import FingerprintKind
@@ -41,7 +41,7 @@ class FingerprintService:
         )
         self.session.add(fingerprint)
         self.session.flush()
-        vip.config_version += 1
+        bump_config_version(self.session, vip, "vip.fingerprint_added")
         record(
             self.session,
             action="vip.fingerprint_added",
@@ -84,7 +84,7 @@ class FingerprintService:
             raise VipNotFoundError("fingerprint not found")
         details = {"kind": fingerprint.kind.value, "salt_id": fingerprint.salt_id}
         self.session.delete(fingerprint)
-        vip.config_version += 1
+        bump_config_version(self.session, vip, "vip.fingerprint_removed")
         record(
             self.session,
             action="vip.fingerprint_removed",

@@ -99,6 +99,7 @@ class Settings(BaseSettings):
     fetch_user_agent: str = f"aegis-fetch/{__version__}"
     fetch_allowed_ports: str = "80,443"
     fetch_extra_blocked_cidrs: str = ""
+    vip_config_cache_ttl_seconds: float = 60.0
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod
