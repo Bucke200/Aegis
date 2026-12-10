@@ -23,7 +23,7 @@ from aegis.common.models.enums import (
     AlertScope,
     Severity,
 )
-from aegis.common.models.ops import Alert, AlertDelivery, AlertRule
+from aegis.common.models.ops import Alert, AlertDelivery, AlertRule, ProcessedEvent
 from aegis.common.models.reference import VIP
 from aegis.common.outbox import INCIDENT_CREATED
 
@@ -573,4 +573,12 @@ def test_service_measures_the_window_after_the_group_lock(pg_engine: Engine) -> 
         first_session.close()
         if thread is not None:
             thread.join(timeout=10)
+        with Session(pg_engine) as session:
+            session.execute(
+                delete(ProcessedEvent).where(
+                    ProcessedEvent.consumer == "alerting",
+                    ProcessedEvent.event_id == event_id,
+                )
+            )
+            session.commit()
         _cleanup(pg_engine, vip_id, rule_id)
