@@ -18,7 +18,7 @@ from aegis.collectors.manual.urls import dedup_key_for, detect_kind, normalize_u
 from aegis.common.config import get_settings
 from aegis.common.db import get_session
 from aegis.common.models.collected import Account, Item, ItemVip
-from aegis.common.models.enums import SubmissionStatus, UserRole
+from aegis.common.models.enums import SubmissionKind, SubmissionStatus, UserRole
 from aegis.common.models.incidents import Incident, IncidentVip
 from aegis.common.models.ops import User
 from aegis.common.models.reference import VIP
@@ -176,18 +176,24 @@ def get_submission(
         item = session.execute(select(Item).where(Item.dedup_key == row.item_dedup_key)).scalar_one_or_none()
     scopes = scoped_vip_ids(session, user)
     is_submitter = row.submitted_by == user.id
+    submission_in_scope = scopes is not None and row.vip_id is not None and row.vip_id in scopes
     item_visible = False
     if item is not None:
         if scopes is None or is_submitter:
             item_visible = True
         else:
-            item_visible = (
-                session.execute(
-                    select(ItemVip.item_id).where(ItemVip.item_id == item.id).where(ItemVip.vip_id.in_(scopes))
-                ).first()
-                is not None
-            )
+            linked = session.execute(select(ItemVip.item_id).where(ItemVip.item_id == item.id)).first() is not None
+            if linked:
+                item_visible = (
+                    session.execute(
+                        select(ItemVip.item_id).where(ItemVip.item_id == item.id).where(ItemVip.vip_id.in_(scopes))
+                    ).first()
+                    is not None
+                )
+            else:
+                item_visible = submission_in_scope
     account = session.get(Account, row.account_id) if row.account_id is not None else None
+    profile_in_scope = submission_in_scope and row.kind is SubmissionKind.PROFILE
     if item is not None and item_visible:
         incident_row = session.execute(select(Incident).where(Incident.item_id == item.id)).scalar_one_or_none()
         if incident_row is not None and _incident_visible(session, user, incident_row):
@@ -197,7 +203,7 @@ def get_submission(
         item=schemas.ItemSummary.model_validate(item) if item is not None and item_visible else None,
         incident=incident,
         account=schemas.AccountSummary.model_validate(account)
-        if account is not None and (scopes is None or is_submitter or item_visible)
+        if account is not None and (scopes is None or is_submitter or item_visible or profile_in_scope)
         else None,
     )
 
