@@ -36,6 +36,7 @@ from aegis.common.models.collected import Account, Item, ItemEngagementSnapshot,
 from aegis.common.models.enums import (
     AliasKind,
     DiscoveredVia,
+    ItemType,
     MatchSource,
     Source,
     SubmissionKind,
@@ -326,7 +327,8 @@ def test_blocked_host_needs_text_without_fetch_then_patch_publishes(
         json={"analyst_text": "Fictional sample post text about Mira Sen"},
         headers=_auth(context, "lead"),
     )
-    assert denied.status_code == 403
+    assert denied.status_code == 404
+    assert denied.json() == {"detail": f"submission {submission_id} not found"}
 
     patched = client.patch(
         f"/submissions/{submission_id}",
@@ -689,6 +691,164 @@ def test_list_and_detail_scope(client: TestClient, context: dict[str, Any], harn
     assert client.get(f"/submissions/{first_id}", headers=_auth(context, "viewer")).status_code == 404
     assert client.get(f"/submissions/{second_id}", headers=_auth(context, "analyst")).status_code == 404
     assert client.get(f"/submissions/{second_id}", headers=_auth(context, "admin")).status_code == 200
+
+
+@DB_REQUIRED
+def test_detail_item_scope_stricter_itemvip_rule(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    host = f"example-{suffix}.test"
+    url = f"https://{host}/articles/detail-scope-{suffix}"
+    own_text = f"Fictional submission own text {suffix}"
+    item_text = f"Fictional B only item text {suffix}"
+    item_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    try:
+        created = client.post(
+            "/submissions",
+            json={"url": url, "vip_id": str(context["vip_a"]), "analyst_text": own_text},
+            headers=_auth(context, "analyst"),
+        )
+        assert created.status_code == 202, created.text
+        submission_id = uuid.UUID(created.json()["id"])
+        with Session(pg_engine) as session:
+            account = Account(
+                source=Source.MANUAL,
+                platform_account_id=f"detail-scope-{suffix}",
+                handle="DetailScope",
+                discovered_via=DiscoveredVia.MANUAL_PROFILE,
+                self_labels=[],
+            )
+            session.add(account)
+            session.flush()
+            account_id = account.id
+            item = Item(
+                dedup_key=dedup_key_for(url),
+                source=Source.MANUAL,
+                platform_item_id=url,
+                account_id=account_id,
+                item_type=ItemType.POST,
+                url=url,
+                text=item_text,
+                engagement={},
+                relations={},
+                raw={},
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            session.add(
+                ItemVip(
+                    item_id=item_id,
+                    vip_id=context["vip_b"],
+                    match_confidence=1.0,
+                    match_source=MatchSource.HANDLE,
+                )
+            )
+            submission = session.get(Submission, submission_id)
+            assert submission is not None
+            submission.account_id = account_id
+            session.commit()
+
+        hidden = client.get(f"/submissions/{submission_id}", headers=_auth(context, "lead"))
+        assert hidden.status_code == 200, hidden.text
+        assert hidden.json()["submission"]["analyst_text"] == own_text
+        assert hidden.json()["item"] is None
+        assert hidden.json()["account"] is None
+        assert hidden.json()["incident"] is None
+        assert item_text not in hidden.text
+
+        with Session(pg_engine) as session:
+            session.add(
+                ItemVip(
+                    item_id=item_id,
+                    vip_id=context["vip_a"],
+                    match_confidence=1.0,
+                    match_source=MatchSource.HANDLE,
+                )
+            )
+            session.commit()
+
+        visible = client.get(f"/submissions/{submission_id}", headers=_auth(context, "lead"))
+        assert visible.status_code == 200, visible.text
+        assert visible.json()["item"]["text"] == item_text
+        assert visible.json()["account"]["id"] == str(account_id)
+    finally:
+        if item_id is not None:
+            with Session(pg_engine) as session:
+                session.execute(delete(Item).where(Item.id == item_id))
+                session.commit()
+        if account_id is not None:
+            with Session(pg_engine) as session:
+                session.execute(delete(Account).where(Account.id == account_id))
+                session.commit()
+
+
+@DB_REQUIRED
+def test_patch_existence_oracle_and_admin_still_works(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace
+) -> None:
+    suffix = context["suffix"]
+    created = client.post(
+        "/submissions",
+        json={"url": f"https://x.com/oracleuser-{suffix}/status/123"},
+        headers=_auth(context, "analyst"),
+    )
+    assert created.status_code == 202, created.text
+    submission_id = uuid.UUID(created.json()["id"])
+
+    other = client.patch(
+        f"/submissions/{submission_id}",
+        json={"analyst_text": "Fictional patch attempt by another user"},
+        headers=_auth(context, "lead"),
+    )
+    assert other.status_code == 404
+    assert other.json() == {"detail": f"submission {submission_id} not found"}
+
+    missing_id = uuid.uuid4()
+    missing = client.patch(
+        f"/submissions/{missing_id}",
+        json={"analyst_text": "Fictional patch attempt for a missing submission"},
+        headers=_auth(context, "analyst"),
+    )
+    assert missing.status_code == 404
+    assert missing.json()["detail"].replace(str(missing_id), "<id>") == other.json()["detail"].replace(
+        str(submission_id), "<id>"
+    )
+
+    admin = client.patch(
+        f"/submissions/{submission_id}",
+        json={"analyst_text": "Fictional admin supplied text"},
+        headers=_auth(context, "admin"),
+    )
+    assert admin.status_code == 200, admin.text
+    assert admin.json()["status"] == "published"
+
+
+@DB_REQUIRED
+def test_patch_profile_without_derivable_handle_is_422(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    created = client.post(
+        "/submissions",
+        json={"url": f"https://facebook.com/profile.php?id=123{suffix}"},
+        headers=_auth(context, "analyst"),
+    )
+    assert created.status_code == 202, created.text
+    submission_id = uuid.UUID(created.json()["id"])
+    assert _row(pg_engine, submission_id).status is SubmissionStatus.NEEDS_TEXT
+    assert harness.fetcher.calls == []
+
+    patched = client.patch(
+        f"/submissions/{submission_id}",
+        json={"analyst_text": "Fictional profile bio without a handle"},
+        headers=_auth(context, "analyst"),
+    )
+    assert patched.status_code == 422, patched.text
+    assert patched.json() == {"detail": "missing profile handle"}
+    assert _row(pg_engine, submission_id).status is SubmissionStatus.NEEDS_TEXT
 
 
 @DB_REQUIRED

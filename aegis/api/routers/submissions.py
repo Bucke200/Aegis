@@ -7,17 +7,17 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from aegis.api import schemas
 from aegis.api.dependencies import ensure_vip_access, get_current_user, require_role, scoped_vip_ids
 from aegis.api.services.incidents import IncidentService
-from aegis.collectors.manual.service import BLOCKED_ERROR, ManualSubmissionService
+from aegis.collectors.manual.service import BLOCKED_ERROR, ManualSubmissionService, MissingProfileHandleError
 from aegis.collectors.manual.urls import dedup_key_for, detect_kind, normalize_url, validate_static_url
 from aegis.common.config import get_settings
 from aegis.common.db import get_session
-from aegis.common.models.collected import Account, Item
+from aegis.common.models.collected import Account, Item, ItemVip
 from aegis.common.models.enums import SubmissionStatus, UserRole
 from aegis.common.models.incidents import Incident, IncidentVip
 from aegis.common.models.ops import User
@@ -67,6 +67,10 @@ def _rate_limited(session: Session, user: User) -> bool:
     limit = get_settings().submission_rate_per_hour
     if limit <= 0:
         return False
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext('submission-rate:' || :user_id))"),
+        {"user_id": str(user.id)},
+    )
     since = datetime.now(UTC) - timedelta(hours=1)
     count = session.execute(
         select(func.count())
@@ -170,16 +174,30 @@ def get_submission(
     incident = None
     if row.item_dedup_key:
         item = session.execute(select(Item).where(Item.dedup_key == row.item_dedup_key)).scalar_one_or_none()
-    account = session.get(Account, row.account_id) if row.account_id is not None else None
+    scopes = scoped_vip_ids(session, user)
+    item_visible = False
     if item is not None:
+        if scopes is None:
+            item_visible = True
+        else:
+            item_visible = (
+                session.execute(
+                    select(ItemVip.item_id).where(ItemVip.item_id == item.id).where(ItemVip.vip_id.in_(scopes))
+                ).first()
+                is not None
+            )
+    account = session.get(Account, row.account_id) if row.account_id is not None else None
+    if item is not None and item_visible:
         incident_row = session.execute(select(Incident).where(Incident.item_id == item.id)).scalar_one_or_none()
         if incident_row is not None and _incident_visible(session, user, incident_row):
             incident = schemas.IncidentRead.model_validate(IncidentService(session).view_for(user, incident_row))
     return schemas.SubmissionDetailResponse(
         submission=schemas.SubmissionRead.model_validate(row),
-        item=schemas.ItemSummary.model_validate(item) if item is not None else None,
+        item=schemas.ItemSummary.model_validate(item) if item is not None and item_visible else None,
         incident=incident,
-        account=schemas.AccountSummary.model_validate(account) if account is not None else None,
+        account=schemas.AccountSummary.model_validate(account)
+        if account is not None and (scopes is None or item_visible)
+        else None,
     )
 
 
@@ -192,16 +210,17 @@ async def patch_submission(
     service: ManualSubmissionService = Depends(get_manual_submission_service),
 ) -> schemas.SubmissionRead:
     row = session.get(Submission, submission_id)
-    if row is None:
+    if row is None or (user.role is not UserRole.ADMIN and row.submitted_by != user.id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"submission {submission_id} not found")
-    if user.role is not UserRole.ADMIN and row.submitted_by != user.id:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "insufficient role")
     if row.status is not SubmissionStatus.NEEDS_TEXT:
         raise HTTPException(status.HTTP_409_CONFLICT, "submission is not awaiting text")
     row.analyst_text = payload.analyst_text
     session.flush()
     session.commit()
-    await service.publish_submission_text(submission_id)
+    try:
+        await service.publish_submission_text(submission_id)
+    except MissingProfileHandleError:
+        raise HTTPException(422, "missing profile handle") from None
     refreshed = session.execute(
         select(Submission).where(Submission.id == submission_id).execution_options(populate_existing=True)
     ).scalar_one()
