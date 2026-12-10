@@ -1,0 +1,185 @@
+"""Tests for database-backed alert rendering and leak snippet suppression."""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from datetime import UTC, datetime
+
+import pytest
+from sqlalchemy import Engine, delete
+from sqlalchemy.orm import Session
+
+from aegis.alerting.render import masked_snippet, render_alert
+from aegis.common.models.collected import Account, Item
+from aegis.common.models.enums import (
+    DiscoveredVia,
+    IncidentSubject,
+    ItemType,
+    Severity,
+    Source,
+)
+from aegis.common.models.incidents import Incident, IncidentVip
+from aegis.common.models.reference import VIP
+
+DB_REQUIRED = pytest.mark.skipif(
+    not os.environ.get("AEGIS_TEST_DATABASE_URL"),
+    reason="AEGIS_TEST_DATABASE_URL is not set",
+)
+
+
+def test_masked_snippet_masks_and_truncates() -> None:
+    snippet = masked_snippet(["violent_threat"], "call 9876543210 " + "x" * 400)
+
+    assert snippet is not None
+    assert "9876543210" not in snippet
+    assert len(snippet) <= 280
+
+
+def test_masked_snippet_is_none_for_leak() -> None:
+    assert masked_snippet(["leak"], "call 9876543210") is None
+    assert masked_snippet(["doxxing"], "") is None
+    assert masked_snippet(None, None) is None
+
+
+def _cleanup(
+    engine: Engine,
+    vip_id: uuid.UUID | None,
+    item_ids: list[uuid.UUID],
+    incident_ids: list[uuid.UUID],
+    account_id: uuid.UUID | None,
+) -> None:
+    with Session(engine) as session:
+        session.rollback()
+        if incident_ids:
+            session.execute(delete(IncidentVip).where(IncidentVip.incident_id.in_(incident_ids)))
+            session.execute(delete(Incident).where(Incident.id.in_(incident_ids)))
+        if item_ids:
+            session.execute(delete(Item).where(Item.id.in_(item_ids)))
+        if account_id is not None:
+            session.execute(delete(Account).where(Account.id == account_id))
+        if vip_id is not None:
+            session.execute(delete(VIP).where(VIP.id == vip_id))
+        session.commit()
+
+
+@DB_REQUIRED
+def test_render_uses_database_fields_and_masks_snippet(pg_engine: Engine) -> None:
+    vip_id: uuid.UUID | None = None
+    item_id: uuid.UUID | None = None
+    incident_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            vip = VIP(name=f"Render VIP {uuid.uuid4().hex[:8]}")
+            session.add(vip)
+            session.flush()
+            vip_id = vip.id
+            account = Account(
+                source=Source.TELEGRAM,
+                platform_account_id=uuid.uuid4().hex,
+                discovered_via=DiscoveredVia.AUTHORED_ITEM,
+            )
+            session.add(account)
+            session.flush()
+            account_id = account.id
+            item = Item(
+                source=Source.TELEGRAM,
+                platform_item_id=uuid.uuid4().hex,
+                dedup_key=uuid.uuid4().hex,
+                account_id=account.id,
+                item_type=ItemType.POST,
+                text="threaten them, call 9876543210 or victim@example.test " + "again " * 80,
+                collected_at=datetime(2026, 10, 13, 11, 0, tzinfo=UTC),
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            incident = Incident(
+                subject_type=IncidentSubject.ITEM,
+                item_id=item.id,
+                source=Source.TELEGRAM,
+                severity=Severity.HIGH,
+                threat_types=["violent_threat"],
+                explanation="High risk 0.81; signals: text_lexicon (0.90).",
+                created_at=datetime(2026, 10, 13, 11, 5, tzinfo=UTC),
+            )
+            session.add(incident)
+            session.flush()
+            incident_id = incident.id
+            session.add(IncidentVip(incident_id=incident.id, vip_id=vip.id))
+            session.commit()
+
+            rendered = render_alert(session, incident.id, dashboard_base_url="http://localhost:5173/")
+            assert rendered["severity"] == "high"
+            assert rendered["vip_names"] == [vip.name]
+            assert rendered["vip_ids"] == [str(vip.id)]
+            assert rendered["threat_types"] == ["violent_threat"]
+            assert rendered["explanation"] == "High risk 0.81; signals: text_lexicon (0.90)."
+            assert rendered["platform"] == "telegram"
+            assert rendered["detected_at"].startswith("2026-10-13T11:05:00")
+            assert rendered["dashboard_url"] == f"http://localhost:5173/incidents/{incident.id}"
+            assert rendered["snippet"] is not None
+            assert "9876543210" not in rendered["snippet"]
+            assert "victim@example.test" not in rendered["snippet"]
+            assert len(rendered["snippet"]) <= 280
+    finally:
+        _cleanup(
+            pg_engine,
+            vip_id,
+            [item_id] if item_id is not None else [],
+            [incident_id] if incident_id is not None else [],
+            account_id,
+        )
+
+
+@DB_REQUIRED
+def test_render_for_leak_incident_has_no_snippet(pg_engine: Engine) -> None:
+    vip_id: uuid.UUID | None = None
+    item_id: uuid.UUID | None = None
+    incident_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            vip = VIP(name=f"Leak VIP {uuid.uuid4().hex[:8]}")
+            session.add(vip)
+            session.flush()
+            vip_id = vip.id
+            item = Item(
+                source=Source.TELEGRAM,
+                platform_item_id=uuid.uuid4().hex,
+                dedup_key=uuid.uuid4().hex,
+                item_type=ItemType.POST,
+                text="leaked phone 9876543210 and mail victim@example.test",
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            incident = Incident(
+                subject_type=IncidentSubject.ITEM,
+                item_id=item.id,
+                source=Source.TELEGRAM,
+                severity=Severity.CRITICAL,
+                threat_types=["leak"],
+                explanation="Critical risk 1.00; signals: leak_pattern (1.00).",
+            )
+            session.add(incident)
+            session.flush()
+            incident_id = incident.id
+            session.add(IncidentVip(incident_id=incident.id, vip_id=vip.id))
+            session.commit()
+
+            rendered = render_alert(session, incident.id, dashboard_base_url="http://localhost:5173")
+            assert rendered["snippet"] is None
+            dumped = json.dumps(rendered)
+            assert "9876543210" not in dumped
+            assert "victim@example.test" not in dumped
+            assert "leaked phone" not in dumped
+    finally:
+        _cleanup(
+            pg_engine,
+            vip_id,
+            [item_id] if item_id is not None else [],
+            [incident_id] if incident_id is not None else [],
+            None,
+        )
