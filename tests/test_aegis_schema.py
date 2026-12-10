@@ -94,7 +94,7 @@ def test_schema_objects_exist(pg_engine: Engine) -> None:
                 "WHERE table_schema = 'public' AND table_name <> 'alembic_version'"
             )
         ).scalar_one()
-        assert table_count == 41
+        assert table_count == 43
 
         index_names = {
             row[0] for row in connection.execute(text("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'"))
@@ -348,6 +348,13 @@ def test_audit_log_is_insert_only(db_session: Session) -> None:
     with pytest.raises(DBAPIError):
         db_session.execute(text("DELETE FROM audit_log"))
     db_session.rollback()
+
+
+@pytest.mark.parametrize("module", ["aegis.common.models.ops", "aegis.pipeline.analysis"])
+def test_fresh_interpreter_imports_without_cycle(module: str) -> None:
+    result = subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_migration_round_trip(test_database_url: str) -> None:

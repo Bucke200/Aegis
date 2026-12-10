@@ -21,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aegis.common.models.collected import Item
+from aegis.common.models.enums import CaptureTrigger as CaptureTrigger
 from aegis.common.models.enums import IncidentStatus, IncidentSubject, Severity
 from aegis.common.models.incidents import Incident, IncidentVip
 
@@ -34,13 +35,6 @@ class IncidentChange(StrEnum):
     MERGED = "merged"
     CAPTURE = "capture"
     SOURCE_REMOVED = "source_removed"
-
-
-class CaptureTrigger(StrEnum):
-    CREATED = "created"
-    RESCORED = "rescored"
-    ITEM_ATTACHED = "item_attached"
-    RECAPTURE = "recapture"
 
 
 class IncidentEvent(BaseModel):

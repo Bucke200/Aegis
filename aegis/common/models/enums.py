@@ -135,6 +135,9 @@ class IncidentEventType(StrEnum):
     ITEM_ATTACHED = "item_attached"
     MERGED_INTO = "merged_into"
     CAMPAIGN_LINKED = "campaign_linked"
+    CAPTURE_COMPLETED = "capture_completed"
+    CAPTURE_FAILED = "capture_failed"
+    SOURCE_REMOVED = "source_removed"
 
 
 class CampaignStatus(StrEnum):
@@ -171,6 +174,33 @@ class CustodyAction(StrEnum):
     VIEW = "view"
     DOWNLOAD = "download"
     EXPORT = "export"
+
+
+class CaptureTrigger(StrEnum):
+    CREATED = "created"
+    RESCORED = "rescored"
+    ITEM_ATTACHED = "item_attached"
+    RECAPTURE = "recapture"
+
+
+class CaptureStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    PARTIAL = "partial"
+    FAILED = "failed"
+
+
+class RemovalStage(StrEnum):
+    ONE_HOUR = "1h"
+    ONE_DAY = "24h"
+    SEVEN_DAYS = "7d"
+
+
+class RemovalResult(StrEnum):
+    PRESENT = "present"
+    REMOVED = "removed"
+    UNKNOWN = "unknown"
 
 
 class AlertScope(StrEnum):
