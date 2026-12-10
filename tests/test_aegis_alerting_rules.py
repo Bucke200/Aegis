@@ -383,6 +383,7 @@ def test_user_scope_matching_mirrors_scoped_vip_ids(pg_engine: Engine) -> None:
                 role=UserRole.ADMIN,
             )
             session.add_all([analyst, unscoped, inactive, lead, scoped_lead, admin])
+            analyst.slack_user_id = "U0ANALYST1"
             session.flush()
             user_ids = [analyst.id, unscoped.id, inactive.id, lead.id, scoped_lead.id, admin.id]
             session.add(UserVipScope(user_id=analyst.id, vip_id=scoped_vip.id))
@@ -403,6 +404,10 @@ def test_user_scope_matching_mirrors_scoped_vip_ids(pg_engine: Engine) -> None:
                     scope_id=user.id,
                     min_severity=Severity.LOW,
                     enabled=True,
+                    channels=["email", "slack"] if key == "scoped" else [],
+                    recipients=[{"channel": "email", "address": "explicit-other@example.test"}]
+                    if key == "scoped"
+                    else [],
                 )
                 session.add(rule)
                 rules[key] = rule
@@ -423,7 +428,10 @@ def test_user_scope_matching_mirrors_scoped_vip_ids(pg_engine: Engine) -> None:
             assert matched_vip_ids(session, rules["admin"], event) == [scoped_vip.id, other_vip.id]
 
             scoped_rule = rules["scoped"]
-            assert recipients_for_rule(session, scoped_rule) == [(AlertChannel.EMAIL, analyst.email)]
+            assert recipients_for_rule(session, scoped_rule) == [
+                (AlertChannel.EMAIL, analyst.email),
+                (AlertChannel.SLACK, "U0ANALYST1"),
+            ]
     finally:
         _cleanup(pg_engine, vip_ids, user_ids, rule_ids)
 

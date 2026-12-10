@@ -139,6 +139,16 @@ def context(pg_engine: Engine) -> Iterator[dict[str, Any]]:
             )
         created["analyst"].slack_user_id = "U_ANALYST"
         created["analyst"].display_name = "Slack Analyst"
+        created["lead"].slack_user_id = "U0LEAD0001"
+        created["viewer"].slack_user_id = "U0VIEWER01"
+        unscoped = users.create_user(
+            email=f"ack-analyst-unscoped-{suffix}@example.test",
+            password="password",
+            role=UserRole.ANALYST,
+            display_name="Unscoped Analyst",
+        )
+        unscoped.slack_user_id = "U0UNSCOPED"
+        created["analyst_unscoped"] = unscoped
         fixture.user_ids.extend(user.id for user in created.values())
         vip_a = VIP(name=f"Ack Vip A {suffix}")
         vip_b = VIP(name=f"Ack Vip B {suffix}")
@@ -175,6 +185,7 @@ def context(pg_engine: Engine) -> Iterator[dict[str, Any]]:
         session.flush()
         session.commit()
         tokens = {role: create_access_token(created[role].id, role) for role in ("admin", "lead", "analyst", "viewer")}
+        tokens["analyst_unscoped"] = create_access_token(created["analyst_unscoped"].id, "analyst")
         yield {
             "fixture": fixture,
             "tokens": tokens,
@@ -195,6 +206,21 @@ def _load_alert(engine: Engine, alert_id: uuid.UUID) -> Alert:
         assert row is not None
         session.expunge(row)
         return row
+
+
+def _denial_audit_rows(engine: Engine, alert_id: uuid.UUID) -> list[AuditLog]:
+    with Session(engine) as session:
+        rows = list(
+            session.execute(
+                select(AuditLog)
+                .where(AuditLog.action == "alert.acknowledgement_denied")
+                .where(AuditLog.target == str(alert_id))
+                .order_by(AuditLog.at)
+            ).scalars()
+        )
+        for row in rows:
+            session.expunge(row)
+        return rows
 
 
 def _ack_audit_rows(engine: Engine, alert_id: uuid.UUID) -> list[AuditLog]:
@@ -277,6 +303,20 @@ def _slack_body(
     return urlencode({"payload": json.dumps(payload)}).encode()
 
 
+def _slack_post(client: TestClient, alert_id: uuid.UUID, slack_user_id: str) -> Any:
+    body = _slack_body(alert_id, slack_user_id)
+    timestamp = str(int(time.time()))
+    return client.post(
+        "/alerts/slack/interactions",
+        content=body,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Slack-Request-Timestamp": timestamp,
+            "X-Slack-Signature": _sign(SLACK_SECRET, timestamp, body),
+        },
+    )
+
+
 @pytest.fixture
 def slack_secret_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("AEGIS_SLACK_SIGNING_SECRET", SLACK_SECRET)
@@ -350,6 +390,69 @@ def test_slack_interaction_unmapped_user_acknowledges_with_null_actor(
     audits = _ack_audit_rows(pg_engine, alert_id)
     assert audits[0].actor_id is None
     assert audits[0].details["slack_user_id"] == "U_UNKNOWN"
+    context["fixture"].audit_ids.extend(audit.id for audit in audits)
+
+
+@DB_REQUIRED
+def test_slack_mapped_viewer_cannot_acknowledge(
+    client: TestClient,
+    context: dict[str, Any],
+    pg_engine: Engine,
+    fake_slack: FakeSlackChannel,
+    slack_secret_env: None,
+) -> None:
+    alert_id = context["alert_a"]
+    response = _slack_post(client, alert_id, "U0VIEWER01")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True}
+    assert _load_alert(pg_engine, alert_id).acknowledged_at is None
+    assert fake_slack.updates == []
+    denials = _denial_audit_rows(pg_engine, alert_id)
+    assert len(denials) == 1
+    assert denials[0].actor_id == context["user_ids"]["viewer"]
+    assert denials[0].details["reason"] == "role"
+    assert denials[0].details["slack_user_id"] == "U0VIEWER01"
+    context["fixture"].audit_ids.extend(audit.id for audit in denials)
+
+
+@DB_REQUIRED
+def test_slack_mapped_unscoped_analyst_cannot_acknowledge(
+    client: TestClient,
+    context: dict[str, Any],
+    pg_engine: Engine,
+    fake_slack: FakeSlackChannel,
+    slack_secret_env: None,
+) -> None:
+    alert_id = context["alert_a"]
+    response = _slack_post(client, alert_id, "U0UNSCOPED")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True}
+    assert _load_alert(pg_engine, alert_id).acknowledged_at is None
+    assert fake_slack.updates == []
+    denials = _denial_audit_rows(pg_engine, alert_id)
+    assert len(denials) == 1
+    assert denials[0].actor_id == context["user_ids"]["analyst_unscoped"]
+    assert denials[0].details["reason"] == "scope"
+    context["fixture"].audit_ids.extend(audit.id for audit in denials)
+
+
+@DB_REQUIRED
+def test_slack_mapped_scoped_lead_can_acknowledge(
+    client: TestClient,
+    context: dict[str, Any],
+    pg_engine: Engine,
+    fake_slack: FakeSlackChannel,
+    slack_secret_env: None,
+) -> None:
+    alert_id = context["alert_a"]
+    response = _slack_post(client, alert_id, "U0LEAD0001")
+    assert response.status_code == 200, response.text
+    row = _load_alert(pg_engine, alert_id)
+    assert row.acknowledged_at is not None
+    assert row.acknowledged_by == context["user_ids"]["lead"]
+    assert fake_slack.updates
+    audits = _ack_audit_rows(pg_engine, alert_id)
+    assert len(audits) == 1
     context["fixture"].audit_ids.extend(audit.id for audit in audits)
 
 

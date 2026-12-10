@@ -28,7 +28,7 @@ from aegis.common.models.enums import (
     Severity,
     UserRole,
 )
-from aegis.common.models.incidents import IncidentVip
+from aegis.common.models.incidents import Incident, IncidentVip
 from aegis.common.models.ops import Alert, AlertDelivery, AlertRule, User
 from aegis.common.models.reference import VIP
 
@@ -76,13 +76,29 @@ def alert_reads(session: Session, alerts: list[Alert]) -> list[schemas.AlertRead
 
 
 def alert_visible(session: Session, user: User, alert: Alert) -> bool:
-    """Whether the caller may see this alert under strict VIP scope."""
+    """Whether the caller may see this alert under strict VIP scope.
+
+    An alert carrying a VIP is visible only inside that VIP's scope; the
+    incident-link fallback applies only to VIP-less alerts. A VIP-less
+    assignment alert is also visible to its assignee.
+    """
 
     scopes = scoped_vip_ids(session, user)
     if scopes is None:
         return True
-    if alert.vip_id is not None and alert.vip_id in scopes:
+    if alert.vip_id is not None:
+        return alert.vip_id in scopes
+    if alert.user_id is not None and alert.user_id == user.id:
         return True
+    if alert.kind is AlertKind.ASSIGNMENT and alert.incident_ids:
+        assigned = (
+            session.execute(
+                select(Incident.id).where(Incident.id.in_(alert.incident_ids)).where(Incident.assignee_id == user.id)
+            ).first()
+            is not None
+        )
+        if assigned:
+            return True
     if not alert.incident_ids or not scopes:
         return False
     return (
@@ -122,7 +138,19 @@ def list_alerts(
             .where(IncidentVip.incident_id == func.any(Alert.incident_ids))
             .where(IncidentVip.vip_id.in_(scopes))
         )
-        statement = statement.where(or_(Alert.vip_id.in_(scopes), scoped_incident.exists()))
+        assigned_incident = (
+            select(Incident.id)
+            .where(Incident.id == func.any(Alert.incident_ids))
+            .where(Incident.assignee_id == user.id)
+        )
+        statement = statement.where(
+            or_(
+                Alert.vip_id.in_(scopes),
+                Alert.user_id == user.id,
+                (Alert.kind == AlertKind.ASSIGNMENT) & assigned_incident.exists(),
+                Alert.vip_id.is_(None) & scoped_incident.exists(),
+            )
+        )
     if alert_status == "acknowledged":
         statement = statement.where(Alert.acknowledged_at.is_not(None))
     elif alert_status == "unacknowledged":
@@ -249,6 +277,8 @@ def update_rule(
 
     rule = _manageable_rule(session, user, rule_id)
     supplied = payload.model_fields_set
+    if rule.scope is AlertScope.USER and payload.recipients:
+        raise HTTPException(422, "user-scope rules use the owner's default recipients")
     if "name" in supplied and payload.name is not None:
         rule.name = payload.name
     if "min_severity" in supplied and payload.min_severity is not None:
@@ -302,6 +332,16 @@ def delete_rule(
     session.flush()
 
 
+def _slack_ack_denial_reason(session: Session, user: User, alert: Alert) -> str | None:
+    """Why a mapped Slack user's acknowledgement is refused, if it is."""
+
+    if user.role not in (UserRole.ADMIN, UserRole.LEAD, UserRole.ANALYST):
+        return "role"
+    if not alert_visible(session, user, alert):
+        return "scope"
+    return None
+
+
 @router.post("/slack/interactions")
 async def slack_interactions(
     request: Request,
@@ -335,9 +375,43 @@ async def slack_interactions(
     slack_user_id = _slack_user_id(payload)
     mapped_user = None
     if slack_user_id is not None:
-        mapped_user = session.execute(
-            select(User).where(User.slack_user_id == slack_user_id).where(User.is_active.is_(True))
-        ).scalar_one_or_none()
+        mapped_users = list(
+            session.execute(
+                select(User)
+                .where(User.slack_user_id == slack_user_id)
+                .where(User.is_active.is_(True))
+                .order_by(User.id)
+                .limit(2)
+            ).scalars()
+        )
+        if len(mapped_users) > 1:
+            _log.error(
+                "slack_user_id_duplicate_mapping",
+                slack_user_id=slack_user_id,
+                user_ids=[str(row.id) for row in mapped_users],
+            )
+        mapped_user = mapped_users[0] if mapped_users else None
+    alert_row = session.get(Alert, alert_id)
+    if alert_row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"alert {alert_id} not found")
+    denial_reason = _slack_ack_denial_reason(session, mapped_user, alert_row) if mapped_user is not None else None
+    if denial_reason is not None:
+        record(
+            session,
+            action="alert.acknowledgement_denied",
+            target=str(alert_row.id),
+            details={"source": "slack", "slack_user_id": slack_user_id, "reason": denial_reason},
+            actor_id=mapped_user.id if mapped_user is not None else None,
+        )
+        session.flush()
+        session.commit()
+        _log.warning(
+            "slack_ack_denied",
+            alert_id=str(alert_row.id),
+            slack_user_id=slack_user_id,
+            reason=denial_reason,
+        )
+        return {"ok": True}
     actor_id = mapped_user.id if mapped_user is not None else None
     try:
         alert = acknowledge_alert(

@@ -205,6 +205,8 @@ def test_assignment_notice_only_to_assignee_masked_to_assignee_scope(pg_engine: 
             assert alert is not None
             assert alert.kind is AlertKind.ASSIGNMENT
             assert alert.rule_id is None
+            assert alert.vip_id is None
+            assert alert.user_id == assignee_id
             deliveries = list(
                 session.execute(select(AlertDelivery).where(AlertDelivery.alert_id == alert.id)).scalars()
             )
@@ -271,7 +273,7 @@ def test_duplicate_assignment_event_creates_one_notice(pg_engine: Engine) -> Non
                     select(func.count())
                     .select_from(Alert)
                     .where(Alert.kind == AlertKind.ASSIGNMENT)
-                    .where(Alert.vip_id == fixture.vip_ids[0])
+                    .where(Alert.incident_ids.overlap(fixture.incident_ids))
                 ).scalar_one()
             )
         assert count == 1

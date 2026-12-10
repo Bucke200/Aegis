@@ -117,6 +117,13 @@ def context(pg_engine: Engine) -> Iterator[dict[str, Any]]:
                 role=role,
             )
         fixture.user_ids.extend(user.id for user in created.values())
+        analyst_b = users.create_user(
+            email=f"alerts-analyst-b-{suffix}@example.test",
+            password="password",
+            role=UserRole.ANALYST,
+        )
+        created["analyst_b"] = analyst_b
+        fixture.user_ids.append(analyst_b.id)
         vip_a = VIP(name=f"Alerts Vip A {suffix}")
         vip_b = VIP(name=f"Alerts Vip B {suffix}")
         session.add_all([vip_a, vip_b])
@@ -125,6 +132,7 @@ def context(pg_engine: Engine) -> Iterator[dict[str, Any]]:
         users.set_scope(created["analyst"].id, vip_a.id)
         users.set_scope(created["lead"].id, vip_a.id)
         users.set_scope(created["viewer"].id, vip_a.id)
+        users.set_scope(analyst_b.id, vip_b.id)
 
         alerts: dict[str, Alert] = {}
         for key, vip, severity, acked in (
@@ -203,13 +211,82 @@ def context(pg_engine: Engine) -> Iterator[dict[str, Any]]:
         fixture.alert_ids.append(orphan_alert.id)
         alerts["orphan"] = orphan_alert
 
+        def make_incident(label: str, vip_ids: list[uuid.UUID]) -> uuid.UUID:
+            extra_account = Account(
+                source=Source.TELEGRAM,
+                platform_account_id=uuid.uuid4().hex,
+                discovered_via=DiscoveredVia.AUTHORED_ITEM,
+            )
+            session.add(extra_account)
+            session.flush()
+            fixture.account_ids.append(extra_account.id)
+            extra_item = Item(
+                source=Source.TELEGRAM,
+                platform_item_id=uuid.uuid4().hex,
+                dedup_key=uuid.uuid4().hex,
+                account_id=extra_account.id,
+                item_type=ItemType.POST,
+                text=f"{label} alert item",
+                collected_at=datetime(2026, 12, 11, 8, 0, tzinfo=UTC),
+            )
+            session.add(extra_item)
+            session.flush()
+            fixture.item_ids.append(extra_item.id)
+            extra_incident = Incident(
+                subject_type=IncidentSubject.ITEM,
+                item_id=extra_item.id,
+                source=Source.TELEGRAM,
+                severity=Severity.HIGH,
+                threat_types=["violent_threat"],
+                explanation=f"{label} alert incident",
+                created_at=datetime(2026, 12, 11, 8, 5, tzinfo=UTC),
+            )
+            session.add(extra_incident)
+            session.flush()
+            fixture.incident_ids.append(extra_incident.id)
+            for linked_vip_id in vip_ids:
+                session.add(IncidentVip(incident_id=extra_incident.id, vip_id=linked_vip_id))
+            session.flush()
+            return extra_incident.id
+
+        multi_incident_id = make_incident("multi", [vip_a.id, vip_b.id])
+        multi_alert = Alert(
+            incident_ids=[multi_incident_id],
+            group_key=f"test-alerts-multi-{uuid.uuid4().hex}",
+            vip_id=vip_a.id,
+            severity=Severity.HIGH,
+            threat_type="violent_threat",
+            kind=AlertKind.IMMEDIATE,
+            created_at=datetime(2026, 12, 11, 9, 30, tzinfo=UTC),
+        )
+        session.add(multi_alert)
+        session.flush()
+        fixture.alert_ids.append(multi_alert.id)
+        alerts["multi"] = multi_alert
+
+        assignment_incident_id = make_incident("assignment", [])
+        assignment_alert = Alert(
+            incident_ids=[assignment_incident_id],
+            group_key=f"test-alerts-assignment-{uuid.uuid4().hex}",
+            vip_id=None,
+            user_id=created["analyst"].id,
+            severity=Severity.HIGH,
+            threat_type="violent_threat",
+            kind=AlertKind.ASSIGNMENT,
+            created_at=datetime(2026, 12, 11, 9, 45, tzinfo=UTC),
+        )
+        session.add(assignment_alert)
+        session.flush()
+        fixture.alert_ids.append(assignment_alert.id)
+        alerts["assignment"] = assignment_alert
+
         def direct_rule(scope: AlertScope, scope_id: uuid.UUID) -> AlertRule:
             rule = AlertRule(
                 scope=scope,
                 scope_id=scope_id,
                 min_severity=Severity.HIGH,
                 channels=["email"],
-                recipients=[{"channel": "email", "address": "direct@example.test"}],
+                recipients=[] if scope is AlertScope.USER else [{"channel": "email", "address": "direct@example.test"}],
                 name=f"direct-{scope.value}",
             )
             session.add(rule)
@@ -225,6 +302,7 @@ def context(pg_engine: Engine) -> Iterator[dict[str, Any]]:
         }
         session.commit()
         tokens = {role: create_access_token(created[role].id, role) for role in ("admin", "lead", "analyst", "viewer")}
+        tokens["analyst_b"] = create_access_token(created["analyst_b"].id, "analyst")
         yield {
             "fixture": fixture,
             "tokens": tokens,
@@ -235,6 +313,8 @@ def context(pg_engine: Engine) -> Iterator[dict[str, Any]]:
             "alert_b": alerts["b"].id,
             "alert_acked": alerts["acked"].id,
             "alert_orphan": alerts["orphan"].id,
+            "alert_multi": alerts["multi"].id,
+            "alert_assignment": alerts["assignment"].id,
             "rules": {key: rule.id for key, rule in direct_rules.items()},
         }
     fixture.cleanup()
@@ -285,20 +365,33 @@ def test_list_alerts_scope_and_filters(client: TestClient, context: dict[str, An
         str(context["alert_a"]),
         str(context["alert_acked"]),
         str(context["alert_orphan"]),
+        str(context["alert_multi"]),
+        str(context["alert_assignment"]),
     }
     by_id = {row["id"]: row for row in analyst.json()}
     assert by_id[str(context["alert_a"])]["deliveries"][0]["channel"] == "email"
     assert by_id[str(context["alert_a"])]["deliveries"][0]["status"] == "pending"
+    assert by_id[str(context["alert_assignment"])]["vip_id"] is None
+    assert by_id[str(context["alert_assignment"])]["user_id"] == str(context["user_ids"]["analyst"])
+
+    analyst_b_ids = _alert_ids(client.get("/alerts", headers=_auth(context, "analyst_b")))
+    assert analyst_b_ids == [str(context["alert_b"])]
 
     admin_ids = _alert_ids(client.get("/alerts", headers=_auth(context, "admin")))
     assert str(context["alert_b"]) in admin_ids
-    assert len(admin_ids) == 4
+    assert len(admin_ids) == 6
 
     viewer_ids = _alert_ids(client.get("/alerts", headers=_auth(context, "viewer")))
     assert str(context["alert_b"]) not in viewer_ids
+    assert str(context["alert_assignment"]) not in viewer_ids
 
     unacked = client.get("/alerts?status=unacknowledged", headers=_auth(context, "analyst"))
-    assert set(_alert_ids(unacked)) == {str(context["alert_a"]), str(context["alert_orphan"])}
+    assert set(_alert_ids(unacked)) == {
+        str(context["alert_a"]),
+        str(context["alert_orphan"]),
+        str(context["alert_multi"]),
+        str(context["alert_assignment"]),
+    }
     acked = client.get("/alerts?status=acknowledged", headers=_auth(context, "analyst"))
     assert _alert_ids(acked) == [str(context["alert_acked"])]
 
@@ -307,10 +400,36 @@ def test_list_alerts_scope_and_filters(client: TestClient, context: dict[str, An
     vip_b = client.get(f"/alerts?vip_id={context['vip_b']}", headers=_auth(context, "analyst"))
     assert _alert_ids(vip_b) == []
     own_vip = client.get(f"/alerts?vip_id={context['vip_a']}", headers=_auth(context, "analyst"))
-    assert set(_alert_ids(own_vip)) == {str(context["alert_a"]), str(context["alert_acked"])}
+    assert set(_alert_ids(own_vip)) == {
+        str(context["alert_a"]),
+        str(context["alert_acked"]),
+        str(context["alert_multi"]),
+    }
 
     unauthenticated = client.get("/alerts")
     assert unauthenticated.status_code == 401
+
+
+@DB_REQUIRED
+def test_multi_vip_alert_hidden_from_other_vip_scope(
+    client: TestClient, context: dict[str, Any], pg_engine: Engine
+) -> None:
+    multi_id = context["alert_multi"]
+    denied = client.post(f"/alerts/{multi_id}/acknowledge", headers=_auth(context, "analyst_b"))
+    missing_id = uuid.uuid4()
+    missing = client.post(f"/alerts/{missing_id}/acknowledge", headers=_auth(context, "analyst_b"))
+    assert denied.status_code == 404
+    assert missing.status_code == 404
+    assert denied.json() == {"detail": f"alert {multi_id} not found"}
+    assert missing.json() == {"detail": f"alert {missing_id} not found"}
+    with Session(pg_engine) as session:
+        row = session.get(Alert, multi_id)
+        assert row is not None
+        assert row.acknowledged_at is None
+
+    allowed = client.post(f"/alerts/{multi_id}/acknowledge", headers=_auth(context, "analyst"))
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["acknowledged_by"] == str(context["user_ids"]["analyst"])
 
 
 @DB_REQUIRED
@@ -340,7 +459,7 @@ def test_rule_create_happy_and_denials(client: TestClient, context: dict[str, An
     assert admin_created.status_code == 201
     created_ids.append(admin_created.json()["id"])
 
-    own = _rule_payload(context["vip_a"], scope="user", scope_id=str(context["user_ids"]["analyst"]))
+    own = _rule_payload(context["vip_a"], scope="user", scope_id=str(context["user_ids"]["analyst"]), recipients=[])
     own_created = client.post("/alerts/rules", json=own, headers=_auth(context, "analyst"))
     assert own_created.status_code == 201
     created_ids.append(own_created.json()["id"])
@@ -351,7 +470,9 @@ def test_rule_create_happy_and_denials(client: TestClient, context: dict[str, An
     lead_out = client.post("/alerts/rules", json=_rule_payload(context["vip_b"]), headers=_auth(context, "lead"))
     assert lead_out.status_code == 403
 
-    foreign_user = _rule_payload(context["vip_a"], scope="user", scope_id=str(context["user_ids"]["lead"]))
+    foreign_user = _rule_payload(
+        context["vip_a"], scope="user", scope_id=str(context["user_ids"]["lead"]), recipients=[]
+    )
     foreign = client.post("/alerts/rules", json=foreign_user, headers=_auth(context, "analyst"))
     assert foreign.status_code == 403
 
@@ -388,6 +509,12 @@ def test_rule_validation(client: TestClient, context: dict[str, Any]) -> None:
         headers=_auth(context, "admin"),
     )
     assert negative_escalation.status_code == 422
+    user_recipients = client.post(
+        "/alerts/rules",
+        json=_rule_payload(context["vip_a"], scope="user", scope_id=str(context["user_ids"]["analyst"])),
+        headers=_auth(context, "admin"),
+    )
+    assert user_recipients.status_code == 422
 
 
 @DB_REQUIRED
@@ -423,6 +550,18 @@ def test_rule_patch_and_delete_scope(client: TestClient, context: dict[str, Any]
 
     missing = client.patch(f"/alerts/rules/{uuid.uuid4()}", json={"name": "Nope"}, headers=_auth(context, "admin"))
     assert missing.status_code == 404
+
+    user_recipients_patch = client.patch(
+        f"/alerts/rules/{own_rule}",
+        json={"recipients": [{"channel": "email", "address": "other@example.test"}]},
+        headers=_auth(context, "analyst"),
+    )
+    assert user_recipients_patch.status_code == 422
+    cleared_recipients = client.patch(
+        f"/alerts/rules/{own_rule}", json={"recipients": []}, headers=_auth(context, "analyst")
+    )
+    assert cleared_recipients.status_code == 200
+    assert cleared_recipients.json()["recipients"] == []
 
     deleted = client.delete(f"/alerts/rules/{own_rule}", headers=_auth(context, "analyst"))
     assert deleted.status_code == 204

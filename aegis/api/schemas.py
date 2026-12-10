@@ -8,7 +8,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import idna
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from aegis.common.models.enums import (
     AlertChannel,
@@ -525,6 +525,7 @@ class AlertRead(BaseModel):
     incident_ids: list[uuid.UUID]
     group_key: str
     vip_id: uuid.UUID | None
+    user_id: uuid.UUID | None
     severity: Severity | None
     threat_type: str | None
     kind: AlertKind | None
@@ -654,6 +655,12 @@ class AlertRuleCreate(BaseModel):
     @classmethod
     def _timezone(cls, value: str) -> str:
         return _validate_timezone(value)
+
+    @model_validator(mode="after")
+    def _user_scope_recipients(self) -> AlertRuleCreate:
+        if self.scope is AlertScope.USER and self.recipients:
+            raise ValueError("user-scope rules use the owner's default recipients")
+        return self
 
 
 class AlertRuleUpdate(BaseModel):
