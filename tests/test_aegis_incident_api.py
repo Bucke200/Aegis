@@ -284,6 +284,76 @@ def test_multi_vip_incident_hides_other_vips_from_a_scoped_lead(
 
 
 @DB_REQUIRED
+def test_mutation_responses_carry_the_callers_vip_scope(client: TestClient, context: dict[str, Any], pg_engine) -> None:
+    with Session(pg_engine) as session:
+        item = _create_item(session, "mutation scope item", seed=140)
+        incident = _create_incident(session, item, context["vip_a_uuid"], severity=Severity.HIGH)
+        session.add(IncidentVip(incident_id=incident.id, vip_id=context["vip_b_uuid"]))
+        incident.explanation = (
+            f"High risk 0.81; signals: text_lexicon (0.90); "
+            f"VIP: {context['vip_a_name']}, {context['vip_b_name']}; reach 42."
+        )
+        session.commit()
+        incident_id = str(incident.id)
+
+    transition = client.post(
+        f"/incidents/{incident_id}/status",
+        json={"status": "under_review"},
+        headers=_auth(context, "lead"),
+    )
+    assert transition.status_code == 200, transition.text
+    transition_body = transition.json()
+    assert transition_body["vip_ids"] == [context["vip_a"]]
+    assert context["vip_b_name"] not in transition_body["explanation"]
+    assert context["vip_a_name"] in transition_body["explanation"]
+    assert transition_body["status"] == "under_review"
+
+    assigned = client.post(
+        f"/incidents/{incident_id}/assign",
+        json={"assignee_id": context["user_ids"]["analyst"]},
+        headers=_auth(context, "lead"),
+    )
+    assert assigned.status_code == 200, assigned.text
+    assigned_body = assigned.json()
+    assert assigned_body["vip_ids"] == [context["vip_a"]]
+    assert context["vip_b_name"] not in assigned_body["explanation"]
+    assert context["vip_a_name"] in assigned_body["explanation"]
+    assert assigned_body["assignee_id"] == context["user_ids"]["analyst"]
+
+    admin = client.post(
+        f"/incidents/{incident_id}/status",
+        json={"status": "escalated"},
+        headers=_auth(context, "admin"),
+    )
+    assert admin.status_code == 200, admin.text
+    admin_body = admin.json()
+    assert sorted(admin_body["vip_ids"]) == sorted([context["vip_a"], context["vip_b"]])
+    assert context["vip_a_name"] in admin_body["explanation"]
+    assert context["vip_b_name"] in admin_body["explanation"]
+
+    with Session(pg_engine) as session:
+        event_types = list(
+            session.execute(
+                select(IncidentEvent.event_type)
+                .where(IncidentEvent.incident_id == uuid.UUID(incident_id))
+                .order_by(IncidentEvent.at)
+            ).scalars()
+        )
+        payloads = list(
+            session.execute(
+                select(Outbox.payload)
+                .where(Outbox.event_type == "incident.updated")
+                .where(Outbox.payload["incident_id"].astext == incident_id)
+            ).scalars()
+        )
+    assert event_types.count(IncidentEventType.STATUS_CHANGE) == 2
+    assert event_types.count(IncidentEventType.ASSIGN) == 1
+    changes = [parse_incident_event(payload).change for payload in payloads]
+    assert changes.count(IncidentChange.STATUS) == 2
+    assert changes.count(IncidentChange.ASSIGNED) == 1
+
+
+@DB_REQUIRED
 def test_bulk_transition_reports_per_item_errors(client: TestClient, context: dict[str, Any], pg_engine) -> None:
     with Session(pg_engine) as session:
         item_in_scope = _create_item(session, "bulk in scope item", seed=130)

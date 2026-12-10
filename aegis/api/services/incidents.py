@@ -252,6 +252,15 @@ class IncidentService:
     def get_incident(self, user: User, incident_id: uuid.UUID) -> Incident:
         return self._scoped_incident(incident_id, scoped_vip_ids(self.session, user))
 
+    def view_for(self, user: User, incident: Incident) -> IncidentView:
+        """Return the incident as this caller may see it.
+
+        The view carries only the caller's own VIP ids and an explanation with
+        the names of the other VIPs redacted.
+        """
+
+        return self._enrich([incident], scoped_vip_ids(self.session, user))[0]
+
     def _scoped_incident(self, incident_id: uuid.UUID, scopes: set[uuid.UUID] | None) -> Incident:
         incident = self.session.get(Incident, incident_id)
         if incident is None:
@@ -322,6 +331,20 @@ class IncidentService:
         *,
         reason: str | None = None,
         outcome: IncidentOutcome | None = None,
+    ) -> IncidentView:
+        """Move an incident to another status and return it as the caller sees it."""
+
+        incident = self._transition(user, incident_id, target, reason=reason, outcome=outcome)
+        return self.view_for(user, incident)
+
+    def _transition(
+        self,
+        user: User,
+        incident_id: uuid.UUID,
+        target: IncidentStatus,
+        *,
+        reason: str | None = None,
+        outcome: IncidentOutcome | None = None,
     ) -> Incident:
         incident = self.get_incident(user, incident_id)
         if incident.merged_into_id is not None:
@@ -369,7 +392,13 @@ class IncidentService:
         self._publish_update(incident, IncidentChange.STATUS, actor_id=user.id)
         return incident
 
-    def assign(self, user: User, incident_id: uuid.UUID, assignee_id: uuid.UUID) -> Incident:
+    def assign(self, user: User, incident_id: uuid.UUID, assignee_id: uuid.UUID) -> IncidentView:
+        """Assign an incident and return it as the caller sees it."""
+
+        incident = self._assign(user, incident_id, assignee_id)
+        return self.view_for(user, incident)
+
+    def _assign(self, user: User, incident_id: uuid.UUID, assignee_id: uuid.UUID) -> Incident:
         incident = self.get_incident(user, incident_id)
         if user.role not in EDIT_ROLES:
             raise InvalidTransitionError("viewers cannot assign incidents")
@@ -434,7 +463,7 @@ class IncidentService:
                 continue
             targets.add(live_id)
             try:
-                self.transition_status(user, live_id, target, reason=reason, outcome=outcome)
+                self._transition(user, live_id, target, reason=reason, outcome=outcome)
                 applied += 1
             except (
                 InvalidTransitionError,

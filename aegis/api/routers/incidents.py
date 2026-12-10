@@ -104,14 +104,14 @@ def change_status(
     user: User = AnalystOrAbove,
     service: IncidentService = Depends(get_incident_service),
 ) -> schemas.IncidentRead:
-    incident = service.transition_status(
+    view = service.transition_status(
         user,
         incident_id,
         payload.status,
         reason=payload.reason,
         outcome=payload.outcome,
     )
-    return schemas.IncidentRead.model_validate(incident)
+    return schemas.IncidentRead.model_validate(view)
 
 
 @router.post("/{incident_id}/assign", response_model=schemas.IncidentRead)
@@ -121,8 +121,8 @@ def assign_incident(
     user: User = AnalystOrAbove,
     service: IncidentService = Depends(get_incident_service),
 ) -> schemas.IncidentRead:
-    incident = service.assign(user, incident_id, payload.assignee_id)
-    return schemas.IncidentRead.model_validate(incident)
+    view = service.assign(user, incident_id, payload.assignee_id)
+    return schemas.IncidentRead.model_validate(view)
 
 
 @router.post(
