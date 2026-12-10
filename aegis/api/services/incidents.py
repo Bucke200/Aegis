@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from aegis.api.dependencies import scoped_vip_ids
 from aegis.common.events import IncidentChange, build_incident_event
+from aegis.common.masking import redact_vip_names
 from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import (
     IncidentEventType,
@@ -31,6 +32,7 @@ from aegis.common.models.incidents import (
     IncidentVip,
 )
 from aegis.common.models.ops import EvidenceArtifact, Label, User
+from aegis.common.models.reference import VIP
 from aegis.common.outbox import INCIDENT_UPDATED, enqueue
 
 SEVERITY_RANKS = {"low": 0, "medium": 1, "high": 2, "critical": 3}
@@ -81,14 +83,32 @@ class IncidentFilters:
     include_merged: bool = False
 
 
+@dataclass(frozen=True)
+class IncidentView:
+    """An incident as one caller may see it.
+
+    The VIP ids are the caller's own VIPs only, and the explanation has the
+    names of the other VIPs redacted, so a scoped reader never learns about a
+    VIP outside their scope.
+    """
+
+    incident: Incident
+    explanation: str | None
+    vip_ids: list[uuid.UUID]
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "incident":
+            raise AttributeError(name)
+        return getattr(self.incident, name)
+
+
 class IncidentService:
     """Read and workflow operations over incidents, scoped to the caller."""
 
     def __init__(self, session: Session) -> None:
         self.session = session
 
-    def _scope_condition(self, user: User) -> Any:
-        scopes = scoped_vip_ids(self.session, user)
+    def _scope_condition(self, scopes: set[uuid.UUID] | None) -> Any:
         if scopes is None:
             return None
         return Incident.id.in_(select(IncidentVip.incident_id).where(IncidentVip.vip_id.in_(scopes)))
@@ -120,17 +140,19 @@ class IncidentService:
             stmt = stmt.where(Incident.created_at <= filters.created_to)
         return stmt
 
-    def _enrich(self, incidents: list[Incident]) -> list[Incident]:
+    def _enrich(self, incidents: list[Incident], scopes: set[uuid.UUID] | None) -> list[IncidentView]:
         """Attach VIP ids, item, account, and assignee for the API response."""
 
         if not incidents:
-            return incidents
+            return []
         incident_ids = [incident.id for incident in incidents]
-        vip_map: dict[uuid.UUID, list[uuid.UUID]] = {incident_id: [] for incident_id in incident_ids}
-        for incident_id, vip_id in self.session.execute(
-            select(IncidentVip.incident_id, IncidentVip.vip_id).where(IncidentVip.incident_id.in_(incident_ids))
+        vip_map: dict[uuid.UUID, list[tuple[uuid.UUID, str]]] = {incident_id: [] for incident_id in incident_ids}
+        for incident_id, vip_id, name in self.session.execute(
+            select(IncidentVip.incident_id, IncidentVip.vip_id, VIP.name)
+            .join(VIP, VIP.id == IncidentVip.vip_id)
+            .where(IncidentVip.incident_id.in_(incident_ids))
         ):
-            vip_map[incident_id].append(vip_id)
+            vip_map[incident_id].append((vip_id, name))
 
         item_ids = {incident.item_id for incident in incidents if incident.item_id is not None}
         items = (
@@ -155,17 +177,28 @@ class IncidentService:
             else {}
         )
 
+        views: list[IncidentView] = []
         for incident in incidents:
             item = items.get(incident.item_id) if incident.item_id is not None else None
             account = accounts.get(incident.account_id) if incident.account_id is not None else None
             if account is None and item is not None and item.account_id is not None:
                 account = accounts.get(item.account_id)
-            setattr(incident, "vip_ids", sorted(vip_map[incident.id], key=str))  # noqa: B010
+            pairs = vip_map[incident.id]
+            if scopes is None:
+                allowed = [vip_id for vip_id, _ in pairs]
+                hidden: list[str] = []
+            else:
+                allowed = [vip_id for vip_id, _ in pairs if vip_id in scopes]
+                hidden = [name for vip_id, name in pairs if vip_id not in scopes]
+            visible = sorted(allowed, key=str)
+            explanation = redact_vip_names(incident.explanation, hidden)
+            setattr(incident, "vip_ids", visible)  # noqa: B010
             setattr(incident, "item", item)  # noqa: B010
             setattr(incident, "account", account)  # noqa: B010
             assignee = assignees.get(incident.assignee_id) if incident.assignee_id is not None else None
             setattr(incident, "assignee", assignee)  # noqa: B010
-        return incidents
+            views.append(IncidentView(incident=incident, explanation=explanation, vip_ids=visible))
+        return views
 
     def list_incidents(
         self,
@@ -175,9 +208,10 @@ class IncidentService:
         sort: str = "time",
         cursor: str | None = None,
         limit: int = 50,
-    ) -> tuple[list[Incident], str | None]:
+    ) -> tuple[list[IncidentView], str | None]:
+        scopes = scoped_vip_ids(self.session, user)
         stmt = self._apply_filters(select(Incident), filters)
-        scope = self._scope_condition(user)
+        scope = self._scope_condition(scopes)
         if scope is not None:
             stmt = stmt.where(scope)
 
@@ -213,13 +247,15 @@ class IncidentService:
             rows = rows[:limit]
             last = rows[-1]
             next_cursor = _encode_cursor(sort, SEVERITY_RANKS.get(last.severity.value, 0), last.created_at, last.id)
-        return self._enrich(rows), next_cursor
+        return self._enrich(rows, scopes), next_cursor
 
     def get_incident(self, user: User, incident_id: uuid.UUID) -> Incident:
+        return self._scoped_incident(incident_id, scoped_vip_ids(self.session, user))
+
+    def _scoped_incident(self, incident_id: uuid.UUID, scopes: set[uuid.UUID] | None) -> Incident:
         incident = self.session.get(Incident, incident_id)
         if incident is None:
             raise IncidentNotFoundError(f"incident {incident_id} not found")
-        scopes = scoped_vip_ids(self.session, user)
         if (
             scopes is not None
             and not self.session.execute(
@@ -232,8 +268,9 @@ class IncidentService:
         return incident
 
     def detail(self, user: User, incident_id: uuid.UUID) -> dict[str, Any]:
-        incident = self.get_incident(user, incident_id)
-        self._enrich([incident])
+        scopes = scoped_vip_ids(self.session, user)
+        incident = self._scoped_incident(incident_id, scopes)
+        view = self._enrich([incident], scopes)[0]
         detections = list(
             self.session.execute(
                 select(Detection).where(
@@ -268,7 +305,7 @@ class IncidentService:
             ).scalars()
         )
         return {
-            "incident": incident,
+            "incident": view,
             "detections": detections,
             "account": account,
             "campaign": campaign,

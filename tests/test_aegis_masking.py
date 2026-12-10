@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from aegis.common.masking import mask_text
+from aegis.common.masking import mask_text, redact_vip_names
 
 
 @pytest.mark.parametrize(
@@ -66,3 +66,27 @@ def test_mask_text_over_masks_date_like_digit_runs() -> None:
 
 def test_mask_text_preserves_surrounding_text() -> None:
     assert mask_text("reach 9876543210 or victim@example.test") == "reach [masked] or [masked]"
+
+
+def test_redact_vip_names_hides_only_the_named_vips() -> None:
+    redacted = redact_vip_names("High risk 0.81; VIP: Asha Rao, Bimal Shah; reach 42.", ["Bimal Shah"])
+
+    assert redacted is not None
+    assert "Bimal Shah" not in redacted
+    assert "Asha Rao" in redacted
+    assert "[other VIP]" in redacted
+
+
+def test_redact_vip_names_replaces_the_longest_name_first() -> None:
+    redacted = redact_vip_names("VIP: Ann, Anna", ["Ann", "Anna"])
+
+    assert redacted == "VIP: [other VIP], [other VIP]"
+
+
+def test_redact_vip_names_respects_word_boundaries() -> None:
+    assert redact_vip_names("Joanne called", ["Ann"]) == "Joanne called"
+
+
+def test_redact_vip_names_leaves_text_without_hidden_names() -> None:
+    assert redact_vip_names("nothing to hide", []) == "nothing to hide"
+    assert redact_vip_names(None, ["Ann"]) is None

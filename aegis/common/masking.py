@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 MASK = "[masked]"
+REDACTED_VIP = "[other VIP]"
 
 _EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]{2,}")
 _AADHAAR_GROUPED = re.compile(r"(?<!\d)\d{4}[\s\-]\d{4}[\s\-]\d{4}(?!\d)")
@@ -35,3 +37,20 @@ def mask_text(text: str) -> str:
     masked = _PAN.sub(MASK, masked)
     masked = _PHONE_GENERIC.sub(_mask_phone_match, masked)
     return _DIGIT_RUN.sub(MASK, masked)
+
+
+def redact_vip_names(text: str | None, hidden_names: Iterable[str]) -> str | None:
+    """Replace the names of VIPs the reader may not see with a neutral label.
+
+    The longest names are replaced first so a name that contains another one
+    leaves no fragment behind, and matches respect word boundaries so a name
+    inside a longer word survives.
+    """
+
+    if not text:
+        return text
+    names = sorted({name.strip() for name in hidden_names if name and name.strip()}, key=len, reverse=True)
+    redacted = text
+    for name in names:
+        redacted = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", REDACTED_VIP, redacted)
+    return redacted

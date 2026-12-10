@@ -156,6 +156,8 @@ def context(pg_engine) -> dict[str, Any]:
             "vip_b": str(vip_b.id),
             "vip_a_uuid": vip_a.id,
             "vip_b_uuid": vip_b.id,
+            "vip_a_name": vip_a.name,
+            "vip_b_name": vip_b.name,
             "suffix": suffix,
         }
 
@@ -242,6 +244,42 @@ def test_lead_without_vip_scope_sees_no_incidents(client: TestClient, context: d
     admin_listed = client.get("/incidents", params={"vip_id": [context["vip_a"]]}, headers=_auth(context, "admin"))
     assert admin_listed.status_code == 200
     assert [row["id"] for row in admin_listed.json()["items"]] == [incident_id]
+
+
+@DB_REQUIRED
+def test_multi_vip_incident_hides_other_vips_from_a_scoped_lead(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    with Session(pg_engine) as session:
+        item = _create_item(session, "multi vip incident text", seed=120)
+        incident = _create_incident(session, item, context["vip_a_uuid"], severity=Severity.HIGH)
+        session.add(IncidentVip(incident_id=incident.id, vip_id=context["vip_b_uuid"]))
+        incident.explanation = (
+            f"High risk 0.81; signals: text_lexicon (0.90); "
+            f"VIP: {context['vip_a_name']}, {context['vip_b_name']}; reach 42."
+        )
+        session.commit()
+        incident_id = str(incident.id)
+
+    detail = client.get(f"/incidents/{incident_id}", headers=_auth(context, "lead"))
+    assert detail.status_code == 200
+    body = detail.json()["incident"]
+    assert body["vip_ids"] == [context["vip_a"]]
+    assert context["vip_b_name"] not in body["explanation"]
+    assert context["vip_a_name"] in body["explanation"]
+    assert "[other VIP]" in body["explanation"]
+
+    listed = client.get("/incidents", headers=_auth(context, "lead"))
+    assert listed.status_code == 200
+    row = next(row for row in listed.json()["items"] if row["id"] == incident_id)
+    assert row["vip_ids"] == [context["vip_a"]]
+    assert context["vip_b_name"] not in row["explanation"]
+
+    admin_detail = client.get(f"/incidents/{incident_id}", headers=_auth(context, "admin"))
+    assert admin_detail.status_code == 200
+    admin_body = admin_detail.json()["incident"]
+    assert sorted(admin_body["vip_ids"]) == sorted([context["vip_a"], context["vip_b"]])
+    assert context["vip_b_name"] in admin_body["explanation"]
 
 
 @DB_REQUIRED

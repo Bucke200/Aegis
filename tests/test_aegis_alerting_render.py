@@ -218,7 +218,9 @@ def test_render_restricts_vips_to_alert_vip(pg_engine: Engine) -> None:
                 source=Source.TELEGRAM,
                 severity=Severity.HIGH,
                 threat_types=["violent_threat"],
-                explanation="High risk 0.81; signals: text_lexicon (0.90).",
+                explanation=(
+                    f"High risk 0.81; signals: text_lexicon (0.90); VIP: {vip_a.name}, {vip_b.name}; reach 42."
+                ),
             )
             session.add(incident)
             session.flush()
@@ -244,10 +246,18 @@ def test_render_restricts_vips_to_alert_vip(pg_engine: Engine) -> None:
             assert rendered["vip_ids"] == [str(vip_b.id)]
             assert rendered["vip_names"] == [vip_b.name]
             assert vip_a.name not in rendered["title"]
+            assert vip_a.name not in rendered["explanation"]
+            assert vip_a.name not in rendered["summary"]
+            assert vip_b.name in rendered["explanation"]
+            assert vip_b.name in rendered["summary"]
+            assert "[other VIP]" in rendered["explanation"]
+            assert "[other VIP]" in rendered["summary"]
 
             fallback = render_alert(session, incident.id, dashboard_base_url="http://localhost:5173")
             assert set(fallback["vip_ids"]) == {str(vip_a.id), str(vip_b.id)}
             assert set(fallback["vip_names"]) == {vip_a.name, vip_b.name}
+            assert vip_a.name in fallback["explanation"]
+            assert vip_b.name in fallback["explanation"]
     finally:
         _cleanup(pg_engine, vip_b_id, [item_id] if item_id is not None else [], [], None)
         _cleanup(

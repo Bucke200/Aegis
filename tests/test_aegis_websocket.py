@@ -79,6 +79,26 @@ def test_broadcast_filters_by_vip_scope() -> None:
     assert len(unscoped.sent) == 1
 
 
+def test_broadcast_filters_vip_ids_to_the_connection_scope() -> None:
+    manager = ConnectionManager()
+    scoped = FakeWebSocket()
+    unscoped = FakeWebSocket()
+    manager.register(uuid.uuid4(), {VIP_A}, scoped)  # type: ignore[arg-type]
+    manager.register(uuid.uuid4(), None, unscoped)  # type: ignore[arg-type]
+
+    event = {
+        "incident_id": "inc-1",
+        "severity": "high",
+        "risk_score": 0.8,
+        "vip_ids": [str(VIP_A), str(VIP_B)],
+    }
+    sent = asyncio.run(manager.broadcast("incident.created", event))
+
+    assert sent == 2
+    assert scoped.sent[0]["vip_ids"] == [str(VIP_A)]
+    assert unscoped.sent[0]["vip_ids"] == [str(VIP_A), str(VIP_B)]
+
+
 def test_dead_connection_is_dropped() -> None:
     manager = ConnectionManager()
     websocket = FakeWebSocket()

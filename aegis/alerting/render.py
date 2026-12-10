@@ -1,4 +1,8 @@
-"""Build masked alert summaries from database rows, never event text."""
+"""Build masked alert summaries from database rows, never event text.
+
+An alert for one VIP carries only that VIP, so the names of the incident's
+other VIPs are redacted from the explanation and the summary.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +12,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aegis.common.masking import mask_text
+from aegis.common.masking import mask_text, redact_vip_names
 from aegis.common.models.collected import Item
 from aegis.common.models.incidents import Incident, IncidentVip
 from aegis.common.models.ops import Alert
@@ -64,7 +68,17 @@ def render_alert(
         alert_vip = session.get(VIP, alert.vip_id)
         vip_ids = [alert.vip_id]
         vip_names = [alert_vip.name] if alert_vip is not None else []
+        hidden_names = list(
+            session.execute(
+                select(VIP.name)
+                .join(IncidentVip, IncidentVip.vip_id == VIP.id)
+                .where(IncidentVip.incident_id == incident.id)
+                .where(VIP.id != alert.vip_id)
+                .order_by(VIP.name)
+            ).scalars()
+        )
     else:
+        hidden_names = []
         vip_names = list(
             session.execute(
                 select(VIP.name)
@@ -90,7 +104,8 @@ def render_alert(
     vip_label = ", ".join(vip_names) if vip_names else "unknown VIP"
     snippet = masked_snippet(threat_types, snippet_source)
     title = f"[{severity}] {threat_label} threat for {vip_label}"
-    summary = incident.explanation or title
+    explanation = redact_vip_names(incident.explanation, hidden_names)
+    summary = redact_vip_names(incident.explanation or title, hidden_names)
 
     return {
         "incident_id": str(incident.id),
@@ -100,7 +115,7 @@ def render_alert(
         "vip_names": vip_names,
         "threat_types": threat_types,
         "threat_type": alert.threat_type if alert is not None else (threat_types[0] if threat_types else None),
-        "explanation": incident.explanation,
+        "explanation": explanation,
         "platform": incident.source.value,
         "detected_at": incident.created_at.isoformat() if incident.created_at is not None else None,
         "dashboard_url": f"{base}/incidents/{incident.id}",
