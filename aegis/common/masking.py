@@ -45,16 +45,18 @@ def mask_text(text: str) -> str:
     return _DIGIT_RUN.sub(MASK, masked)
 
 
-def _name_occurrences(text: str, name: str, folded: str) -> list[tuple[int, int]]:
+def _name_occurrences(text: str, name: str) -> list[tuple[int, int]]:
     """Every occurrence of the name in the text, the overlapping ones included.
 
     The name is wrapped in a lookahead so the search advances one character
     at a time and an occurrence that starts inside another one is found too.
     The captured group gives the exact span of the match.
+
+    The match follows the case rules of the regex engine, which equate more
+    characters than a case fold does, so the search cannot be narrowed down
+    by a case folded containment check.
     """
 
-    if name.casefold() not in folded:
-        return []
     pattern = re.compile(rf"(?<!\w)(?=({re.escape(name)})(?!\w))", re.IGNORECASE)
     return [(match.start(1), match.end(1)) for match in pattern.finditer(text)]
 
@@ -102,12 +104,11 @@ def redact_vip_names(
     visible = {name.strip() for name in visible_names if name and name.strip()}
     if not hidden:
         return text
-    folded = text.casefold()
     intervals: list[tuple[int, int, bool]] = []
     for name in hidden:
-        intervals.extend((start, end, True) for start, end in _name_occurrences(text, name, folded))
+        intervals.extend((start, end, True) for start, end in _name_occurrences(text, name))
     for name in visible:
-        intervals.extend((start, end, False) for start, end in _name_occurrences(text, name, folded))
+        intervals.extend((start, end, False) for start, end in _name_occurrences(text, name))
     if not intervals:
         return text
 

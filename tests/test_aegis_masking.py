@@ -168,3 +168,35 @@ def test_redact_vip_names_hides_a_disjoint_name_and_keeps_the_visible_case() -> 
     assert "ALPHA" in redacted
     assert "Beta" not in redacted
     assert redacted == "ALPHA and [other VIP]"
+
+
+def test_redact_vip_names_hides_a_dotted_i_name_written_without_the_dot() -> None:
+    redacted = redact_vip_names("VIP ibrahim was cited", ["İbrahim"])
+
+    assert redacted is not None
+    assert "ibrahim" not in redacted
+    assert "[other VIP]" in redacted
+
+
+def test_redact_vip_names_hides_a_dotted_i_name_written_as_a_dotted_i() -> None:
+    redacted = redact_vip_names("VIP İbrahim was cited", ["ibrahim"])
+
+    assert redacted is not None
+    assert "İbrahim" not in redacted
+    assert "[other VIP]" in redacted
+
+
+def test_redact_vip_names_hides_a_dotless_i_name_written_as_a_plain_i() -> None:
+    redacted = redact_vip_names("VIP i was cited", ["ı"])
+
+    assert redacted is not None
+    assert "i was" not in redacted
+    assert "[other VIP]" in redacted
+
+
+def test_redact_vip_names_hides_a_plain_i_name_written_as_a_dotless_i() -> None:
+    redacted = redact_vip_names("Then ı spoke", ["I"])
+
+    assert redacted is not None
+    assert "ı spoke" not in redacted
+    assert "[other VIP]" in redacted
