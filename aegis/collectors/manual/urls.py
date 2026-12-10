@@ -21,6 +21,7 @@ from aegis.common.safe_fetch import (
     _unwrap_ipv4_embedded,
 )
 from aegis.common.schemas import compute_dedup_key
+from aegis.common.text import has_control_chars
 
 TRACKING_QUERY_PARAMS = frozenset({"fbclid", "gclid"})
 BLOCKED_HOSTS = frozenset({"x.com", "twitter.com", "instagram.com", "facebook.com", "linkedin.com"})
@@ -288,6 +289,8 @@ def validate_static_url(url: str, settings: Settings | None = None) -> None:
     resolved = settings if settings is not None else get_settings()
     candidate = url.strip()
     if not candidate or any(char.isspace() for char in candidate):
+        raise ValueError(_NOT_ALLOWED)
+    if has_control_chars(candidate):
         raise ValueError(_NOT_ALLOWED)
     try:
         split = urlsplit(candidate)

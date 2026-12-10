@@ -26,7 +26,7 @@ from aegis.common.models.enums import (
     SubmissionStatus,
     UserRole,
 )
-from aegis.common.text import MAX_EXTRACTED_TEXT_CHARS, strip_control_chars
+from aegis.common.text import MAX_EXTRACTED_TEXT_CHARS, has_control_chars, strip_control_chars
 
 
 class VipCreate(BaseModel):
@@ -427,6 +427,13 @@ class SubmissionCreate(BaseModel):
     vip_id: uuid.UUID | None = None
     note: str | None = Field(default=None, max_length=2000)
     analyst_text: str | None = Field(default=None, max_length=MAX_EXTRACTED_TEXT_CHARS)
+
+    @field_validator("url")
+    @classmethod
+    def _no_control_chars(cls, value: str) -> str:
+        if has_control_chars(value):
+            raise ValueError("url must not contain control characters")
+        return value
 
     @field_validator("analyst_text", "note")
     @classmethod

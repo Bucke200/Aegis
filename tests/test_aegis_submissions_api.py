@@ -1135,6 +1135,27 @@ def test_submission_input_bounds(client: TestClient, context: dict[str, Any], ha
 
 
 @DB_REQUIRED
+def test_control_chars_in_url_are_rejected_before_storage(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    response = client.post(
+        "/submissions",
+        json={"url": "https://example.test/articles/controls\x00url"},
+        headers=_auth(context, "analyst"),
+    )
+    assert response.status_code == 422, response.text
+    assert harness.fetcher.calls == []
+    assert harness.producer.attempts == 0
+    with Session(pg_engine) as session:
+        count = session.execute(
+            select(func.count())
+            .select_from(Submission)
+            .where(Submission.submitted_by == context["user_ids"]["analyst"])
+        ).scalar_one()
+    assert count == 0
+
+
+@DB_REQUIRED
 def test_control_chars_stripped_from_analyst_text_and_note(
     client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
 ) -> None:
