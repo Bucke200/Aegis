@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
 from fastapi.testclient import TestClient
@@ -352,6 +353,7 @@ def test_source_health_last_error_is_sanitized(api: dict[str, object]) -> None:
     pg_engine = api["engine"]
     token = "TOKEN123"
 
+    @contextmanager
     def scope() -> Iterator[Session]:
         session = Session(bind=pg_engine, expire_on_commit=False)
         try:
@@ -364,7 +366,7 @@ def test_source_health_last_error_is_sanitized(api: dict[str, object]) -> None:
             session.close()
 
     try:
-        reporter = HealthReporter(Source.TELEGRAM, session_scope_factory=scope)  # type: ignore[arg-type]
+        reporter = HealthReporter(Source.TELEGRAM, session_scope_factory=scope)
         reporter.record_failure(RuntimeError(f"failed https://user:{token}@example.test/path\n" + "x" * 500))
         response = client.get("/sources/health", headers=_headers(api, "viewer"))
         assert response.status_code == 200
