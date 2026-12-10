@@ -254,7 +254,7 @@ def test_duplicate_event_creates_one_alert(pg_engine: Engine) -> None:
 
         with Session(pg_engine) as session:
             rendered = session.execute(
-                select(AlertDelivery.rendered).where(AlertDelivery.recipient == "team@example.test")
+                select(AlertDelivery.rendered).where(AlertDelivery.alert_id == first.alert_ids[0])
             ).scalar_one()
             assert rendered is not None
             assert rendered["dashboard_url"].endswith(f"/incidents/{payload['incident_id']}")
