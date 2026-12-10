@@ -24,6 +24,7 @@ EXPECTED_TABLES = {
     "audit_log",
     "campaign_members",
     "campaigns",
+    "collector_targets",
     "connector_cursors",
     "custody_log",
     "detections",
@@ -57,6 +58,7 @@ EXPECTED_TABLES = {
     "users",
     "vip_aliases",
     "vip_context_keywords",
+    "vip_domains",
     "vips",
 }
 
@@ -109,6 +111,7 @@ def test_composite_primary_keys() -> None:
         "source_removal_checks": ["incident_id", "stage"],
         "account_vip_scores": ["account_id", "vip_id"],
         "user_vip_scopes": ["user_id", "vip_id"],
+        "vip_domains": ["vip_id", "domain"],
         "account_edges": ["src_account_id", "dst_account_id", "edge_type"],
     }
     for table_name, columns in expected.items():

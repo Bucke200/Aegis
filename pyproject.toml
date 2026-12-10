@@ -48,6 +48,7 @@ aegis-worker = "aegis.pipeline.analysis:main"
 aegis-media-worker = "aegis.pipeline.media:main"
 aegis-capture = "aegis.evidence.capture:main"
 aegis-admin = "aegis.api.admin:main"
+aegis-collector = "aegis.collectors.runner:main"
 aegis-eval = "aegis.eval.__main__:main"
 
 [dependency-groups]

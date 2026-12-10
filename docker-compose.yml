@@ -192,6 +192,40 @@ services:
       minio-init:
         condition: service_completed_successfully
 
+  collector-telegram:
+    <<: *app-base
+    build:
+      context: .
+      target: analysis
+    image: aegis-analysis
+    container_name: aegis_collector_telegram
+    command: ["aegis-collector", "--source", "telegram"]
+    profiles: ["collectors"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  collector-github:
+    <<: *app-base
+    build:
+      context: .
+      target: analysis
+    image: aegis-analysis
+    container_name: aegis_collector_github
+    command: ["aegis-collector", "--source", "github"]
+    profiles: ["collectors"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
   frontend:
     build:
       context: ./frontend

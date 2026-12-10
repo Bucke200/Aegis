@@ -20,6 +20,7 @@ from aegis.common.models.enums import (
     Sensitivity,
     Severity,
     Source,
+    SourceHealthStatus,
     UserRole,
 )
 
@@ -71,6 +72,28 @@ class ContextKeywordRead(BaseModel):
 
     vip_id: uuid.UUID
     keyword: str
+
+
+class DomainCreate(BaseModel):
+    domain: str = Field(min_length=1)
+
+
+class DomainRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    vip_id: uuid.UUID
+    domain: str
+
+
+class SourceHealthRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    source: Source
+    status: SourceHealthStatus
+    last_item_at: datetime | None
+    last_error: str | None
+    consecutive_failures: int
+    checked_at: datetime
 
 
 class OfficialAccountCreate(BaseModel):

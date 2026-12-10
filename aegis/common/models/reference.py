@@ -61,6 +61,13 @@ class VipContextKeyword(Base):
     keyword: Mapped[str] = mapped_column(Text, primary_key=True)
 
 
+class VipDomain(Base):
+    __tablename__ = "vip_domains"
+
+    vip_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vips.id", ondelete="CASCADE"), primary_key=True)
+    domain: Mapped[str] = mapped_column(Text, primary_key=True)
+
+
 class OfficialAccount(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "official_accounts"
     __table_args__ = (

@@ -94,7 +94,18 @@ def test_schema_objects_exist(pg_engine: Engine) -> None:
                 "WHERE table_schema = 'public' AND table_name <> 'alembic_version'"
             )
         ).scalar_one()
-        assert table_count == 43
+        assert table_count == 45
+
+        table_names = {
+            row[0]
+            for row in connection.execute(
+                text(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'public' AND table_name <> 'alembic_version'"
+                )
+            )
+        }
+        assert {"collector_targets", "vip_domains"} <= table_names
 
         index_names = {
             row[0] for row in connection.execute(text("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'"))

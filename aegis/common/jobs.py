@@ -24,4 +24,9 @@ JOBS: tuple[Job, ...] = (
         schedule=Every(HEARTBEAT_INTERVAL_SECONDS),
         target="aegis.common.jobs.heartbeat",
     ),
+    Job(
+        name="collectors.staleness",
+        schedule=Every(300),
+        target="aegis.collectors.staleness.mark_stale_sources",
+    ),
 )

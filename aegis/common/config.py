@@ -101,6 +101,13 @@ class Settings(BaseSettings):
     fetch_extra_blocked_cidrs: str = ""
     vip_config_cache_ttl_seconds: float = 60.0
     evidence_retention_days: int = 365
+    collector_poll_interval_seconds: float = 60.0
+    collector_poll_interval_seconds_telegram: float = 60.0
+    collector_poll_interval_seconds_github: float = 3600.0
+    collector_degraded_failure_threshold: int = 3
+    collector_stale_after_seconds: int = 900
+    collector_stale_after_seconds_telegram: int = 900
+    collector_stale_after_seconds_github: int = 21600
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod
