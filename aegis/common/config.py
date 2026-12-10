@@ -110,6 +110,10 @@ class Settings(BaseSettings):
     collector_stale_after_seconds_github: int = 21600
     dashboard_base_url: str = "http://localhost:5173"
     submission_rate_per_hour: int = 30
+    smtp_starttls: bool = False
+    slack_api_base_url: str = "https://slack.com"
+    alert_default_escalation_minutes: int = 10
+    alert_delivery_max_attempts: int = 6
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod

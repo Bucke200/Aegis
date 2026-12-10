@@ -272,6 +272,15 @@ services:
       retries: 5
     restart: unless-stopped
 
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: aegis_mailpit
+    profiles: ["alerting"]
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    restart: unless-stopped
+
   capture:
     <<: *app-base
     build:

@@ -48,3 +48,23 @@ def test_get_settings_is_cached() -> None:
     get_settings.cache_clear()
     assert get_settings() is get_settings()
     get_settings.cache_clear()
+
+
+def test_alert_delivery_defaults_load() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.smtp_starttls is False
+    assert settings.slack_api_base_url == "https://slack.com"
+    assert settings.alert_default_escalation_minutes == 10
+    assert settings.alert_delivery_max_attempts == 6
+
+
+def test_alert_delivery_environment_override(monkeypatch) -> None:
+    monkeypatch.setenv("AEGIS_SMTP_STARTTLS", "true")
+    monkeypatch.setenv("AEGIS_SLACK_API_BASE_URL", "http://slack-mock.test")
+    monkeypatch.setenv("AEGIS_ALERT_DEFAULT_ESCALATION_MINUTES", "1")
+    monkeypatch.setenv("AEGIS_ALERT_DELIVERY_MAX_ATTEMPTS", "3")
+    settings = Settings(_env_file=None)
+    assert settings.smtp_starttls is True
+    assert settings.slack_api_base_url == "http://slack-mock.test"
+    assert settings.alert_default_escalation_minutes == 1
+    assert settings.alert_delivery_max_attempts == 3
