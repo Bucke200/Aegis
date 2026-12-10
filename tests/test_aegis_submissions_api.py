@@ -1899,6 +1899,56 @@ def test_fetch_that_ends_at_another_public_host_publishes(
 
 
 @DB_REQUIRED
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://ｘ.com/someuser/status/123",
+        "https://ｘ。com/someuser/status/123",
+    ],
+)
+def test_fullwidth_blocked_host_needs_text_without_fetch(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine, url: str
+) -> None:
+    response = client.post("/submissions", json={"url": url}, headers=_auth(context, "analyst"))
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["normalized_url"] == "https://x.com/someuser/status/123"
+    row = _row(pg_engine, uuid.UUID(body["id"]))
+    assert row.status is SubmissionStatus.NEEDS_TEXT
+    assert harness.fetcher.calls == []
+    assert harness.producer.attempts == 0
+
+
+@DB_REQUIRED
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://。/path",
+        "http://./path",
+        "https://example_test.test/articles/one",
+    ],
+)
+def test_host_that_cannot_be_encoded_is_rejected_without_fetch(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine, url: str
+) -> None:
+    response = client.post("/submissions", json={"url": url}, headers=_auth(context, "analyst"))
+    assert response.status_code == 422, response.text
+    assert response.json() == {"detail": "URL is not allowed"}
+    assert harness.fetcher.calls == []
+    assert harness.producer.attempts == 0
+    with Session(pg_engine) as session:
+        rows = list(
+            session.execute(
+                select(Submission)
+                .where(Submission.submitted_by == context["user_ids"]["analyst"])
+                .where(Submission.status == SubmissionStatus.FAILED)
+            ).scalars()
+        )
+        assert len(rows) == 1
+        assert rows[0].error == "URL is not allowed"
+
+
+@DB_REQUIRED
 def test_expire_stuck_job_fails_only_stale_queued_and_fetched(
     context: dict[str, Any], harness: SimpleNamespace, pg_engine
 ) -> None:

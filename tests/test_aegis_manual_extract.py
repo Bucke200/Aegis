@@ -248,6 +248,52 @@ def test_unicode_dot_hosts_share_blocked_and_platform_semantics() -> None:
 
 
 @pytest.mark.parametrize(
+    ("url", "canonical"),
+    [
+        ("https://ｘ.com/articles/one", "https://x.com/articles/one"),
+        ("https://ｘ。com/articles/one", "https://x.com/articles/one"),
+        ("https://x﹒com/articles/one", "https://x.com/articles/one"),
+        ("https://münchen.de/articles/one", "https://xn--mnchen-3ya.de/articles/one"),
+        ("https://ｍünchen.de/articles/one", "https://xn--mnchen-3ya.de/articles/one"),
+    ],
+)
+def test_uts46_hosts_canonicalise(url: str, canonical: str) -> None:
+    assert normalize_url(url) == canonical
+    assert host_of(url) == host_of(canonical)
+    assert canonical_host(host_of(url)) == host_of(canonical)
+
+
+def test_uts46_fullwidth_blocked_host_is_blocked() -> None:
+    assert is_blocked_host(host_of("https://ｘ.com/articles/one"))
+    assert is_blocked_host(host_of("https://ｘ。com/articles/one"))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://。/path",
+        "http://./path",
+        "https://example_test.test/articles/one",
+    ],
+)
+def test_validate_static_rejects_hosts_that_cannot_be_encoded(url: str) -> None:
+    with pytest.raises(ValueError, match="URL is not allowed"):
+        validate_static_url(url, Settings())
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://。/path",
+        "http://./path",
+    ],
+)
+def test_normalize_url_refuses_an_empty_canonical_host(url: str) -> None:
+    with pytest.raises(ValueError, match="invalid URL"):
+        normalize_url(url)
+
+
+@pytest.mark.parametrize(
     "url",
     [
         "https://x%2ecom/someuser/status/123",

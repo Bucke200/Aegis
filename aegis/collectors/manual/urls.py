@@ -11,6 +11,8 @@ from __future__ import annotations
 import ipaddress
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import idna
+
 from aegis.common.config import Settings, get_settings
 from aegis.common.logging import get_logger
 from aegis.common.models.enums import Source, SubmissionKind
@@ -58,19 +60,40 @@ _GITHUB_RESERVED = frozenset(
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _INVALID_URL = "invalid URL"
 _NOT_ALLOWED = "URL is not allowed"
-_UNICODE_DOTS = str.maketrans({0x2024: ".", 0x3002: ".", 0xFF0E: ".", 0xFF61: "."})
+_UNICODE_DOTS = str.maketrans({0x2024: ".", 0x3002: ".", 0xFE52: ".", 0xFF0E: ".", 0xFF61: "."})
 _log = get_logger(__name__)
+
+
+def _idna_encode(host: str) -> str | None:
+    """Return the IDNA form of a host, or None when it cannot be encoded."""
+
+    try:
+        return idna.encode(host, uts46=True).decode("ascii")
+    except (UnicodeError, ValueError):
+        return None
+
+
+def _translated_host(host: str) -> str:
+    """Return the host with its unicode dots replaced, lowercased, and without trailing dots."""
+
+    return host.translate(_UNICODE_DOTS).lower().rstrip(".")
 
 
 def canonical_host(host: str) -> str:
     """Return the one canonical form of a hostname.
 
-    Unicode dot separators (U+2024, U+3002, U+FF0E, U+FF61) become ASCII
-    dots and trailing dots are dropped, so ``x。com`` and ``x.com.``
-    name the same host as ``x.com``.
+    Unicode dot separators (U+2024, U+3002, U+FE52, U+FF0E, U+FF61) become
+    ASCII dots and trailing dots are dropped, so ``x。com`` and ``x.com.``
+    name the same host as ``x.com``. The host is then encoded with
+    UTS 46, so the fullwidth and the other mapped spellings of a host
+    name collapse to the ASCII or the punycode form: ``ｘ.com`` names the
+    same host as ``x.com``. A host that cannot be encoded keeps its
+    translated form, so this helper never raises.
     """
 
-    return host.translate(_UNICODE_DOTS).lower().rstrip(".")
+    translated = _translated_host(host)
+    encoded = _idna_encode(translated)
+    return translated if encoded is None else encoded
 
 
 def normalize_url(url: str) -> str:
@@ -89,6 +112,8 @@ def normalize_url(url: str) -> str:
         raise ValueError(_INVALID_URL)
     scheme = split.scheme.lower()
     host = canonical_host(host)
+    if not host:
+        raise ValueError(_INVALID_URL)
     netloc = f"[{host}]" if ":" in host else host
     if port is not None and port != _DEFAULT_PORTS.get(scheme):
         netloc = f"{netloc}:{port}"
@@ -319,7 +344,7 @@ def validate_static_url(url: str, settings: Settings | None = None) -> None:
         raise ValueError(_NOT_ALLOWED) from exc
     if effective_port not in allowed_ports:
         raise ValueError(_NOT_ALLOWED)
-    lowered = canonical_host(host)
+    lowered = _idna_encode(_translated_host(host))
     if not lowered:
         raise ValueError(_NOT_ALLOWED)
     if lowered == "localhost" or lowered.endswith(".localhost"):
