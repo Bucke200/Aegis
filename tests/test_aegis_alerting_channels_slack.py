@@ -68,7 +68,11 @@ async def test_slack_send_posts_block_kit_with_ack_button() -> None:
     )
     channel = SlackChannel(_settings())
     reference = await channel.send(_delivery(), _rendered())
-    assert reference == {"channel": "C123456", "ts": "1700000000.000100"}
+    assert reference == {
+        "channel": "C123456",
+        "ts": "1700000000.000100",
+        "thread_ts": "1700000000.000100",
+    }
     payload = _payload_of(route)
     assert payload["channel"] == "C123456"
     assert payload["text"] == "[critical] violent_threat threat for Example VIP"
@@ -104,6 +108,97 @@ async def test_slack_update_posts_thread_reply() -> None:
     assert payload["thread_ts"] == "1700000000.000100"
     assert payload["channel"] == "C123456"
     assert payload["text"].startswith("Update:")
+
+
+@respx.mock
+async def test_slack_user_recipient_opens_dm_then_posts() -> None:
+    open_route = respx.post("https://slack.com/api/conversations.open").mock(
+        return_value=Response(200, json={"ok": True, "channel": {"id": "D123456"}})
+    )
+    post_route = respx.post("https://slack.com/api/chat.postMessage").mock(
+        return_value=Response(200, json={"ok": True, "channel": "D123456", "ts": "1700000000.000300"})
+    )
+    channel = SlackChannel(_settings())
+    reference = await channel.send(_delivery("U12345678"), _rendered())
+    assert _payload_of(open_route) == {"users": "U12345678"}
+    assert _payload_of(post_route)["channel"] == "D123456"
+    assert reference == {"channel": "D123456", "ts": "1700000000.000300", "thread_ts": "1700000000.000300"}
+
+
+@respx.mock
+async def test_slack_channel_recipient_bypasses_conversations_open() -> None:
+    open_route = respx.post("https://slack.com/api/conversations.open").mock(
+        return_value=Response(200, json={"ok": True, "channel": {"id": "D999999"}})
+    )
+    post_route = respx.post("https://slack.com/api/chat.postMessage").mock(
+        return_value=Response(200, json={"ok": True, "channel": "C123456", "ts": "1700000000.000400"})
+    )
+    channel = SlackChannel(_settings())
+    await channel.send(_delivery("C123456"), _rendered())
+    assert open_route.call_count == 0
+    assert _payload_of(post_route)["channel"] == "C123456"
+
+
+@respx.mock
+async def test_slack_channel_name_passes_through_without_open() -> None:
+    open_route = respx.post("https://slack.com/api/conversations.open").mock(
+        return_value=Response(200, json={"ok": True, "channel": {"id": "D999999"}})
+    )
+    post_route = respx.post("https://slack.com/api/chat.postMessage").mock(
+        return_value=Response(200, json={"ok": True, "channel": "#alerts", "ts": "1700000000.000500"})
+    )
+    channel = SlackChannel(_settings())
+    await channel.send(_delivery("#alerts"), _rendered())
+    assert open_route.call_count == 0
+    assert _payload_of(post_route)["channel"] == "#alerts"
+
+
+@respx.mock
+async def test_slack_update_prefers_stored_thread_ts_over_ts() -> None:
+    route = respx.post("https://slack.com/api/chat.postMessage").mock(
+        return_value=Response(200, json={"ok": True, "channel": "D123456", "ts": "1700000120.000900"})
+    )
+    channel = SlackChannel(_settings())
+    reference = await channel.send_update(
+        _delivery("U12345678"),
+        _rendered(),
+        previous_external_ref={"channel": "D123456", "ts": "1700000060.000200", "thread_ts": "1700000000.000100"},
+    )
+    payload = _payload_of(route)
+    assert payload["thread_ts"] == "1700000000.000100"
+    assert payload["channel"] == "D123456"
+    assert reference["thread_ts"] == "1700000000.000100"
+    assert reference["ts"] == "1700000120.000900"
+
+
+@respx.mock
+async def test_slack_mrkdwn_escapes_hostile_dynamic_text() -> None:
+    route = respx.post("https://slack.com/api/chat.postMessage").mock(
+        return_value=Response(200, json={"ok": True, "channel": "C123456", "ts": "1700000000.000600"})
+    )
+    rendered = _rendered()
+    rendered["title"] = "Bad <!channel> and <@U123> & <https://evil.example|click>"
+    rendered["explanation"] = "Hostile <!channel> <@U999> text"
+    rendered["snippet"] = "Snippet <https://evil.example|click> & more"
+    rendered["vip_names"] = ["VIP <@U123> & Sons"]
+    rendered["dashboard_url"] = "http://localhost:5173/incidents/example?a=1&b=2"
+    channel = SlackChannel(_settings())
+    await channel.send(_delivery(), rendered)
+    payload = _payload_of(route)
+    blocks_text = json.dumps(payload["blocks"])
+    assert "&lt;!channel&gt;" in blocks_text
+    assert "&lt;@U123&gt;" in blocks_text
+    assert "&lt;https://evil.example|click&gt;" in blocks_text
+    assert "&amp;" in blocks_text
+    assert "<!channel>" not in blocks_text
+    assert "<@" not in blocks_text
+    button_urls = [
+        element.get("url")
+        for block in payload["blocks"]
+        if block.get("type") == "actions"
+        for element in block.get("elements", [])
+    ]
+    assert "http://localhost:5173/incidents/example?a=1&b=2" in button_urls
 
 
 @respx.mock

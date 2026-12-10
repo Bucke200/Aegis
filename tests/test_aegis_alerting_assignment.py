@@ -8,10 +8,14 @@ import uuid
 from datetime import UTC, datetime
 
 import pytest
+import respx
+from httpx import Response
 from sqlalchemy import Engine, delete, func, select
 from sqlalchemy.orm import Session
 
+from aegis.alerting.channels.slack import SlackChannel
 from aegis.alerting.service import process_event
+from aegis.common.config import Settings
 from aegis.common.events import IncidentChange, build_incident_event
 from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import (
@@ -150,7 +154,8 @@ def _assigned_payload(session: Session, incident: Incident, assignee_id: uuid.UU
 
 
 @DB_REQUIRED
-def test_assignment_notice_only_to_assignee_masked_to_assignee_scope(pg_engine: Engine) -> None:
+@respx.mock
+async def test_assignment_notice_only_to_assignee_masked_to_assignee_scope(pg_engine: Engine) -> None:
     fixture = Fixture(pg_engine)
     event_id = f"test-assignment-{uuid.uuid4().hex}"
     fixture.event_ids.append(event_id)
@@ -161,7 +166,7 @@ def test_assignment_notice_only_to_assignee_masked_to_assignee_scope(pg_engine: 
             session.add_all([vip_a, vip_b])
             session.flush()
             fixture.vip_ids.extend([vip_a.id, vip_b.id])
-            assignee = fixture.make_user(session, slack_user_id="U_ASSIGNEE")
+            assignee = fixture.make_user(session, slack_user_id="U0ASSIGNEE")
             other = fixture.make_user(session)
             session.add(UserVipScope(user_id=assignee.id, vip_id=vip_a.id))
             rule = AlertRule(
@@ -212,8 +217,10 @@ def test_assignment_notice_only_to_assignee_masked_to_assignee_scope(pg_engine: 
             )
             assert {(row.channel, row.recipient) for row in deliveries} == {
                 (AlertChannel.EMAIL, assignee_email),
-                (AlertChannel.SLACK, "U_ASSIGNEE"),
+                (AlertChannel.SLACK, "U0ASSIGNEE"),
             }
+            slack_delivery = next(row for row in deliveries if row.channel is AlertChannel.SLACK)
+            session.expunge(slack_delivery)
             assert all(row.kind is not None and row.kind.value == "assignment" for row in deliveries)
             assert other_email not in {row.recipient for row in deliveries}
             assert "rule-team@example.test" not in {row.recipient for row in deliveries}
@@ -232,6 +239,30 @@ def test_assignment_notice_only_to_assignee_masked_to_assignee_scope(pg_engine: 
             )
             assert rule_alerts == 0
             assert assignee_id is not None
+
+        open_route = respx.post("https://slack.com/api/conversations.open").mock(
+            return_value=Response(200, json={"ok": True, "channel": {"id": "D0ASSIGNEE"}})
+        )
+        post_route = respx.post("https://slack.com/api/chat.postMessage").mock(
+            return_value=Response(200, json={"ok": True, "channel": "D0ASSIGNEE", "ts": "1700000000.000700"})
+        )
+        slack_channel = SlackChannel(
+            Settings(
+                _env_file=None,
+                slack_bot_token="xoxb-test-token",
+                slack_webhook_url="",
+                slack_api_base_url="https://slack.com",
+            )
+        )
+        assert slack_delivery.rendered is not None
+        reference = await slack_channel.send(slack_delivery, slack_delivery.rendered)
+        assert json.loads(open_route.calls.last.request.content.decode()) == {"users": "U0ASSIGNEE"}
+        assert json.loads(post_route.calls.last.request.content.decode())["channel"] == "D0ASSIGNEE"
+        assert reference == {
+            "channel": "D0ASSIGNEE",
+            "ts": "1700000000.000700",
+            "thread_ts": "1700000000.000700",
+        }
     finally:
         fixture.cleanup()
 

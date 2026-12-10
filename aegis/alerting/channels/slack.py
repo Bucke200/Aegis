@@ -10,10 +10,13 @@ import httpx
 from aegis.alerting.channels import ChannelError
 from aegis.alerting.channels._common import alert_entries, is_digest, title_for
 from aegis.common.config import Settings
+from aegis.common.logging import get_logger
 from aegis.common.models.ops import AlertDelivery
 
 MAX_DIGEST_ENTRIES = 10
 SECTION_LIMIT = 3000
+
+_log = get_logger("alerting.slack")
 
 
 def _truncate(value: str, limit: int = SECTION_LIMIT) -> str:
@@ -22,8 +25,12 @@ def _truncate(value: str, limit: int = SECTION_LIMIT) -> str:
     return value[: limit - 1] + "…"
 
 
+def _escape_mrkdwn(value: str) -> str:
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _section(text: str) -> dict[str, Any]:
-    return {"type": "section", "text": {"type": "mrkdwn", "text": _truncate(text)}}
+    return {"type": "section", "text": {"type": "mrkdwn", "text": _truncate(_escape_mrkdwn(text))}}
 
 
 def _entry_text(entry: Mapping[str, Any]) -> str:
@@ -167,8 +174,11 @@ class SlackChannel:
         thread_ts = None
         channel = delivery.recipient
         if previous_external_ref is not None:
+            stored_thread_ts = previous_external_ref.get("thread_ts")
             previous_ts = previous_external_ref.get("ts")
-            if isinstance(previous_ts, str) and previous_ts:
+            if isinstance(stored_thread_ts, str) and stored_thread_ts:
+                thread_ts = stored_thread_ts
+            elif isinstance(previous_ts, str) and previous_ts:
                 thread_ts = previous_ts
             previous_channel = previous_external_ref.get("channel")
             if isinstance(previous_channel, str) and previous_channel:
@@ -208,8 +218,10 @@ class SlackChannel:
         if update and not is_digest(rendered):
             text = f"Update: {text}"
         if self._has_bot:
+            target_channel = channel if channel is not None else delivery.recipient
+            resolved_channel = await self._resolve_channel(target_channel)
             payload: dict[str, Any] = {
-                "channel": channel if channel is not None else delivery.recipient,
+                "channel": resolved_channel,
                 "text": text,
                 "blocks": build_blocks(rendered, include_ack=True, update=update),
             }
@@ -219,10 +231,13 @@ class SlackChannel:
             result_channel = data.get("channel")
             result_ts = data.get("ts")
             reference: dict[str, Any] = {
-                "channel": result_channel if isinstance(result_channel, str) else payload["channel"],
+                "channel": result_channel if isinstance(result_channel, str) else resolved_channel,
             }
             if isinstance(result_ts, str):
                 reference["ts"] = result_ts
+                reference["thread_ts"] = thread_ts if thread_ts is not None else result_ts
+            elif thread_ts is not None:
+                reference["thread_ts"] = thread_ts
             return reference
         webhook_url = self.settings.slack_webhook_url
         if webhook_url:
@@ -235,6 +250,22 @@ class SlackChannel:
                 response.raise_for_status()
             return {"webhook": True}
         raise ChannelError("neither slack_bot_token nor slack_webhook_url is configured")
+
+    async def _resolve_channel(self, address: str) -> str:
+        """Resolve a delivery address to a Slack channel or DM id for this send."""
+
+        if address.startswith(("U", "W")):
+            data = await self._api("conversations.open", {"users": address})
+            channel = data.get("channel")
+            if isinstance(channel, dict):
+                channel_id = channel.get("id")
+                if isinstance(channel_id, str) and channel_id:
+                    return channel_id
+            raise ChannelError("slack conversations.open failed: missing channel id")
+        if address.startswith(("D", "C")):
+            return address
+        _log.warning("slack_channel_address_passthrough", channel=address)
+        return address
 
     async def _api(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
         token = self.settings.slack_bot_token.get_secret_value()
