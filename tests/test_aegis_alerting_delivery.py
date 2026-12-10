@@ -1,0 +1,304 @@
+"""Alert delivery loop tests (Postgres)."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from sqlalchemy import Engine, delete
+from sqlalchemy.orm import Session
+
+from aegis.alerting.channels import ChannelError
+from aegis.alerting.delivery import BACKOFF_SECONDS, claim_due_deliveries, deliver_due, process_delivery
+from aegis.common.models.enums import (
+    AlertChannel,
+    AlertDeliveryKind,
+    AlertDeliveryStatus,
+    AlertKind,
+    Severity,
+)
+from aegis.common.models.ops import Alert, AlertDelivery
+
+DB_REQUIRED = pytest.mark.skipif(
+    not os.environ.get("AEGIS_TEST_DATABASE_URL"),
+    reason="AEGIS_TEST_DATABASE_URL is not set",
+)
+
+BASE_TIME = datetime(2026, 12, 11, 10, 0, tzinfo=UTC)
+
+
+class Fixture:
+    def __init__(self, engine: Engine) -> None:
+        self.engine = engine
+        self.alert_ids: list[uuid.UUID] = []
+        self.delivery_ids: list[uuid.UUID] = []
+
+    def cleanup(self) -> None:
+        with Session(self.engine) as session:
+            session.rollback()
+            if self.delivery_ids:
+                session.execute(delete(AlertDelivery).where(AlertDelivery.id.in_(self.delivery_ids)))
+            if self.alert_ids:
+                session.execute(delete(Alert).where(Alert.id.in_(self.alert_ids)))
+            session.commit()
+
+
+def _make_delivery(
+    fixture: Fixture,
+    session: Session,
+    *,
+    channel: AlertChannel = AlertChannel.EMAIL,
+    recipient: str = "team@example.test",
+    kind: AlertDeliveryKind = AlertDeliveryKind.INITIAL,
+    status: AlertDeliveryStatus = AlertDeliveryStatus.PENDING,
+    rendered: dict[str, Any] | None = None,
+    external_ref: dict[str, Any] | None = None,
+) -> AlertDelivery:
+    alert = Alert(
+        incident_ids=[uuid.uuid4()],
+        group_key=f"test-delivery-{uuid.uuid4().hex}",
+        severity=Severity.CRITICAL,
+        kind=AlertKind.IMMEDIATE,
+    )
+    session.add(alert)
+    session.flush()
+    fixture.alert_ids.append(alert.id)
+    delivery = AlertDelivery(
+        alert_id=alert.id,
+        channel=channel,
+        recipient=recipient,
+        kind=kind,
+        status=status,
+        rendered=rendered
+        if rendered is not None
+        else {"title": "[critical] threat", "severity": "critical", "alert_id": str(alert.id)},
+        external_ref=external_ref,
+    )
+    session.add(delivery)
+    session.flush()
+    fixture.delivery_ids.append(delivery.id)
+    return delivery
+
+
+class FakeChannel:
+    def __init__(self, *, fail_times: int = 0) -> None:
+        self.fail_times = fail_times
+        self.send_calls: list[str] = []
+        self.update_calls: list[tuple[str, dict[str, Any] | None]] = []
+
+    async def send(self, delivery: AlertDelivery, rendered: Mapping[str, Any]) -> dict[str, Any]:
+        self.send_calls.append(str(delivery.id))
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise ChannelError("smtp unavailable")
+        return {"message_id": "<fake@example.test>"}
+
+    async def send_update(
+        self,
+        delivery: AlertDelivery,
+        rendered: Mapping[str, Any],
+        previous_external_ref: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self.update_calls.append((str(delivery.id), dict(previous_external_ref) if previous_external_ref else None))
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise ChannelError("smtp unavailable")
+        return {"message_id": "<fake-update@example.test>"}
+
+
+def _load(engine: Engine, delivery_id: uuid.UUID) -> AlertDelivery:
+    with Session(engine) as session:
+        row = session.get(AlertDelivery, delivery_id)
+        assert row is not None
+        session.expunge(row)
+        return row
+
+
+@DB_REQUIRED
+async def test_delivery_success_marks_sent(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            delivery = _make_delivery(fixture, session)
+            session.commit()
+            delivery_id = delivery.id
+        fake = FakeChannel()
+        with Session(pg_engine) as session:
+            claimed = await deliver_due(
+                session,
+                channels={AlertChannel.EMAIL: fake},
+                now=BASE_TIME,
+                max_attempts=6,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session.commit()
+        assert claimed == 1
+        assert len(fake.send_calls) == 1
+        row = _load(pg_engine, delivery_id)
+        assert row.status is AlertDeliveryStatus.SENT
+        assert row.sent_at == BASE_TIME
+        assert row.external_ref == {"message_id": "<fake@example.test>"}
+        assert row.attempts == 0
+        assert row.next_attempt_at is None
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+async def test_delivery_retry_backoff_then_terminal(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            delivery = _make_delivery(fixture, session)
+            session.commit()
+            delivery_id = delivery.id
+
+        fake = FakeChannel(fail_times=10)
+        channels = {AlertChannel.EMAIL: fake}
+
+        async def run_at(moment: datetime) -> int:
+            with Session(pg_engine) as session:
+                count = await deliver_due(
+                    session,
+                    channels=channels,
+                    now=moment,
+                    max_attempts=3,
+                    dashboard_base_url="http://localhost:5173",
+                )
+                session.commit()
+                return count
+
+        assert await run_at(BASE_TIME) == 1
+        row = _load(pg_engine, delivery_id)
+        assert row.attempts == 1
+        assert row.status is AlertDeliveryStatus.PENDING
+        assert row.next_attempt_at == BASE_TIME + timedelta(seconds=BACKOFF_SECONDS[0])
+        assert row.last_error is not None
+        assert "smtp unavailable" in row.last_error
+
+        assert await run_at(BASE_TIME + timedelta(seconds=10)) == 0
+        assert len(fake.send_calls) == 1
+
+        second_due = BASE_TIME + timedelta(seconds=BACKOFF_SECONDS[0])
+        assert await run_at(second_due) == 1
+        row = _load(pg_engine, delivery_id)
+        assert row.attempts == 2
+        assert row.next_attempt_at == second_due + timedelta(seconds=BACKOFF_SECONDS[1])
+
+        third_due = second_due + timedelta(seconds=BACKOFF_SECONDS[1])
+        assert await run_at(third_due) == 1
+        row = _load(pg_engine, delivery_id)
+        assert row.attempts == 3
+        assert row.status is AlertDeliveryStatus.FAILED
+        assert row.next_attempt_at is None
+        assert row.last_error is not None
+        assert "smtp unavailable" in row.last_error
+
+        assert await run_at(third_due + timedelta(hours=1)) == 0
+        assert len(fake.send_calls) == 3
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+async def test_two_claimers_never_double_send(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            delivery = _make_delivery(fixture, session)
+            session.commit()
+            delivery_id = delivery.id
+
+        fake = FakeChannel()
+        channels = {AlertChannel.EMAIL: fake}
+        session_a = Session(pg_engine)
+        session_b = Session(pg_engine)
+        try:
+            claimed_a = claim_due_deliveries(session_a, now=BASE_TIME)
+            assert [claimed.id for claimed in claimed_a] == [delivery_id]
+            claimed_b = claim_due_deliveries(session_b, now=BASE_TIME)
+            assert claimed_b == []
+            await process_delivery(
+                session_a,
+                claimed_a[0],
+                channels=channels,
+                now=BASE_TIME,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session_a.commit()
+            claimed_b_after = claim_due_deliveries(session_b, now=BASE_TIME)
+            assert claimed_b_after == []
+            session_b.rollback()
+        finally:
+            session_a.close()
+            session_b.close()
+        assert len(fake.send_calls) == 1
+        assert _load(pg_engine, delivery_id).status is AlertDeliveryStatus.SENT
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+async def test_update_delivery_uses_previous_reference(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            initial = _make_delivery(
+                fixture,
+                session,
+                kind=AlertDeliveryKind.INITIAL,
+                status=AlertDeliveryStatus.SENT,
+                external_ref={"message_id": "<original@example.test>"},
+            )
+            initial.sent_at = BASE_TIME
+            update = _make_delivery(fixture, session, kind=AlertDeliveryKind.UPDATE)
+            update.alert_id = initial.alert_id
+            session.flush()
+            fixture.delivery_ids.append(update.id)
+            session.commit()
+            update_id = update.id
+            initial_id = initial.id
+
+        fake = FakeChannel()
+        with Session(pg_engine) as session:
+            claimed = await deliver_due(
+                session,
+                channels={AlertChannel.EMAIL: fake},
+                now=BASE_TIME + timedelta(minutes=5),
+                max_attempts=6,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session.commit()
+        assert claimed == 1
+        assert fake.update_calls == [(str(update_id), {"message_id": "<original@example.test>"})]
+        assert fake.send_calls == []
+        assert _load(pg_engine, update_id).status is AlertDeliveryStatus.SENT
+        assert _load(pg_engine, initial_id).status is AlertDeliveryStatus.SENT
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+async def test_undue_pending_delivery_is_not_claimed(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            delivery = _make_delivery(fixture, session)
+            delivery.next_attempt_at = BASE_TIME + timedelta(minutes=5)
+            session.commit()
+        fake = FakeChannel()
+        with Session(pg_engine) as session:
+            claimed = claim_due_deliveries(session, now=BASE_TIME)
+            session.rollback()
+        assert claimed == []
+        assert fake.send_calls == []
+    finally:
+        fixture.cleanup()
+
+
+def test_backoff_schedule_matches_plan() -> None:
+    assert BACKOFF_SECONDS == (30, 60, 120, 240, 480)

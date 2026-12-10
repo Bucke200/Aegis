@@ -2,7 +2,8 @@
 
 Deduplication inserts into ``processed_events`` in the same transaction as
 the alert writes, so an at-least-once redelivery takes effect exactly once.
-Sending deliveries is WP-05; this service only records pending deliveries.
+A second task in the same process runs the delivery loop (D-04), sending the
+recorded pending deliveries and retrying failures with backoff.
 """
 
 from __future__ import annotations
@@ -205,22 +206,29 @@ class AlertingService:
 
 
 async def run_worker() -> None:
-    """Consume ``events.incidents.alerting`` until stopped."""
+    """Consume ``events.incidents.alerting`` and deliver alerts until stopped."""
 
     configure_logging()
     log = get_logger("alerting")
     service = AlertingService()
-    async with broker_channel() as channel:
-        await declare_topology(channel)
-        consumer = QueueConsumer(
-            channel,
-            ALERTING_INCIDENTS_QUEUE,
-            service.handle,
-            pass_message_context=True,
-        )
-        await consumer.start()
-        log.info("alerting_consumer_started")
-        await asyncio.Event().wait()
+    from aegis.alerting.delivery import run_delivery_loop
+
+    delivery_task = asyncio.create_task(run_delivery_loop())
+    try:
+        async with broker_channel() as channel:
+            await declare_topology(channel)
+            consumer = QueueConsumer(
+                channel,
+                ALERTING_INCIDENTS_QUEUE,
+                service.handle,
+                pass_message_context=True,
+            )
+            await consumer.start()
+            log.info("alerting_consumer_started")
+            await asyncio.Event().wait()
+    finally:
+        delivery_task.cancel()
+        await asyncio.gather(delivery_task, return_exceptions=True)
 
 
 def main() -> None:
