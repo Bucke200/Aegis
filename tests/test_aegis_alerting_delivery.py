@@ -9,11 +9,19 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, delete
+from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session
 
+import aegis.alerting.delivery as delivery_module
 from aegis.alerting.channels import ChannelError
-from aegis.alerting.delivery import BACKOFF_SECONDS, claim_due_deliveries, deliver_due, process_delivery
+from aegis.alerting.delivery import (
+    BACKOFF_SECONDS,
+    LEASE_SECONDS,
+    claim_due_batch,
+    claim_due_deliveries,
+    deliver_due,
+    process_delivery,
+)
 from aegis.common.models.enums import (
     AlertChannel,
     AlertDeliveryKind,
@@ -296,6 +304,151 @@ async def test_undue_pending_delivery_is_not_claimed(pg_engine: Engine) -> None:
             session.rollback()
         assert claimed == []
         assert fake.send_calls == []
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+async def test_second_update_still_threads_to_initial_message(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            initial = _make_delivery(
+                fixture,
+                session,
+                channel=AlertChannel.SLACK,
+                kind=AlertDeliveryKind.INITIAL,
+                status=AlertDeliveryStatus.SENT,
+                external_ref={"channel": "D123456", "ts": "T0", "thread_ts": "T0"},
+            )
+            initial.sent_at = BASE_TIME
+            first_update = _make_delivery(
+                fixture,
+                session,
+                channel=AlertChannel.SLACK,
+                kind=AlertDeliveryKind.UPDATE,
+                status=AlertDeliveryStatus.SENT,
+                external_ref={"channel": "D123456", "ts": "T1", "thread_ts": "T0"},
+            )
+            first_update.alert_id = initial.alert_id
+            first_update.sent_at = BASE_TIME + timedelta(minutes=1)
+            second_update = _make_delivery(
+                fixture,
+                session,
+                channel=AlertChannel.SLACK,
+                kind=AlertDeliveryKind.UPDATE,
+            )
+            second_update.alert_id = initial.alert_id
+            session.flush()
+            fixture.delivery_ids.extend([first_update.id, second_update.id])
+            session.commit()
+            second_update_id = second_update.id
+
+        fake = FakeChannel()
+        with Session(pg_engine) as session:
+            claimed = await deliver_due(
+                session,
+                channels={AlertChannel.SLACK: fake},
+                now=BASE_TIME + timedelta(minutes=5),
+                max_attempts=6,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session.commit()
+        assert claimed == 1
+        assert fake.update_calls == [(str(second_update_id), {"channel": "D123456", "ts": "T0", "thread_ts": "T0"})]
+        assert fake.send_calls == []
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_claim_batch_commits_and_releases_locks(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            delivery = _make_delivery(fixture, session)
+            session.commit()
+            delivery_id = delivery.id
+
+        factory = lambda: Session(pg_engine)  # noqa: E731
+        claimed_ids = claim_due_batch(factory, now=BASE_TIME)
+        assert claimed_ids == [delivery_id]
+        row = _load(pg_engine, delivery_id)
+        assert row.status is AlertDeliveryStatus.SENDING
+        assert row.updated_at == BASE_TIME
+
+        other = Session(pg_engine)
+        try:
+            locked = other.execute(
+                select(AlertDelivery).where(AlertDelivery.id == delivery_id).with_for_update(nowait=True)
+            ).scalar_one()
+            assert locked.id == delivery_id
+            other.rollback()
+            assert claim_due_deliveries(other, now=BASE_TIME) == []
+            other.rollback()
+        finally:
+            other.close()
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+async def test_mark_sent_crash_redelivers_after_lease(pg_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            delivery = _make_delivery(fixture, session)
+            session.commit()
+            delivery_id = delivery.id
+
+        def failing_mark_sent(session: Session, row: AlertDelivery, reference: object, *, now: datetime) -> None:
+            raise RuntimeError("mark sent exploded")
+
+        fake = FakeChannel()
+        channels = {AlertChannel.EMAIL: fake}
+        monkeypatch.setattr(delivery_module, "mark_sent", failing_mark_sent)
+        with Session(pg_engine) as session:
+            claimed = await deliver_due(
+                session,
+                channels=channels,
+                now=BASE_TIME,
+                max_attempts=6,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session.commit()
+        assert claimed == 1
+        assert len(fake.send_calls) == 1
+        row = _load(pg_engine, delivery_id)
+        assert row.status is AlertDeliveryStatus.SENDING
+        assert row.attempts == 0
+        monkeypatch.undo()
+
+        with Session(pg_engine) as session:
+            early = await deliver_due(
+                session,
+                channels=channels,
+                now=BASE_TIME + timedelta(seconds=LEASE_SECONDS - 60),
+                max_attempts=6,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session.commit()
+        assert early == 0
+        assert len(fake.send_calls) == 1
+
+        with Session(pg_engine) as session:
+            recovered = await deliver_due(
+                session,
+                channels=channels,
+                now=BASE_TIME + timedelta(seconds=LEASE_SECONDS + 1),
+                max_attempts=6,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session.commit()
+        assert recovered == 1
+        assert len(fake.send_calls) == 2
+        row = _load(pg_engine, delivery_id)
+        assert row.status is AlertDeliveryStatus.SENT
+        assert row.external_ref == {"message_id": "<fake@example.test>"}
     finally:
         fixture.cleanup()
 
