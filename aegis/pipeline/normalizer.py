@@ -212,7 +212,7 @@ class Normalizer:
                 rescore = True
 
         edited = False
-        if item_data.content.text != item.text:
+        if item_data.content.text != item.text and item_data.source is not Source.MANUAL:
             session.add(
                 ItemVersion(
                     item_id=item.id,

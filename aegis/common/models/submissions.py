@@ -40,6 +40,7 @@ class Submission(Base, UUIDPrimaryKeyMixin, UpdatedAtMixin):
             text("created_at DESC"),
         ),
         Index("ix_submissions_item_dedup_key", "item_dedup_key"),
+        Index("ix_submissions_status", "status"),
     )
 
     url: Mapped[str] = mapped_column(Text, nullable=False)

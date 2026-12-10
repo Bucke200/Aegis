@@ -7,11 +7,12 @@ import json
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from aegis.collectors.manual.extract import (
@@ -20,13 +21,14 @@ from aegis.collectors.manual.extract import (
     Fetcher,
     default_item_type_for_url,
     get_extractor_for_url,
+    strip_control_chars,
 )
 from aegis.collectors.manual.urls import dedup_key_for, host_of, is_blocked_host, profile_handle
 from aegis.common.config import Settings, get_settings
 from aegis.common.db import session_scope
 from aegis.common.logging import get_logger
 from aegis.common.messaging import Producer, broker_channel
-from aegis.common.models.collected import Account
+from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import DiscoveredVia, Source, SubmissionKind, SubmissionStatus
 from aegis.common.models.submissions import Submission
 from aegis.common.safe_fetch import BlockedDestinationError, FetchError, SafeFetcher
@@ -39,6 +41,16 @@ BLOCKED_ERROR = "URL is not allowed"
 FETCH_ERROR = "fetch failed"
 PUBLISH_ERROR = "could not publish submission"
 GENERIC_ERROR = "submission failed"
+PROFILE_HANDLE_ERROR = "missing profile handle"
+
+
+class MissingProfileHandleError(ValueError):
+    """Raised when a profile submission has no derivable profile handle."""
+
+
+def _sanitized(value: str | None) -> str | None:
+    return strip_control_chars(value) if value is not None else None
+
 
 _TELEGRAM_HOSTS = frozenset({"t.me", "www.t.me", "telegram.me", "www.telegram.me"})
 
@@ -116,19 +128,14 @@ class ManualSubmissionService:
         snapshot = self._load(submission_id)
         if snapshot is None or snapshot.status is not SubmissionStatus.NEEDS_TEXT:
             return snapshot.status if snapshot is not None else None
+        snapshot = self._clean_snapshot(snapshot)
         text = snapshot.analyst_text.strip() if snapshot.analyst_text else ""
         if not text:
             return SubmissionStatus.NEEDS_TEXT
         if snapshot.kind is SubmissionKind.PROFILE:
-            handle = profile_handle(snapshot.normalized_url)
-            if not handle:
-                return SubmissionStatus.NEEDS_TEXT
-            extraction = Extraction(
-                text=text,
-                bio=text,
-                author_platform_account_id=handle.lstrip("@"),
-                handle=handle,
-            )
+            extraction = self._profile_extraction_from_text(snapshot, text)
+            if extraction is None:
+                raise MissingProfileHandleError(PROFILE_HANDLE_ERROR)
             self._publish_profile(snapshot, extraction, snapshot.extractor or "analyst_text")
             return SubmissionStatus.PUBLISHED
         published = await self._build_and_publish(
@@ -143,16 +150,29 @@ class ManualSubmissionService:
         snapshot = self._load(submission_id)
         if snapshot is None or snapshot.status is not SubmissionStatus.QUEUED:
             return snapshot.status if snapshot is not None else None
+        snapshot = self._clean_snapshot(snapshot)
         analyst_text = snapshot.analyst_text.strip() if snapshot.analyst_text else None
+        if analyst_text:
+            if snapshot.kind is SubmissionKind.PROFILE:
+                profile_extraction = self._profile_extraction_from_text(snapshot, analyst_text)
+                if profile_extraction is None:
+                    self._update(
+                        submission_id,
+                        status=SubmissionStatus.NEEDS_TEXT,
+                        extractor="analyst_text",
+                        error=None,
+                    )
+                    return SubmissionStatus.NEEDS_TEXT
+                self._publish_profile(snapshot, profile_extraction, "analyst_text")
+                return SubmissionStatus.PUBLISHED
+            published = await self._build_and_publish(
+                snapshot,
+                text=analyst_text,
+                extraction=None,
+                extractor_name="analyst_text",
+            )
+            return SubmissionStatus.PUBLISHED if published else SubmissionStatus.FAILED
         if is_blocked_host(host_of(snapshot.normalized_url)):
-            if snapshot.kind is not SubmissionKind.PROFILE and analyst_text:
-                published = await self._build_and_publish(
-                    snapshot,
-                    text=analyst_text,
-                    extraction=None,
-                    extractor_name="analyst_text",
-                )
-                return SubmissionStatus.PUBLISHED if published else SubmissionStatus.FAILED
             self._update(
                 submission_id,
                 status=SubmissionStatus.NEEDS_TEXT,
@@ -164,28 +184,43 @@ class ManualSubmissionService:
         extractor = get_extractor_for_url(snapshot.normalized_url)
         fetcher = self._fetcher if self._fetcher is not None else SafeFetcher(self._settings)
         if snapshot.kind is SubmissionKind.PROFILE:
-            return await self._process_profile(snapshot, extractor, fetcher, analyst_text or "")
+            return await self._process_profile(snapshot, extractor, fetcher)
 
         extraction: Extraction | None = None
-        fetch_failed = False
         try:
             extraction = await extractor.extract(snapshot.normalized_url, snapshot.kind, fetcher)
         except BlockedDestinationError:
-            self._update(submission_id, status=SubmissionStatus.FAILED, error=BLOCKED_ERROR)
-            return SubmissionStatus.FAILED
-        except FetchError:
-            fetch_failed = True
-        if extraction is not None and extraction.http_status is not None and extraction.http_status >= 400:
-            fetch_failed = True
-        if not fetch_failed:
             self._update(
                 submission_id,
-                status=SubmissionStatus.FETCHED,
+                status=SubmissionStatus.FAILED,
                 extractor=extractor.name,
-                error=None,
+                error=BLOCKED_ERROR,
             )
+            return SubmissionStatus.FAILED
+        except FetchError:
+            self._update(
+                submission_id,
+                status=SubmissionStatus.FAILED,
+                extractor=extractor.name,
+                error=FETCH_ERROR,
+            )
+            return SubmissionStatus.FAILED
+        if extraction is not None and extraction.http_status is not None and extraction.http_status >= 400:
+            self._update(
+                submission_id,
+                status=SubmissionStatus.FAILED,
+                extractor=extractor.name,
+                error=FETCH_ERROR,
+            )
+            return SubmissionStatus.FAILED
+        self._update(
+            submission_id,
+            status=SubmissionStatus.FETCHED,
+            extractor=extractor.name,
+            error=None,
+        )
         extracted_text = extraction.text.strip() if extraction is not None and extraction.text else ""
-        text = analyst_text or extracted_text or None
+        text = extracted_text or None
         if text:
             published = await self._build_and_publish(
                 snapshot,
@@ -207,42 +242,45 @@ class ManualSubmissionService:
         snapshot: _Snapshot,
         extractor: Extractor,
         fetcher: Fetcher,
-        analyst_text: str,
     ) -> SubmissionStatus:
-        extraction: Extraction | None = None
-        fetch_failed = False
         try:
             extraction = await extractor.extract(snapshot.normalized_url, snapshot.kind, fetcher)
         except BlockedDestinationError:
-            self._update(snapshot.submission_id, status=SubmissionStatus.FAILED, error=BLOCKED_ERROR)
-            return SubmissionStatus.FAILED
-        except FetchError:
-            fetch_failed = True
-        if extraction is not None and extraction.http_status is not None and extraction.http_status >= 400:
-            fetch_failed = True
-        if not fetch_failed and extraction is not None:
             self._update(
                 snapshot.submission_id,
-                status=SubmissionStatus.FETCHED,
+                status=SubmissionStatus.FAILED,
                 extractor=extractor.name,
-                error=None,
+                error=BLOCKED_ERROR,
             )
+            return SubmissionStatus.FAILED
+        except FetchError:
+            self._update(
+                snapshot.submission_id,
+                status=SubmissionStatus.FAILED,
+                extractor=extractor.name,
+                error=FETCH_ERROR,
+            )
+            return SubmissionStatus.FAILED
+        if extraction is not None and extraction.http_status is not None and extraction.http_status >= 400:
+            self._update(
+                snapshot.submission_id,
+                status=SubmissionStatus.FAILED,
+                extractor=extractor.name,
+                error=FETCH_ERROR,
+            )
+            return SubmissionStatus.FAILED
+        self._update(
+            snapshot.submission_id,
+            status=SubmissionStatus.FETCHED,
+            extractor=extractor.name,
+            error=None,
+        )
+        if extraction is not None:
             handle = (
                 extraction.author_platform_account_id or extraction.handle or profile_handle(snapshot.normalized_url)
             )
             if handle:
                 self._publish_profile(snapshot, extraction, extractor.name)
-                return SubmissionStatus.PUBLISHED
-        if analyst_text:
-            handle = profile_handle(snapshot.normalized_url)
-            if handle:
-                fallback = Extraction(
-                    text=analyst_text,
-                    bio=analyst_text,
-                    author_platform_account_id=handle.lstrip("@"),
-                    handle=handle,
-                )
-                self._publish_profile(snapshot, fallback, extractor.name)
                 return SubmissionStatus.PUBLISHED
         self._update(
             snapshot.submission_id,
@@ -252,6 +290,30 @@ class ManualSubmissionService:
         )
         return SubmissionStatus.NEEDS_TEXT
 
+    def _clean_snapshot(self, snapshot: _Snapshot) -> _Snapshot:
+        analyst_text = _sanitized(snapshot.analyst_text)
+        note = _sanitized(snapshot.note)
+        if analyst_text != snapshot.analyst_text or note != snapshot.note:
+            self._update(snapshot.submission_id, analyst_text=analyst_text, note=note)
+            return replace(snapshot, analyst_text=analyst_text, note=note)
+        return snapshot
+
+    @staticmethod
+    def _profile_extraction_from_text(snapshot: _Snapshot, text: str) -> Extraction | None:
+        handle = profile_handle(snapshot.normalized_url)
+        if not handle:
+            return None
+        return Extraction(
+            text=text,
+            bio=text,
+            author_platform_account_id=handle.lstrip("@"),
+            handle=handle,
+        )
+
+    def _existing_item_exists(self, dedup_key: str) -> bool:
+        with self._session_scope_factory() as session:
+            return session.execute(select(Item.id).where(Item.dedup_key == dedup_key)).first() is not None
+
     async def _build_and_publish(
         self,
         snapshot: _Snapshot,
@@ -260,6 +322,17 @@ class ManualSubmissionService:
         extraction: Extraction | None,
         extractor_name: str,
     ) -> bool:
+        text = strip_control_chars(text)
+        dedup_key = snapshot.item_dedup_key or dedup_key_for(snapshot.normalized_url)
+        if self._existing_item_exists(dedup_key):
+            self._update(
+                snapshot.submission_id,
+                status=SubmissionStatus.PUBLISHED,
+                extractor=extractor_name,
+                error=None,
+                item_dedup_key=dedup_key,
+            )
+            return True
         host = host_of(snapshot.normalized_url)
         platform_id, handle, display_name = self._author_identity(host, snapshot.normalized_url, extraction)
         item_type = (
@@ -278,7 +351,7 @@ class ManualSubmissionService:
             "fetched_at": extraction.fetched_at.isoformat()
             if extraction is not None and extraction.fetched_at is not None
             else None,
-            "note": snapshot.note,
+            "note": _sanitized(snapshot.note),
         }
         item = ItemV1(
             source=Source.MANUAL,
@@ -301,7 +374,6 @@ class ManualSubmissionService:
             raw=raw,
         )
         validated = load_item(json.loads(item.model_dump_json()))
-        dedup_key = snapshot.item_dedup_key or dedup_key_for(snapshot.normalized_url)
         try:
             if self._producer is not None:
                 await self._producer.publish_raw(
@@ -348,13 +420,10 @@ class ManualSubmissionService:
         if host in _TELEGRAM_HOSTS or host in {"github.com", "www.github.com", "gist.github.com"}:
             platform_id = platform_id.lower()
         handle = f"@{platform_id}" if host in _TELEGRAM_HOSTS else raw_handle.lstrip("@")
-        display_name = extraction.display_name
-        bio = extraction.bio or extraction.text
-        with self._session_scope_factory() as session:
-            account = session.execute(
-                select(Account).where(Account.source == Source.MANUAL).where(Account.platform_account_id == platform_id)
-            ).scalar_one_or_none()
-            merged: dict[str, Any] = {
+        display_name = _sanitized(extraction.display_name)
+        bio = _sanitized(extraction.bio or extraction.text)
+        proposed_hash = _profile_hash(
+            {
                 "handle": handle,
                 "display_name": display_name,
                 "bio": bio,
@@ -363,55 +432,82 @@ class ManualSubmissionService:
                 "verified": extraction.verified,
                 "self_labels": [],
             }
-            if account is None:
-                account = Account(
-                    source=Source.MANUAL,
-                    platform_account_id=platform_id,
-                    handle=handle,
-                    display_name=display_name,
-                    bio=bio,
-                    created_at_platform=extraction.posted_at,
-                    followers=extraction.followers,
-                    following=extraction.following,
-                    verified=extraction.verified,
-                    self_labels=[],
-                    discovered_via=DiscoveredVia.MANUAL_PROFILE,
-                    profile_hash=_profile_hash(merged),
-                )
-                session.add(account)
-            else:
-                if display_name is not None:
-                    account.display_name = display_name
-                if bio is not None:
-                    account.bio = bio
-                if extraction.followers is not None:
-                    account.followers = extraction.followers
-                if extraction.following is not None:
-                    account.following = extraction.following
-                if extraction.verified is not None:
-                    account.verified = extraction.verified
-                if extraction.posted_at is not None:
-                    account.created_at_platform = extraction.posted_at
-                account.handle = handle
-                account.discovered_via = DiscoveredVia.MANUAL_PROFILE
-                account.profile_hash = _profile_hash(
-                    {
-                        "handle": account.handle,
-                        "display_name": account.display_name,
-                        "bio": account.bio,
-                        "followers": account.followers,
-                        "following": account.following,
-                        "verified": account.verified,
-                        "self_labels": list(account.self_labels or []),
-                    }
-                )
-            session.flush()
+        )
+        insert_stmt = pg_insert(Account).values(
+            id=uuid.uuid4(),
+            source=Source.MANUAL,
+            platform_account_id=platform_id,
+            handle=handle,
+            display_name=display_name,
+            bio=bio,
+            created_at_platform=extraction.posted_at,
+            followers=extraction.followers,
+            following=extraction.following,
+            verified=extraction.verified,
+            self_labels=[],
+            discovered_via=DiscoveredVia.MANUAL_PROFILE,
+            profile_hash=proposed_hash,
+        )
+        conflict_set: dict[str, Any] = {
+            "handle": func.coalesce(func.nullif(Account.handle, ""), insert_stmt.excluded.handle),
+        }
+        if display_name:
+            conflict_set["display_name"] = insert_stmt.excluded.display_name
+        if bio:
+            conflict_set["bio"] = insert_stmt.excluded.bio
+        if extraction.followers is not None:
+            conflict_set["followers"] = insert_stmt.excluded.followers
+        if extraction.following is not None:
+            conflict_set["following"] = insert_stmt.excluded.following
+        if extraction.verified is not None:
+            conflict_set["verified"] = insert_stmt.excluded.verified
+        if extraction.posted_at is not None:
+            conflict_set["created_at_platform"] = insert_stmt.excluded.created_at_platform
+        stmt = insert_stmt.on_conflict_do_update(
+            index_elements=["source", "platform_account_id"],
+            set_=conflict_set,
+        ).returning(
+            Account.id,
+            Account.handle,
+            Account.display_name,
+            Account.bio,
+            Account.followers,
+            Account.following,
+            Account.verified,
+            Account.self_labels,
+            Account.created_at_platform,
+        )
+        with self._session_scope_factory() as session:
+            (
+                account_id,
+                returned_handle,
+                returned_display_name,
+                returned_bio,
+                returned_followers,
+                returned_following,
+                returned_verified,
+                returned_self_labels,
+                _returned_created_at,
+            ) = session.execute(stmt).one()
+            merged_hash = _profile_hash(
+                {
+                    "handle": returned_handle,
+                    "display_name": returned_display_name,
+                    "bio": returned_bio,
+                    "followers": returned_followers,
+                    "following": returned_following,
+                    "verified": returned_verified,
+                    "self_labels": list(returned_self_labels or []),
+                }
+            )
+            session.execute(update(Account).where(Account.id == account_id).values(profile_hash=merged_hash))
             row = session.get(Submission, snapshot.submission_id)
             if row is not None:
                 row.status = SubmissionStatus.PUBLISHED
                 row.extractor = extractor_name
                 row.error = None
-                row.account_id = account.id
+                row.account_id = account_id
+                row.updated_at = self._clock()
             session.flush()
 
     @staticmethod
@@ -467,4 +563,5 @@ class ManualSubmissionService:
                 return
             for key, value in fields.items():
                 setattr(row, key, value)
+            row.updated_at = self._clock()
             session.flush()

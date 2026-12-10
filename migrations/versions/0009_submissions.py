@@ -80,9 +80,11 @@ def upgrade() -> None:
     )
     op.execute("CREATE INDEX ix_submissions_submitted_by_created_at ON submissions (submitted_by, created_at DESC)")
     op.create_index("ix_submissions_item_dedup_key", "submissions", ["item_dedup_key"])
+    op.create_index("ix_submissions_status", "submissions", ["status"])
 
 
 def downgrade() -> None:
+    op.drop_index("ix_submissions_status", table_name="submissions")
     op.drop_index("ix_submissions_item_dedup_key", table_name="submissions")
     op.drop_index("ix_submissions_submitted_by_created_at", table_name="submissions")
     op.drop_table("submissions")

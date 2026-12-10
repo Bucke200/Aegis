@@ -127,6 +127,39 @@ def test_edit_creates_version_row(db_session) -> None:
 
 
 @DB_REQUIRED
+def test_manual_edit_collision_preserves_first_text_without_version(db_session) -> None:
+    normalizer = Normalizer()
+    payload = _payload()
+    payload["source"] = "manual"
+    payload["dedup_key"] = compute_dedup_key(Source.MANUAL, payload["platform_item_id"])
+    normalizer.normalize(db_session, payload)
+
+    edited = _payload()
+    edited["source"] = "manual"
+    edited["dedup_key"] = compute_dedup_key(Source.MANUAL, edited["platform_item_id"])
+    edited["content"]["text"] = "second manual text must not overwrite the first"
+    edited["engagement"] = {"likes": 1000, "shares": 0, "replies": 0, "views": None}
+    result = normalizer.normalize(db_session, edited)
+
+    assert result.edited is False
+    item = db_session.execute(select(Item).where(Item.dedup_key == result.dedup_key)).scalar_one()
+    assert item.text == payload["content"]["text"]
+    assert item.engagement["likes"] == 1000
+    assert (
+        db_session.execute(
+            select(func.count()).select_from(ItemVersion).where(ItemVersion.item_id == item.id)
+        ).scalar_one()
+        == 0
+    )
+    assert (
+        db_session.execute(
+            select(func.count()).select_from(ItemEngagementSnapshot).where(ItemEngagementSnapshot.item_id == item.id)
+        ).scalar_one()
+        == 1
+    )
+
+
+@DB_REQUIRED
 def test_invalid_payload_is_permanent(db_session) -> None:
     with pytest.raises(PermanentMessageError, match="schema validation failed"):
         Normalizer().normalize(db_session, {"schema_version": "1.0"})

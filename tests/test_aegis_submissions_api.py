@@ -32,10 +32,11 @@ from aegis.collectors.manual.service import ManualSubmissionService
 from aegis.collectors.manual.urls import dedup_key_for
 from aegis.common.config import Settings
 from aegis.common.db import get_session
-from aegis.common.models.collected import Account, Item
+from aegis.common.models.collected import Account, Item, ItemEngagementSnapshot, ItemVersion, ItemVip
 from aegis.common.models.enums import (
     AliasKind,
     DiscoveredVia,
+    MatchSource,
     Source,
     SubmissionKind,
     SubmissionStatus,
@@ -44,7 +45,7 @@ from aegis.common.models.enums import (
 from aegis.common.models.ops import AuditLog, Outbox, User
 from aegis.common.models.reference import VIP, VipAlias
 from aegis.common.models.submissions import Submission
-from aegis.common.safe_fetch import FetchResult, SafeFetcher
+from aegis.common.safe_fetch import FetchError, FetchResult, FetchTooLargeError, SafeFetcher, TooManyRedirectsError
 from aegis.common.schemas import load_item
 from aegis.detectors.mentions import resolve_for_item
 from aegis.pipeline.analysis import finalize_analysis, prepare_analysis
@@ -81,12 +82,15 @@ def _pg_scope(pg_engine: Any) -> Any:
 class FakeFetcher:
     def __init__(self) -> None:
         self.responses: dict[str, FetchResult] = {}
+        self.errors: dict[str, Exception] = {}
         self.calls: list[str] = []
         self.default_status = 404
         self.default_body = b"missing"
 
     async def fetch(self, url: str, *, accept: str | None = None) -> FetchResult:
         self.calls.append(url)
+        if url in self.errors:
+            raise self.errors[url]
         if url in self.responses:
             return self.responses[url]
         return FetchResult(
@@ -376,7 +380,7 @@ def test_needs_text_when_extraction_empty_then_patch_without_refetch(
 
 
 @DB_REQUIRED
-def test_analyst_text_overrides_failed_fetch(
+def test_analyst_text_bypasses_fetch_and_publishes(
     client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
 ) -> None:
     suffix = context["suffix"]
@@ -392,9 +396,52 @@ def test_analyst_text_overrides_failed_fetch(
     submission_id = uuid.UUID(response.json()["id"])
     row = _row(pg_engine, submission_id)
     assert row.status is SubmissionStatus.PUBLISHED
+    assert harness.fetcher.calls == []
     item = load_item(json.loads(harness.producer.messages[0][1]))
     assert item.content.text == "Analyst supplied fictional text"
-    assert item.raw["http_status"] == 500
+    assert item.raw["http_status"] is None
+    assert item.raw["extractor"] == "analyst_text"
+
+
+@DB_REQUIRED
+def test_hard_fetch_http_500_without_analyst_text_fails(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    url = f"https://example.test/articles/hard500-{suffix}"
+    harness.fetcher.responses[url] = _result(url, b"server error", status=500)
+
+    response = client.post("/submissions", json={"url": url}, headers=_auth(context, "analyst"))
+    assert response.status_code == 202, response.text
+    row = _row(pg_engine, uuid.UUID(response.json()["id"]))
+    assert row.status is SubmissionStatus.FAILED
+    assert row.error == "fetch failed"
+    assert harness.producer.messages == []
+
+
+@DB_REQUIRED
+@pytest.mark.parametrize(
+    "error",
+    [
+        FetchError("connect timeout secret-detail"),
+        FetchTooLargeError("response body secret-detail exceeds cap"),
+        TooManyRedirectsError("redirect loop secret-detail"),
+    ],
+)
+def test_hard_fetch_errors_fail_without_needs_text(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine, error: Exception
+) -> None:
+    suffix = context["suffix"]
+    url = f"https://example.test/articles/hard-{suffix}-{type(error).__name__}"
+    harness.fetcher.errors[url] = error
+
+    response = client.post("/submissions", json={"url": url}, headers=_auth(context, "analyst"))
+    assert response.status_code == 202, response.text
+    row = _row(pg_engine, uuid.UUID(response.json()["id"]))
+    assert row.status is SubmissionStatus.FAILED
+    assert row.error == "fetch failed"
+    assert "secret-detail" not in (row.error or "")
+    assert harness.producer.messages == []
 
 
 @DB_REQUIRED
@@ -443,6 +490,100 @@ def test_profile_submission_creates_manual_profile_account_without_item(
     assert again.status_code == 202, again.text
     assert _row(pg_engine, uuid.UUID(again.json()["id"])).account_id == account_id
     assert harness.producer.messages == []
+
+
+@DB_REQUIRED
+def test_profile_upsert_preserves_existing_provenance_and_handle(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    login = f"fictional-canon-{suffix}"
+    platform_id = login.lower()
+    account_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            account = Account(
+                source=Source.MANUAL,
+                platform_account_id=platform_id,
+                handle="Canon",
+                display_name="Old Canon Name",
+                bio="old fictional bio",
+                discovered_via=DiscoveredVia.AUTHORED_ITEM,
+                self_labels=[],
+            )
+            session.add(account)
+            session.flush()
+            account_id = account.id
+            session.commit()
+
+        api_url = f"https://api.github.com/users/{login}"
+        payload = json.loads((FIXTURES / "github-user.json").read_text(encoding="utf-8"))
+        payload["login"] = login
+        harness.fetcher.responses[api_url] = _result(
+            api_url, json.dumps(payload).encode(), content_type="application/json"
+        )
+
+        response = client.post(
+            "/submissions",
+            json={"url": f"https://github.com/{login}"},
+            headers=_auth(context, "analyst"),
+        )
+        assert response.status_code == 202, response.text
+        row = _row(pg_engine, uuid.UUID(response.json()["id"]))
+        assert row.status is SubmissionStatus.PUBLISHED
+        assert row.account_id == account_id
+        with Session(pg_engine) as session:
+            preserved = session.get(Account, account_id)
+            assert preserved is not None
+            assert preserved.discovered_via is DiscoveredVia.AUTHORED_ITEM
+            assert preserved.handle == "Canon"
+            assert preserved.followers == 12
+            assert preserved.bio == "Fictional developer building sample tools."
+    finally:
+        if account_id is not None:
+            with Session(pg_engine) as session:
+                session.execute(delete(Account).where(Account.id == account_id))
+                session.commit()
+
+
+@DB_REQUIRED
+def test_blocked_host_profile_analyst_text_publishes_without_fetch_and_dedupes_account(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    handle = f"fictional-profile-{suffix}"
+    first = client.post(
+        "/submissions",
+        json={"url": f"https://x.com/{handle}", "analyst_text": "Fictional first profile bio"},
+        headers=_auth(context, "analyst"),
+    )
+    assert first.status_code == 202, first.text
+    second = client.post(
+        "/submissions",
+        json={"url": f"https://x.com/{handle}", "analyst_text": "Fictional second profile bio"},
+        headers=_auth(context, "analyst"),
+    )
+    assert second.status_code == 202, second.text
+    assert harness.fetcher.calls == []
+    assert harness.producer.messages == []
+    first_row = _row(pg_engine, uuid.UUID(first.json()["id"]))
+    second_row = _row(pg_engine, uuid.UUID(second.json()["id"]))
+    assert first_row.status is SubmissionStatus.PUBLISHED
+    assert second_row.status is SubmissionStatus.PUBLISHED
+    assert first_row.account_id is not None
+    assert second_row.account_id == first_row.account_id
+    with Session(pg_engine) as session:
+        count = session.execute(
+            select(func.count())
+            .select_from(Account)
+            .where(Account.source == Source.MANUAL)
+            .where(Account.platform_account_id == handle)
+        ).scalar_one()
+        assert count == 1
+        account = session.get(Account, first_row.account_id)
+        assert account is not None
+        assert account.bio == "Fictional second profile bio"
+        assert account.discovered_via is DiscoveredVia.MANUAL_PROFILE
 
 
 @DB_REQUIRED
@@ -587,6 +728,10 @@ def test_rate_limit_at_31st(client: TestClient, context: dict[str, Any], harness
     "url",
     [
         "http://127.0.0.1/admin",
+        "http://127.0.0.1./path",
+        "http://127。0。0。1/path",
+        "http://127．0．0．1/path",
+        "http://127｡0｡0｡1/path",
         "http://10.0.0.5/path",
         "http://[::1]/path",
         "http://169.254.169.254/latest/meta-data/",
@@ -627,27 +772,231 @@ def test_static_ssrf_rejects_record_failed_without_fetch(
 
 
 @DB_REQUIRED
-def test_dedup_resubmit_same_normalized_url(
-    client: TestClient, context: dict[str, Any], harness: SimpleNamespace
-) -> None:
-    suffix = context["suffix"]
-    normalized = f"https://example.test/articles/dup-{suffix}"
-    harness.fetcher.responses[normalized] = _result_for(normalized)
-
-    first = client.post(
+def test_submission_input_bounds(client: TestClient, context: dict[str, Any], harness: SimpleNamespace) -> None:
+    too_long_text = client.post(
         "/submissions",
-        json={"url": f"https://Example.TEST/articles/dup-{suffix}?utm_source=x#frag"},
+        json={"url": "https://example.test/articles/bounds", "analyst_text": "x" * 50_001},
         headers=_auth(context, "analyst"),
     )
-    second = client.post("/submissions", json={"url": normalized}, headers=_auth(context, "analyst"))
-    assert first.status_code == 202, first.text
-    assert second.status_code == 202, second.text
-    assert first.json()["normalized_url"] == normalized
-    assert second.json()["normalized_url"] == normalized
-    assert first.json()["item_dedup_key"] == second.json()["item_dedup_key"]
-    assert len(harness.producer.messages) == 2
-    dedup_keys = {load_item(json.loads(body)).dedup_key for _queue, body, _headers in harness.producer.messages}
-    assert len(dedup_keys) == 1
+    assert too_long_text.status_code == 422
+    too_long_note = client.post(
+        "/submissions",
+        json={"url": "https://example.test/articles/bounds", "note": "n" * 2001},
+        headers=_auth(context, "analyst"),
+    )
+    assert too_long_note.status_code == 422
+    too_long_url = client.post(
+        "/submissions",
+        json={"url": "https://example.test/" + "a" * 2048},
+        headers=_auth(context, "analyst"),
+    )
+    assert too_long_url.status_code == 422
+    assert harness.fetcher.calls == []
+    assert harness.producer.messages == []
+
+
+@DB_REQUIRED
+def test_control_chars_stripped_from_analyst_text_and_note(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    url = f"https://example.test/articles/controls-{suffix}"
+    response = client.post(
+        "/submissions",
+        json={
+            "url": url,
+            "analyst_text": "Fictional\x00 text\x01 with\x85 controls\tkept\nlines",
+            "note": "note\x02 with\x00 controls",
+        },
+        headers=_auth(context, "analyst"),
+    )
+    assert response.status_code == 202, response.text
+    row = _row(pg_engine, uuid.UUID(response.json()["id"]))
+    assert row.status is SubmissionStatus.PUBLISHED
+    assert row.analyst_text is not None
+    assert "\x00" not in row.analyst_text
+    assert row.note is not None
+    assert "\x00" not in row.note
+    assert "\t" in (row.analyst_text or "")
+    assert "\n" in (row.analyst_text or "")
+    item = load_item(json.loads(harness.producer.messages[0][1]))
+    assert "\x00" not in item.content.text
+    assert "\x00" not in str(item.raw["note"])
+
+
+@DB_REQUIRED
+async def test_service_strips_control_chars_from_stored_row(
+    context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    url = f"https://example.test/articles/service-controls-{suffix}"
+    with Session(pg_engine) as session:
+        row = Submission(
+            url=url,
+            normalized_url=url,
+            kind=SubmissionKind.UNKNOWN,
+            submitted_by=context["user_ids"]["analyst"],
+            analyst_text="Direct\x01 fictional\x07 text",
+            note="direct\x02 note",
+            status=SubmissionStatus.QUEUED,
+            item_dedup_key=dedup_key_for(url),
+        )
+        session.add(row)
+        session.commit()
+        submission_id = row.id
+    result = await harness.service.process_submission(submission_id)
+    assert result is SubmissionStatus.PUBLISHED
+    stored = _row(pg_engine, submission_id)
+    assert stored.analyst_text is not None
+    assert "\x01" not in stored.analyst_text
+    assert "\x07" not in stored.analyst_text
+    assert stored.note is not None
+    assert "\x02" not in stored.note
+    item = load_item(json.loads(harness.producer.messages[0][1]))
+    assert "\x01" not in item.content.text
+    assert "\x02" not in str(item.raw["note"])
+
+
+@DB_REQUIRED
+def test_malformed_bracketed_ipv6_is_generic_422_with_failed_row(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    response = client.post("/submissions", json={"url": "http://[::1"}, headers=_auth(context, "analyst"))
+    assert response.status_code == 422, response.text
+    assert response.json() == {"detail": "URL is not allowed"}
+    assert harness.fetcher.calls == []
+    with Session(pg_engine) as session:
+        row = session.execute(
+            select(Submission).where(Submission.submitted_by == context["user_ids"]["analyst"])
+        ).scalar_one()
+        assert row.status is SubmissionStatus.FAILED
+        assert row.error == "URL is not allowed"
+
+
+@DB_REQUIRED
+def test_dedup_resubmit_same_normalized_url(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    host = f"example-{suffix}.test"
+    normalized = f"https://{host}/articles/dup-{suffix}"
+    harness.fetcher.responses[normalized] = _result_for(normalized)
+    item_id: uuid.UUID | None = None
+    try:
+        first = client.post(
+            "/submissions",
+            json={"url": f"https://{host.upper()}/articles/dup-{suffix}?utm_source=x#frag"},
+            headers=_auth(context, "analyst"),
+        )
+        assert first.status_code == 202, first.text
+        with Session(pg_engine) as session:
+            normalized_result = Normalizer().normalize(session, json.loads(harness.producer.messages[0][1]))
+            item_id = uuid.UUID(normalized_result.item_id)
+            session.commit()
+        second = client.post("/submissions", json={"url": normalized}, headers=_auth(context, "analyst"))
+        assert second.status_code == 202, second.text
+        assert first.json()["normalized_url"] == normalized
+        assert second.json()["normalized_url"] == normalized
+        assert first.json()["item_dedup_key"] == second.json()["item_dedup_key"]
+        assert _row(pg_engine, uuid.UUID(second.json()["id"])).status is SubmissionStatus.PUBLISHED
+        assert len(harness.producer.messages) == 1
+        dedup_keys = {load_item(json.loads(body)).dedup_key for _queue, body, _headers in harness.producer.messages}
+        assert len(dedup_keys) == 1
+    finally:
+        if item_id is not None:
+            with Session(pg_engine) as session:
+                session.execute(delete(Item).where(Item.id == item_id))
+                session.execute(delete(Account).where(Account.platform_account_id == f"unknown:{host}"))
+                session.commit()
+
+
+@DB_REQUIRED
+def test_duplicate_manual_submission_first_wins_and_keeps_own_text(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    host = f"example-{suffix}.test"
+    url = f"https://{host}/articles/first-wins-{suffix}"
+    text_a = f"Fictional first submission text {suffix}"
+    text_b = f"Fictional second submission text {suffix}"
+    item_id: uuid.UUID | None = None
+    try:
+        first = client.post(
+            "/submissions",
+            json={"url": url, "vip_id": str(context["vip_a"]), "analyst_text": text_a},
+            headers=_auth(context, "analyst"),
+        )
+        assert first.status_code == 202, first.text
+        first_id = uuid.UUID(first.json()["id"])
+        first_payload = json.loads(harness.producer.messages[0][1])
+        with Session(pg_engine) as session:
+            normalized_result = Normalizer().normalize(session, first_payload)
+            item_id = uuid.UUID(normalized_result.item_id)
+            session.add(
+                ItemVip(
+                    item_id=item_id,
+                    vip_id=context["vip_a"],
+                    match_confidence=1.0,
+                    match_source=MatchSource.HANDLE,
+                )
+            )
+            session.commit()
+
+        second = client.post(
+            "/submissions",
+            json={"url": url, "vip_id": str(context["vip_a"]), "analyst_text": text_b},
+            headers=_auth(context, "analyst"),
+        )
+        assert second.status_code == 202, second.text
+        second_id = uuid.UUID(second.json()["id"])
+        second_row = _row(pg_engine, second_id)
+        assert second_row.status is SubmissionStatus.PUBLISHED
+        assert second_row.analyst_text == text_b
+        assert second_row.item_dedup_key == dedup_key_for(url)
+        assert len(harness.producer.messages) == 1
+
+        with Session(pg_engine) as session:
+            item = session.get(Item, item_id)
+            assert item is not None
+            assert item.text == text_a
+            assert item.raw["submission_id"] == str(first_id)
+            version_count = session.execute(
+                select(func.count()).select_from(ItemVersion).where(ItemVersion.item_id == item_id)
+            ).scalar_one()
+            assert version_count == 0
+
+        race_payload = dict(first_payload)
+        race_payload["content"] = {**first_payload["content"], "text": text_b}
+        race_payload["engagement"] = {"likes": 999, "shares": 0, "replies": 0, "views": None}
+        with Session(pg_engine) as session:
+            race_result = Normalizer().normalize(session, race_payload)
+            assert race_result.edited is False
+            item = session.get(Item, item_id)
+            assert item is not None
+            assert item.text == text_a
+            assert item.engagement["likes"] == 999
+            version_count = session.execute(
+                select(func.count()).select_from(ItemVersion).where(ItemVersion.item_id == item_id)
+            ).scalar_one()
+            assert version_count == 0
+            snapshot_count = session.execute(
+                select(func.count())
+                .select_from(ItemEngagementSnapshot)
+                .where(ItemEngagementSnapshot.item_id == item_id)
+            ).scalar_one()
+            assert snapshot_count == 1
+            session.commit()
+
+        detail = client.get(f"/submissions/{second_id}", headers=_auth(context, "analyst"))
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["submission"]["analyst_text"] == text_b
+        assert detail.json()["item"]["text"] == text_a
+    finally:
+        if item_id is not None:
+            with Session(pg_engine) as session:
+                session.execute(delete(Item).where(Item.id == item_id))
+                session.execute(delete(Account).where(Account.platform_account_id == f"unknown:{host}"))
+                session.commit()
 
 
 @DB_REQUIRED
@@ -713,7 +1062,9 @@ def test_pipeline_turns_manual_threat_into_incident_at_high_priority(
 
 
 @DB_REQUIRED
-def test_expire_stuck_job_fails_only_stale_queued(context: dict[str, Any], harness: SimpleNamespace, pg_engine) -> None:
+def test_expire_stuck_job_fails_only_stale_queued_and_fetched(
+    context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
     suffix = context["suffix"]
     analyst_id = context["user_ids"]["analyst"]
     now = datetime.now(UTC)
@@ -722,6 +1073,8 @@ def test_expire_stuck_job_fails_only_stale_queued(context: dict[str, Any], harne
         for key, status in (
             ("stale", SubmissionStatus.QUEUED),
             ("fresh", SubmissionStatus.QUEUED),
+            ("stale_fetched", SubmissionStatus.FETCHED),
+            ("fresh_fetched", SubmissionStatus.FETCHED),
             ("old_needs_text", SubmissionStatus.NEEDS_TEXT),
         ):
             url = f"https://example.test/expire-{key}-{suffix}"
@@ -740,14 +1093,23 @@ def test_expire_stuck_job_fails_only_stale_queued(context: dict[str, Any], harne
             .where(Submission.id.in_([ids["stale"], ids["old_needs_text"]]))
             .values(created_at=now - timedelta(minutes=11))
         )
+        session.execute(
+            update(Submission)
+            .where(Submission.id == ids["stale_fetched"])
+            .values(updated_at=now - timedelta(minutes=11))
+        )
         session.commit()
 
     expired = expire_stuck(session_scope_factory=harness.pg_scope, now=now)
-    assert expired == 1
+    assert expired == 2
     stale = _row(pg_engine, ids["stale"])
     assert stale.status is SubmissionStatus.FAILED
     assert stale.error == "submission expired before processing"
+    stale_fetched = _row(pg_engine, ids["stale_fetched"])
+    assert stale_fetched.status is SubmissionStatus.FAILED
+    assert stale_fetched.error == "submission expired before processing"
     assert _row(pg_engine, ids["fresh"]).status is SubmissionStatus.QUEUED
+    assert _row(pg_engine, ids["fresh_fetched"]).status is SubmissionStatus.FETCHED
     assert _row(pg_engine, ids["old_needs_text"]).status is SubmissionStatus.NEEDS_TEXT
 
 

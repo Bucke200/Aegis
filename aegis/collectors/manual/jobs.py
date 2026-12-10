@@ -7,7 +7,7 @@ from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
-from sqlalchemy import update
+from sqlalchemy import and_, or_, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -27,7 +27,7 @@ def expire_stuck(
     session_scope_factory: SessionScopeFactory = session_scope,
     now: datetime | None = None,
 ) -> int:
-    """Fail queued submissions older than ten minutes and return the count."""
+    """Fail stale queued and fetched submissions and return the count."""
 
     moment = now if now is not None else datetime.now(UTC)
     cutoff = moment - STUCK_AFTER
@@ -36,8 +36,18 @@ def expire_stuck(
             CursorResult[object],
             session.execute(
                 update(Submission)
-                .where(Submission.status == SubmissionStatus.QUEUED)
-                .where(Submission.created_at < cutoff)
+                .where(
+                    or_(
+                        and_(
+                            Submission.status == SubmissionStatus.QUEUED,
+                            Submission.created_at < cutoff,
+                        ),
+                        and_(
+                            Submission.status == SubmissionStatus.FETCHED,
+                            Submission.updated_at < cutoff,
+                        ),
+                    )
+                )
                 .values(status=SubmissionStatus.FAILED, error=EXPIRED_ERROR)
             ),
         )
