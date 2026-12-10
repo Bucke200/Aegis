@@ -23,10 +23,11 @@ source-removed checks) goes through :class:`SafeFetcher`, which enforces:
   request origin as ``server_hostname`` while the socket goes to the vetted
   address. The lookup inside ``connect_tcp`` is the authoritative one: a name
   that resolves public for the pre-check and private at connect time (DNS
-  rebinding, or the reverse) is rejected before a socket opens, so the check
-  and the connect cannot diverge. When a name resolves to several allowed
-  addresses the first is used; the fetch fails rather than falling back to an
-  address that was not checked.
+  rebinding, or the reverse) is rejected before a socket opens, so in direct
+  mode the check and the connect cannot diverge. When a name resolves to several
+  allowed addresses the first is used; the fetch fails rather than falling back
+  to an address that was not checked. This pinning does not apply in proxy mode
+  (see below).
 * Redirects are followed manually, at most five, and every hop is re-validated
   (scheme, port, userinfo, destination) before a connection is made.
 * The body is streamed and the byte cap (default ``fetch_max_bytes``, 10 MB)
@@ -38,12 +39,18 @@ source-removed checks) goes through :class:`SafeFetcher`, which enforces:
 * An optional ``proxy`` keeps the capture egress proxy (D-08) usable. It is
   operator-only: a proxy argument is refused unless it matches the configured
   ``capture_egress_proxy``, and callers must never pass a user-supplied value.
-  Destination checks still run first; the proxy endpoint itself is trusted, so
-  ``FetchResult.peer_ip`` is the proxy's address in that mode.
+  Destination checks still run first locally, but in proxy mode that check is
+  local only and the proxy performs its own resolution of the target, so the
+  check and the connect can diverge at the proxy. Proxy mode therefore
+  REQUIRES proxy-side D-08 ACL enforcement (the WP-08 Squid egress proxy) that
+  independently blocks the forbidden ranges; without it the fetcher's pinning
+  does not protect the proxied connection. The proxy endpoint itself is
+  trusted, so ``FetchResult.peer_ip`` is the proxy's address in that mode.
 
-The ``allow_cidrs_for_tests`` constructor argument exists only so tests can
-fetch from a local server; it is not reachable from settings, which never
-carry an allow list.
+The ``allow_cidrs_for_tests`` and ``ssl_context_for_tests`` constructor
+arguments exist only so tests can fetch from a local server; they are not
+reachable from settings, which never carry an allow list or a caller-supplied
+SSL context.
 """
 
 from __future__ import annotations
@@ -56,12 +63,16 @@ import ssl
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import anyio
 import httpcore
 import httpx
 
 from aegis.common.config import Settings, get_settings
+from aegis.common.logging import get_logger
+
+_log = get_logger(__name__)
 
 DEFAULT_MAX_REDIRECTS = 5
 
@@ -239,6 +250,13 @@ def _display(url: httpx.URL) -> str:
     return f"{url.scheme}://{url.host}:{_port_of(url)}"
 
 
+def _raw_has_userinfo(raw: str) -> bool:
+    try:
+        return "@" in urlsplit(raw).netloc
+    except ValueError:
+        return False
+
+
 def _parse_ports(value: str) -> frozenset[int]:
     ports: set[int] = set()
     for item in value.split(","):
@@ -289,35 +307,37 @@ class _DestinationPolicy:
 
     def check_port(self, port: int) -> None:
         if port not in self._allowed_ports:
-            raise BlockedDestinationError(f"port {port} is not allowed")
+            raise BlockedDestinationError("port is not allowed")
 
     def check_address(self, address: _IPAddress) -> None:
         for candidate in _unwrap_ipv4_embedded(address):
             if any(candidate in network for network in self._allowed):
                 continue
             if any(candidate in network for network in self._blocked):
-                raise BlockedDestinationError(f"destination {candidate} is in a blocked range")
+                _log.warning("blocked_destination", address=str(candidate))
+                raise BlockedDestinationError("destination is in a blocked range")
 
     async def resolve(self, host: str, port: int) -> list[_IPAddress]:
         numeric = _parse_numeric_host(host)
         if numeric is not None:
             return [numeric]
         if _looks_numeric(host):
-            raise BlockedDestinationError(f"host {host!r} is not a valid numeric address")
+            _log.warning("invalid_numeric_host", host=host)
+            raise BlockedDestinationError("host is not a valid numeric address")
         try:
             raw = await self._resolver(host, port)
         except OSError as exc:
-            raise FetchError(f"could not resolve host {host!r}") from exc
+            raise FetchError("could not resolve host") from exc
         addresses: list[_IPAddress] = []
         for item in raw:
             try:
                 address = ipaddress.ip_address(item)
             except ValueError as exc:
-                raise FetchError(f"resolver returned an invalid address for host {host!r}") from exc
+                raise FetchError("resolver returned an invalid address") from exc
             if address not in addresses:
                 addresses.append(address)
         if not addresses:
-            raise FetchError(f"host {host!r} did not resolve to any address")
+            raise FetchError("host did not resolve to any address")
         return addresses
 
     async def check(self, host: str, port: int) -> list[_IPAddress]:
@@ -427,8 +447,14 @@ class _AsyncResponseStream(httpx.AsyncByteStream):
 class _PinnedTransport(httpx.AsyncBaseTransport):
     """An ``httpx`` transport over a pinned ``httpcore`` connection pool."""
 
-    def __init__(self, backend: _PinnedNetworkBackend, *, proxy: _ProxyEndpoint | None = None) -> None:
-        ssl_context = ssl.create_default_context()
+    def __init__(
+        self,
+        backend: _PinnedNetworkBackend,
+        *,
+        proxy: _ProxyEndpoint | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        ssl_context = ssl.create_default_context() if ssl_context is None else ssl_context
         limits = httpx.Limits()
         pool_options: dict[str, Any] = {
             "ssl_context": ssl_context,
@@ -484,8 +510,10 @@ class SafeFetcher:
         resolver: Resolver | None = None,
         allow_cidrs_for_tests: Iterable[str] = (),
         max_redirects: int = DEFAULT_MAX_REDIRECTS,
+        ssl_context_for_tests: ssl.SSLContext | None = None,
     ) -> None:
         self._settings = settings or get_settings()
+        self._ssl_context_for_tests = ssl_context_for_tests
         self._max_bytes = self._settings.fetch_max_bytes
         self._timeout = self._settings.fetch_timeout_seconds
         self._user_agent = self._settings.fetch_user_agent
@@ -540,7 +568,7 @@ class SafeFetcher:
                         self._policy,
                         trusted_endpoint=None if proxy_endpoint is None else (proxy_endpoint.host, proxy_endpoint.port),
                     )
-                    transport = _PinnedTransport(backend, proxy=proxy_endpoint)
+                    transport = _PinnedTransport(backend, proxy=proxy_endpoint, ssl_context=self._ssl_context_for_tests)
                     async with httpx.AsyncClient(
                         transport=transport,
                         trust_env=False,
@@ -555,10 +583,10 @@ class SafeFetcher:
                             joined = response.url.join(location)
                             await response.aclose()
                             if redirects >= self._max_redirects:
-                                raise TooManyRedirectsError(
-                                    f"more than {self._max_redirects} redirects while fetching {_display(target)}"
-                                )
+                                raise TooManyRedirectsError("too many redirects")
                             redirects += 1
+                            if _raw_has_userinfo(location):
+                                raise BlockedDestinationError("userinfo is not allowed")
                             target = self._validate_target(joined)
                             if previous_status in _METHOD_CHANGING_STATUSES and method not in {"GET", "HEAD"}:
                                 method = "GET"
@@ -574,15 +602,20 @@ class SafeFetcher:
                             peer_ip=backend.peer_ip,
                         )
         except TimeoutError as exc:
-            raise FetchError(f"fetch of {_display(target)} timed out") from exc
+            _log.warning("fetch_timed_out", target=_display(target), error=str(exc))
+            raise FetchError("fetch timed out") from exc
         except FetchError:
             raise
         except httpx.HTTPError as exc:
-            raise FetchError(f"fetch of {_display(target)} failed: {exc}") from exc
+            _log.warning("fetch_failed", target=_display(target), error=str(exc), error_type=type(exc).__name__)
+            raise FetchError("fetch failed") from exc
         except Exception as exc:
-            raise FetchError(f"fetch of {_display(target)} failed: {type(exc).__name__}") from exc
+            _log.warning("fetch_failed", target=_display(target), error=str(exc), error_type=type(exc).__name__)
+            raise FetchError("fetch failed") from exc
 
     def _parse_url(self, url: str) -> httpx.URL:
+        if _raw_has_userinfo(url):
+            raise BlockedDestinationError("userinfo is not allowed")
         try:
             target = httpx.URL(url)
         except httpx.InvalidURL as exc:
@@ -591,9 +624,9 @@ class SafeFetcher:
 
     def _validate_target(self, target: httpx.URL) -> httpx.URL:
         if target.scheme not in _ALLOWED_SCHEMES:
-            raise BlockedDestinationError(f"scheme {target.scheme!r} is not allowed")
-        if target.username or target.password:
-            raise BlockedDestinationError(f"userinfo is not allowed in {_display(target)}")
+            raise BlockedDestinationError("scheme is not allowed")
+        if target.userinfo:
+            raise BlockedDestinationError("userinfo is not allowed")
         if not target.raw_host:
             raise BlockedDestinationError("URL has no host")
         self._policy.check_port(_port_of(target))
