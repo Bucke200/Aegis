@@ -139,6 +139,18 @@ def _result(url: str, body: bytes, *, status: int = 200, content_type: str = "te
     )
 
 
+def _redirected(final_url: str, body: bytes) -> FetchResult:
+    return FetchResult(
+        final_url=final_url,
+        status=200,
+        headers=httpx.Headers({"content-type": "text/html"}),
+        body=body,
+        content_type="text/html",
+        redirects=1,
+        peer_ip="93.184.216.34",
+    )
+
+
 def _cleanup_context(pg_engine: Any, user_ids: list[uuid.UUID], vip_ids: list[uuid.UUID], suffix: str) -> None:
     with Session(pg_engine) as session:
         try:
@@ -1792,6 +1804,66 @@ def test_rate_limit_allows_one_of_two_concurrent_posts(
         headers=_auth(context, "analyst"),
     )
     assert again.status_code == 202, again.text
+
+
+@DB_REQUIRED
+@pytest.mark.parametrize(
+    "final_url",
+    [
+        "https://x.com/someuser/status/123",
+        "https://x。com/someuser/status/123",
+        "https://www.instagram.com/someuser/",
+    ],
+)
+def test_fetch_that_ends_at_a_blocked_host_publishes_nothing(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine, final_url: str
+) -> None:
+    suffix = context["suffix"]
+    url = f"https://shortener-{suffix}.test/abc"
+    harness.fetcher.responses[url] = _redirected(final_url, (FIXTURES / "generic.html").read_bytes())
+
+    response = client.post("/submissions", json={"url": url}, headers=_auth(context, "analyst"))
+    assert response.status_code == 202, response.text
+    submission_id = uuid.UUID(response.json()["id"])
+    row = _row(pg_engine, submission_id)
+    assert row.status is SubmissionStatus.NEEDS_TEXT
+    assert row.error is None
+    assert harness.producer.messages == []
+    assert harness.producer.attempts == 0
+
+    with Session(pg_engine) as session:
+        item_count = session.execute(
+            select(func.count()).select_from(Item).where(Item.platform_item_id == url)
+        ).scalar_one()
+        account_count = session.execute(
+            select(func.count())
+            .select_from(Account)
+            .where(Account.platform_account_id == f"unknown:shortener-{suffix}.test")
+        ).scalar_one()
+    assert item_count == 0
+    assert account_count == 0
+
+
+@DB_REQUIRED
+def test_fetch_that_ends_at_another_public_host_publishes(
+    client: TestClient, context: dict[str, Any], harness: SimpleNamespace, pg_engine
+) -> None:
+    suffix = context["suffix"]
+    host = f"shortener-{suffix}.test"
+    url = f"https://{host}/abc"
+    final_url = f"https://{host}/articles/final-{suffix}"
+    harness.fetcher.responses[url] = _redirected(final_url, (FIXTURES / "generic.html").read_bytes())
+
+    response = client.post("/submissions", json={"url": url}, headers=_auth(context, "analyst"))
+    assert response.status_code == 202, response.text
+    submission_id = uuid.UUID(response.json()["id"])
+    row = _row(pg_engine, submission_id)
+    assert row.status is SubmissionStatus.PUBLISHED
+    assert len(harness.producer.messages) == 1
+    item = load_item(json.loads(harness.producer.messages[0][1]))
+    assert item.url == url
+    assert item.raw["final_url"] == final_url
+    assert "Mira Sen" in item.content.text
 
 
 @DB_REQUIRED

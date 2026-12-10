@@ -58,6 +58,20 @@ def _sanitized(value: str | None) -> str | None:
     return strip_control_chars(value) if value is not None else None
 
 
+def _final_host_blocked(extraction: Extraction | None) -> bool:
+    """Return whether the address the fetch ended at is a blocked host.
+
+    The fetch follows the redirects itself, so the address a submission
+    ends at is only known once the fetch is done. The blocked host list
+    is therefore applied at publication: the fetched content is
+    discarded and never reaches an item or an account.
+    """
+
+    if extraction is None or not extraction.final_url:
+        return False
+    return is_blocked_host(host_of(extraction.final_url))
+
+
 _TELEGRAM_HOSTS = frozenset({"t.me", "www.t.me", "telegram.me", "www.telegram.me"})
 
 
@@ -107,7 +121,17 @@ def _profile_hash(fields: dict[str, Any]) -> str:
 
 
 class ManualSubmissionService:
-    """Fetch, extract, and publish one queued manual submission."""
+    """Fetch, extract, and publish one queued manual submission.
+
+    A host that is blocked by the terms of service is never fetched, and
+    the address a fetch ends at is checked against the same list before
+    anything is published. The fetch follows the redirects itself, so a
+    submission whose address redirects to a blocked host has been fetched
+    by the time that address is known: the check keeps the fetched
+    content out of the item and the account, it cannot keep the request
+    from going out. Stopping that would need a redirect hook in the
+    fetcher, which the fetcher does not have.
+    """
 
     def __init__(
         self,
@@ -242,6 +266,14 @@ class ManualSubmissionService:
                 error=FETCH_ERROR,
             )
             return SubmissionStatus.FAILED
+        if _final_host_blocked(extraction):
+            self._update(
+                submission_id,
+                status=SubmissionStatus.NEEDS_TEXT,
+                extractor=extractor.name,
+                error=None,
+            )
+            return SubmissionStatus.NEEDS_TEXT
         self._update(
             submission_id,
             status=SubmissionStatus.FETCHED,
@@ -298,6 +330,14 @@ class ManualSubmissionService:
                 error=FETCH_ERROR,
             )
             return SubmissionStatus.FAILED
+        if _final_host_blocked(extraction):
+            self._update(
+                snapshot.submission_id,
+                status=SubmissionStatus.NEEDS_TEXT,
+                extractor=extractor.name,
+                error=None,
+            )
+            return SubmissionStatus.NEEDS_TEXT
         self._update(
             snapshot.submission_id,
             status=SubmissionStatus.FETCHED,
