@@ -4,7 +4,10 @@ Validates against schema v1 (invalid items are dead-lettered immediately),
 upserts the account and item, detects language and script, records engagement
 snapshots and text edits, and flags items whose reach grew enough to need a
 re-score. Language and script are detected where the text is written, so a
-duplicate whose text is discarded leaves the stored values alone.
+duplicate whose text is discarded leaves the stored values alone. The insert
+of an account and of an item runs in a savepoint, so a concurrent insert of
+the same key rolls that insert back and the collision rules apply to the row
+that won.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from typing import Any
 
 from pydantic import ValidationError
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from aegis.common.db import session_scope
@@ -143,7 +147,7 @@ class Normalizer:
         ).scalar_one_or_none()
         profile_hash = _profile_hash(item_data)
         if account is None:
-            account = Account(
+            candidate = Account(
                 source=item_data.source,
                 platform_account_id=author.platform_account_id,
                 handle=author.handle,
@@ -157,9 +161,20 @@ class Normalizer:
                 discovered_via=DiscoveredVia.AUTHORED_ITEM,
                 profile_hash=profile_hash,
             )
-            session.add(account)
-            session.flush()
-            return account
+            try:
+                with session.begin_nested():
+                    session.add(candidate)
+                    session.flush()
+            except IntegrityError:
+                account = session.execute(
+                    select(Account)
+                    .where(Account.source == item_data.source)
+                    .where(Account.platform_account_id == author.platform_account_id)
+                ).scalar_one_or_none()
+                if account is None:
+                    raise
+            else:
+                return candidate
 
         if account.profile_hash != profile_hash:
             account.handle = author.handle
@@ -185,7 +200,7 @@ class Normalizer:
         engagement = item_data.engagement.model_dump()
 
         if item is None:
-            item = Item(
+            candidate = Item(
                 dedup_key=dedup_key,
                 source=item_data.source,
                 platform_item_id=item_data.platform_item_id,
@@ -200,9 +215,16 @@ class Normalizer:
                 raw=item_data.raw,
                 schema_version=item_data.schema_version,
             )
-            session.add(item)
-            session.flush()
-            return item, True, False, False
+            try:
+                with session.begin_nested():
+                    session.add(candidate)
+                    session.flush()
+            except IntegrityError:
+                item = session.execute(select(Item).where(Item.dedup_key == dedup_key)).scalar_one_or_none()
+                if item is None:
+                    raise
+            else:
+                return candidate, True, False, False
 
         rescore = False
         if engagement != (item.engagement or {}):

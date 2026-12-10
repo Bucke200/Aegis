@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from typing import Any
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import delete, event, func, select
+from sqlalchemy.orm import Session
 
 from aegis.collectors.synthetic import SyntheticConfig, generate
 from aegis.common.messaging import PermanentMessageError
@@ -19,7 +21,7 @@ from aegis.common.models.collected import (
 )
 from aegis.common.models.enums import Source
 from aegis.common.schemas import compute_dedup_key
-from aegis.pipeline.normalizer import Normalizer
+from aegis.pipeline.normalizer import NormalizedItem, Normalizer
 
 DB_REQUIRED = pytest.mark.skipif(
     not os.environ.get("AEGIS_TEST_DATABASE_URL"),
@@ -40,6 +42,23 @@ def _payload(**overrides: Any) -> dict[str, Any]:
     )[0]
     payload = json.loads(item.model_dump_json())
     payload.update(overrides)
+    return payload
+
+
+def _manual_payload(seed: int) -> dict[str, Any]:
+    item = generate(
+        SyntheticConfig(
+            seed=seed,
+            campaign_accounts=1,
+            impersonators=0,
+            leaks=0,
+            hinglish_threats=0,
+            criticism=0,
+        )
+    )[0]
+    payload = json.loads(item.model_dump_json())
+    payload["source"] = "manual"
+    payload["dedup_key"] = compute_dedup_key(Source.MANUAL, payload["platform_item_id"])
     return payload
 
 
@@ -193,6 +212,86 @@ def test_manual_cross_script_collision_keeps_language_and_script(db_session) -> 
         ).scalar_one()
         == 0
     )
+
+
+def _run_concurrently(
+    pg_engine: Any, payload: dict[str, Any], sync_table: str
+) -> tuple[list[NormalizedItem], list[BaseException]]:
+    barrier = threading.Barrier(2)
+    results: list[NormalizedItem] = []
+    errors: list[BaseException] = []
+
+    def before_cursor_execute(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.strip().upper().startswith(f"INSERT INTO {sync_table.upper()}"):
+            barrier.wait(timeout=30)
+
+    def worker() -> None:
+        session = Session(pg_engine)
+        try:
+            barrier.wait(timeout=30)
+            result = Normalizer().normalize(session, payload)
+            session.commit()
+            results.append(result)
+        except BaseException as error:  # noqa: BLE001
+            session.rollback()
+            errors.append(error)
+        finally:
+            session.close()
+
+    event.listen(pg_engine, "before_cursor_execute", before_cursor_execute)
+    try:
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+    finally:
+        event.remove(pg_engine, "before_cursor_execute", before_cursor_execute)
+    return results, errors
+
+
+@DB_REQUIRED
+def test_concurrent_normalizer_upserts_keep_one_item(pg_engine) -> None:
+    payload = _manual_payload(37)
+    results, errors = _run_concurrently(pg_engine, payload, "accounts")
+
+    assert errors == []
+    assert len(results) == 2
+    assert results[0].item_id == results[1].item_id
+    assert sum(1 for result in results if result.created) == 1
+    with Session(pg_engine) as session:
+        item_count = session.execute(
+            select(func.count()).select_from(Item).where(Item.dedup_key == payload["dedup_key"])
+        ).scalar_one()
+        account_count = session.execute(
+            select(func.count())
+            .select_from(Account)
+            .where(Account.platform_account_id == payload["author"]["platform_account_id"])
+        ).scalar_one()
+    assert item_count == 1
+    assert account_count == 1
+
+
+@DB_REQUIRED
+def test_concurrent_normalizer_upserts_race_on_the_item_insert(pg_engine) -> None:
+    payload = _manual_payload(41)
+    with Session(pg_engine) as session:
+        Normalizer().normalize(session, payload)
+        session.commit()
+        session.execute(delete(Item).where(Item.dedup_key == payload["dedup_key"]))
+        session.commit()
+
+    results, errors = _run_concurrently(pg_engine, payload, "items")
+
+    assert errors == []
+    assert len(results) == 2
+    assert results[0].item_id == results[1].item_id
+    assert sum(1 for result in results if result.created) == 1
+    with Session(pg_engine) as session:
+        item_count = session.execute(
+            select(func.count()).select_from(Item).where(Item.dedup_key == payload["dedup_key"])
+        ).scalar_one()
+    assert item_count == 1
 
 
 @DB_REQUIRED
