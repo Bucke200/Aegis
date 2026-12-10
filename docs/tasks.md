@@ -216,7 +216,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Ensure alerts never include unmasked sensitive values
   - _Requirements: 14.3, 14.4, 14.6_
 
-- [x] 11.2 Build delivery channels and tracking
+- [ ] 11.2 Build delivery channels and tracking
   - Implement SMTP email and a Slack app with an Acknowledge button that calls `POST /alerts/{id}/acknowledge`; track delivery state; retry with backoff; escalate unacknowledged critical alerts to the secondary recipient
   - Done when: a critical incident from replay produces a Slack alert within 2 minutes of `collected_at` (p95 measured under load in task 20.3)
   - _Requirements: 14.1, 14.2, 14.5_
