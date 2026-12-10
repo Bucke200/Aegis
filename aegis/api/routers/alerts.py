@@ -146,8 +146,8 @@ def list_alerts(
         statement = statement.where(
             or_(
                 Alert.vip_id.in_(scopes),
-                Alert.user_id == user.id,
-                (Alert.kind == AlertKind.ASSIGNMENT) & assigned_incident.exists(),
+                Alert.vip_id.is_(None) & (Alert.user_id == user.id),
+                Alert.vip_id.is_(None) & (Alert.kind == AlertKind.ASSIGNMENT) & assigned_incident.exists(),
                 Alert.vip_id.is_(None) & scoped_incident.exists(),
             )
         )
