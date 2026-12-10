@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import uuid
 from collections.abc import Sequence
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from aegis.api.services.users import UserService
 from aegis.common.db import session_scope
@@ -134,7 +136,14 @@ def _run(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     configure_logging()
     args = build_parser().parse_args(argv)
-    return _run(args)
+    try:
+        return _run(args)
+    except LookupError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    except IntegrityError:
+        print("error: operation conflicts with existing data (duplicate target or user)", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

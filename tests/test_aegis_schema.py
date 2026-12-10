@@ -7,17 +7,19 @@ rejected with the expected database error.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
 import uuid
+from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import CheckConstraint, Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
-from aegis.common.models.collected import Account, Item
+from aegis.common.models.collected import Account, CollectorTarget, Item
 from aegis.common.models.enums import (
     CampaignMemberType,
     CustodyAction,
@@ -359,6 +361,22 @@ def test_audit_log_is_insert_only(db_session: Session) -> None:
     with pytest.raises(DBAPIError):
         db_session.execute(text("DELETE FROM audit_log"))
     db_session.rollback()
+
+
+def test_collector_targets_migration_matches_source_enum_and_model() -> None:
+    path = Path(__file__).parent.parent / "migrations" / "versions" / "0007_collector_targets.py"
+    spec = importlib.util.spec_from_file_location("collector_targets_migration", path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert set(module.SOURCE_VALUES) == {source.value for source in Source}
+
+    table = CollectorTarget.__table__
+    check_names = {constraint.name for constraint in table.constraints if isinstance(constraint, CheckConstraint)}
+    assert "ck_collector_targets_source" in check_names
+    index_columns = {(index.name, tuple(column.name for column in index.columns)) for index in table.indexes}
+    assert ("ix_collector_targets_source_enabled", ("source", "enabled")) in index_columns
 
 
 @pytest.mark.parametrize("module", ["aegis.common.models.ops", "aegis.pipeline.analysis"])

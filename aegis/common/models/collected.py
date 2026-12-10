@@ -10,8 +10,10 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
+    Enum,
     ForeignKey,
     Index,
     Integer,
@@ -208,9 +210,27 @@ class SourceHealth(Base):
 
 class CollectorTarget(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "collector_targets"
-    __table_args__ = (UniqueConstraint("source", "target", name="uq_collector_targets_source_target"),)
+    __table_args__ = (
+        CheckConstraint(
+            f"source IN ({', '.join(repr(source.value) for source in Source)})",
+            name="ck_collector_targets_source",
+        ),
+        UniqueConstraint("source", "target", name="uq_collector_targets_source_target"),
+        Index("ix_collector_targets_source_enabled", "source", "enabled"),
+    )
 
-    source: Mapped[Source] = mapped_column(enum_column(Source, name="collector_target_source"), nullable=False)
+    source: Mapped[Source] = mapped_column(
+        Enum(
+            Source,
+            name="collector_target_source",
+            native_enum=False,
+            length=32,
+            create_constraint=False,
+            validate_strings=True,
+            values_callable=lambda cls: [member.value for member in cls],
+        ),
+        nullable=False,
+    )
     target: Mapped[str] = mapped_column(Text, nullable=False)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))

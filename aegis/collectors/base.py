@@ -5,6 +5,20 @@ publisher confirms, and only then commit their cursor, so a crash between
 the two republishes on the next poll and the normalizer absorbs the repeat
 by dedup key. Telethon and GitHub clients are not fetches of untrusted
 URLs, so ``SafeFetcher`` does not apply here.
+
+Circuit-breaker policy: the real awaited dependency call runs inside
+pybreaker's async support (``call_async``), which is built on
+``tornado.gen.coroutine`` — hence the deliberate ``tornado`` dependency in
+the collectors (and dev, for tests) groups. Calls are serialised per
+breaker with an ``asyncio.Lock`` because pybreaker's threading lock does
+not exclude concurrent same-thread asyncio tasks; a queued call re-checks
+the breaker state when it acquires the lock, so half-open admits a single
+trial at a time. Auth and rate-limit errors are excluded from breaker
+failure counting and propagate unchanged. After a breaker's reset timeout
+elapses the adapter transitions it to half-open itself: pybreaker 1.4.1's
+open-state ``call_async`` would otherwise invoke the function
+synchronously through ``before_call`` (leaking an un-awaited coroutine)
+before awaiting a second invocation.
 """
 
 from __future__ import annotations
@@ -12,12 +26,14 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, suppress
-from datetime import UTC, datetime
-from typing import Any, TypeVar
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from typing import Any, TypeVar, cast
 
 import pybreaker
 from sqlalchemy import select
@@ -41,6 +57,34 @@ class CollectorAuthError(Exception):
     """An external dependency rejected the collector's credentials."""
 
 
+class CollectorRateLimitError(Exception):
+    """An external dependency throttled the collector (429/FloodWait)."""
+
+    def __init__(self, message: str = "", *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def sanitize_health_error(error: Exception | str) -> str:
+    """Return the only form of a failure that may be stored in ``source_health``.
+
+    The stored text is ``"<ExceptionClass>: <message>"`` truncated to 200
+    characters, with URLs replaced by ``<url>`` and newlines collapsed, so
+    raw exception text (which can carry URLs and credentials) never reaches
+    the ``/sources/health`` response.
+    """
+
+    message = re.sub(r"https?://\S+", "<url>", str(error))
+    message = re.sub(r"[\r\n]+", " ", message).strip()
+    return f"{type(error).__name__}: {message}"[:200]
+
+
+def _breaker_opened_at(breaker: pybreaker.CircuitBreaker) -> datetime | None:
+    storage: Any = getattr(breaker, "_state_storage", None)
+    opened_at: Any = getattr(storage, "opened_at", None) if storage is not None else None
+    return opened_at if isinstance(opened_at, datetime) else None
+
+
 def poll_interval_for(settings: Settings, source: Source) -> float:
     """Return the per-source poll interval in seconds."""
 
@@ -62,7 +106,13 @@ def stale_after_for(settings: Settings, source: Source) -> int:
 
 
 class TokenBucket:
-    """Token bucket honouring ``Retry-After`` and ``X-RateLimit-Reset``."""
+    """Token bucket honouring ``Retry-After`` and ``X-RateLimit-Reset``.
+
+    ``Retry-After`` may be delay-seconds or an HTTP-date. ``X-RateLimit-Reset``
+    values greater than 1e9 are epoch seconds; smaller values are relative
+    seconds from now. Every individual sleep is capped at ``max_wait``
+    seconds so a far-future reset cannot produce one unbounded sleep.
+    """
 
     def __init__(
         self,
@@ -71,13 +121,17 @@ class TokenBucket:
         *,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        max_wait: float = 3600.0,
     ) -> None:
         if capacity <= 0:
             raise ValueError("capacity must be positive")
         if refill_rate_per_second <= 0:
             raise ValueError("refill_rate_per_second must be positive")
+        if max_wait <= 0:
+            raise ValueError("max_wait must be positive")
         self.capacity = capacity
         self.refill_rate_per_second = refill_rate_per_second
+        self.max_wait = max_wait
         self._clock = clock
         self._sleep = sleep
         self._tokens = float(capacity)
@@ -90,17 +144,30 @@ class TokenBucket:
         lowered = {key.lower(): value for key, value in headers.items()}
         retry_after = lowered.get("retry-after")
         if retry_after is not None:
-            try:
-                seconds = float(retry_after)
-            except ValueError:
-                seconds = None
-            if seconds is not None and seconds >= 0:
-                self._reset_at = self._clock() + seconds
+            reset_at = self._retry_after_reset_at(retry_after.strip())
+            if reset_at is not None:
+                self._reset_at = reset_at
                 return
         reset = lowered.get("x-ratelimit-reset")
         if reset is not None:
             with suppress(ValueError):
-                self._reset_at = float(reset)
+                value = float(reset)
+                self._reset_at = value if value > 1e9 else self._clock() + value
+
+    def _retry_after_reset_at(self, value: str) -> float | None:
+        try:
+            seconds = float(value)
+        except ValueError:
+            seconds = None
+        if seconds is not None:
+            return self._clock() + seconds if seconds >= 0 else None
+        try:
+            moment = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return moment.timestamp()
 
     async def acquire(self) -> None:
         """Wait until one token is available and consume it."""
@@ -109,13 +176,13 @@ class TokenBucket:
             now = self._clock()
             self._refill(now)
             if self._reset_at is not None and now < self._reset_at:
-                await self._sleep(self._reset_at - now)
+                await self._sleep(min(self._reset_at - now, self.max_wait))
                 continue
             self._reset_at = None
             if self._tokens >= 1:
                 self._tokens -= 1
                 return
-            await self._sleep((1 - self._tokens) / self.refill_rate_per_second)
+            await self._sleep(min((1 - self._tokens) / self.refill_rate_per_second, self.max_wait))
 
     def _refill(self, now: float) -> None:
         elapsed = max(now - self._updated_at, 0.0)
@@ -159,7 +226,7 @@ class HealthReporter:
     def record_failure(self, error: Exception | str, *, auth: bool = False) -> SourceHealthStatus:
         """Record one failure, degrading after the configured threshold."""
 
-        message = str(error)
+        message = sanitize_health_error(error)
         now = self._clock()
         with self._session_scope_factory() as session:
             row = self._get_or_create(session, now)
@@ -227,6 +294,7 @@ class CollectorContext:
         )
         self.bucket = token_bucket if token_bucket is not None else TokenBucket(capacity=30, refill_rate_per_second=1.0)
         self._breakers: dict[str, pybreaker.CircuitBreaker] = {}
+        self._breaker_locks: dict[str, asyncio.Lock] = {}
         self._last_item_at: datetime | None = None
         self.targets: list[CollectorTarget] = []
         self.log = get_logger("collectors")
@@ -348,36 +416,33 @@ class CollectorContext:
             existing = pybreaker.CircuitBreaker(
                 fail_max=self.settings.collector_degraded_failure_threshold,
                 reset_timeout=60,
+                exclude=[CollectorAuthError, CollectorRateLimitError],
                 name=name,
             )
             self._breakers[name] = existing
         return existing
 
     async def call_dependency(self, name: str, func: Callable[[], Awaitable[T]]) -> T:
-        """Call one external dependency through its circuit breaker."""
+        """Run the real awaited call inside its circuit breaker.
 
-        breaker = self.breaker(name)
-        if breaker.current_state == "open":
-            raise pybreaker.CircuitBreakerError("circuit breaker is open")
-        try:
-            result = await func()
-        except CollectorAuthError:
-            raise
-        except Exception as error:
-            failure = error
+        Serialised per breaker (see the module docstring): while the
+        breaker is open past its reset timeout this adapter performs the
+        open-to-half-open transition, so exactly one trial call runs and a
+        concurrent second call queues behind it instead of invoking the
+        dependency. While open and within the timeout,
+        ``CircuitBreakerError`` is raised without invoking ``func``.
+        """
 
-            def _raise() -> Any:
-                raise failure
-
-            try:
-                breaker.call(_raise)
-            except pybreaker.CircuitBreakerError:
-                raise
-            except Exception:
-                pass
-            raise
-        else:
-            breaker.call(lambda: None)
+        lock = self._breaker_locks.setdefault(name, asyncio.Lock())
+        async with lock:
+            breaker = self.breaker(name)
+            if breaker.current_state == "open":
+                opened_at = _breaker_opened_at(breaker)
+                if opened_at is not None and datetime.now(UTC) < opened_at + timedelta(seconds=breaker.reset_timeout):
+                    raise pybreaker.CircuitBreakerError("circuit breaker is open")
+                breaker.half_open()
+            call_async: Any = breaker.call_async
+            result: T = cast(T, await call_async(func))
             return result
 
     def note_rate_limit_headers(self, headers: Mapping[str, str]) -> None:
@@ -408,8 +473,8 @@ class Collector(ABC):
             context.health.record_failure(error)
             raise
         else:
-            context.health.record_success(item_at=context.last_item_at)
             context.touch_success()
+            context.health.record_success(item_at=context.last_item_at)
             context.log.info(
                 "collector_poll_succeeded",
                 source=self.source.value,

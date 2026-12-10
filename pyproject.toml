@@ -54,6 +54,7 @@ aegis-eval = "aegis.eval.__main__:main"
 [dependency-groups]
 collectors = [
     "telethon>=1.40,<2",
+    "tornado>=6.4,<7",
 ]
 analysis = [
     "torch>=2.5,<3",
@@ -74,6 +75,7 @@ capture = [
     "playwright>=1.49,<2",
 ]
 dev = [
+    "tornado>=6.4,<7",
     "pytest>=8.3,<10",
     "pytest-asyncio>=0.25,<2",
     "ruff>=0.9,<1",

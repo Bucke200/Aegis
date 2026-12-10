@@ -9,11 +9,12 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from typing import Any
 
 import pybreaker
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
 from sqlalchemy.orm import Session
 
 from aegis.api.admin import main as admin_main
@@ -22,9 +23,11 @@ from aegis.collectors.base import (
     Collector,
     CollectorAuthError,
     CollectorContext,
+    CollectorRateLimitError,
     HealthReporter,
     TokenBucket,
     poll_interval_for,
+    sanitize_health_error,
     stale_after_for,
 )
 from aegis.collectors.runner import COLLECTORS, get_collector, register_collector, run_collector
@@ -204,6 +207,69 @@ async def test_publish_confirms_before_cursor_commit() -> None:
     assert context.last_item_at == item.collected_at
 
 
+async def test_pending_publish_blocks_cursor_save() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class GatedProducer(FakeProducer):
+        async def publish_raw(
+            self,
+            queue_name: str,
+            body: bytes,
+            *,
+            headers: dict[str, Any] | None = None,
+            priority: int | None = None,
+            expiration_seconds: int | None = None,
+        ) -> None:
+            entered.set()
+            await release.wait()
+            await super().publish_raw(queue_name, body, headers=headers)
+
+    producer = GatedProducer()
+    context = _context(store, producer=producer)
+    saves: list[str] = []
+    original_save = context.save_cursor
+
+    def spy_save(state: dict[str, Any], *, target: str | None = None) -> None:
+        saves.append(state.get("target", "saved"))
+        original_save(state, target=target)
+
+    context.save_cursor = spy_save  # type: ignore[method-assign]
+    task = asyncio.create_task(context.publish_and_save(_item(), {"last_id": 1}, target="chan-a"))
+    await entered.wait()
+    assert saves == []
+    assert context.load_cursor("chan-a") == {}
+    release.set()
+    await task
+    assert saves == ["saved"]
+    assert context.load_cursor("chan-a") == {"last_id": 1}
+
+
+async def test_validation_failure_never_publishes_or_saves() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    context = _context(store, producer=producer)
+    with pytest.raises(ValueError, match="cannot publish"):
+        await context.publish_and_save(_item(source=Source.GITHUB), {"last_id": 1}, target="chan-a")
+    assert producer.messages == []
+    assert ("connector_cursors", "telegram") not in store
+
+
+async def test_publish_failure_does_not_save_cursor() -> None:
+    store: dict[tuple[str, str], Any] = {}
+
+    class RaisingProducer:
+        async def publish_raw(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("broker down")
+
+    context = _context(store, producer=RaisingProducer())
+    with pytest.raises(RuntimeError, match="broker down"):
+        await context.publish_and_save(_item(), {"last_id": 1}, target="chan-a")
+    assert ("connector_cursors", "telegram") not in store
+    assert context.load_cursor("chan-a") == {}
+
+
 async def test_publish_rejects_wrong_source_before_publishing() -> None:
     store: dict[tuple[str, str], Any] = {}
     producer = FakeProducer()
@@ -230,7 +296,7 @@ def test_health_transitions() -> None:
     reporter.record_failure("boom")
     assert row.status is SourceHealthStatus.HEALTHY
     assert row.consecutive_failures == 1
-    assert row.last_error == "boom"
+    assert row.last_error == "str: boom"
 
     assert reporter.record_failure("boom again") is SourceHealthStatus.DEGRADED
     assert reporter.record_auth_failure("bad token") is SourceHealthStatus.AUTH_FAILED
@@ -254,7 +320,7 @@ async def test_token_bucket_waits_for_reset_header() -> None:
         now[0] += seconds
 
     bucket = TokenBucket(1, 1.0, clock=lambda: now[0], sleep=fake_sleep)
-    bucket.update_from_headers({"X-RateLimit-Reset": "1010"})
+    bucket.update_from_headers({"X-RateLimit-Reset": "10"})
     await bucket.acquire()
     assert sleeps == [10.0]
     assert now[0] == 1010.0
@@ -275,6 +341,161 @@ async def test_token_bucket_waits_for_retry_after() -> None:
     bucket.update_from_headers({"retry-after": "30"})
     await bucket.acquire()
     assert sleeps == [30.0]
+
+
+def test_health_error_sanitized_at_write() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    reporter = HealthReporter(Source.TELEGRAM, session_scope_factory=_fake_scope(store))
+    token = "TOKEN123"
+    error = RuntimeError(f"failed https://user:{token}@example.test/path\nsecond line " + "x" * 500)
+    reporter.record_failure(error)
+    stored = store[("source_health", "telegram")].last_error
+    assert stored.startswith("RuntimeError: ")
+    assert len(stored) <= 200
+    assert "<url>" in stored
+    assert "https://" not in stored
+    assert token not in stored
+    assert "\n" not in stored
+    assert sanitize_health_error("boom") == "str: boom"
+
+
+async def test_token_bucket_epoch_reset_is_absolute() -> None:
+    now = [1_800_000_000.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep)
+    bucket.update_from_headers({"X-RateLimit-Reset": str(now[0] + 30)})
+    await bucket.acquire()
+    assert sleeps == [30.0]
+
+
+async def test_token_bucket_retry_after_http_date() -> None:
+    now = [1_800_000_000.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep)
+    reset = datetime.fromtimestamp(now[0] + 45, tz=UTC)
+    bucket.update_from_headers({"Retry-After": format_datetime(reset, usegmt=True)})
+    await bucket.acquire()
+    assert sleeps == [45.0]
+
+
+async def test_token_bucket_sleep_capped_at_max_wait() -> None:
+    now = [1000.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep, max_wait=60.0)
+    bucket.update_from_headers({"retry-after": "5000"})
+    await bucket.acquire()
+    assert sleeps
+    assert max(sleeps) <= 60.0
+    assert now[0] >= 6000.0
+
+
+async def test_breaker_rate_limit_errors_do_not_open_and_propagate() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    context = _context(store, threshold=2)
+    calls = 0
+
+    async def throttled() -> None:
+        nonlocal calls
+        calls += 1
+        raise CollectorRateLimitError("slow down", retry_after=3.0)
+
+    for _ in range(4):
+        with pytest.raises(CollectorRateLimitError) as excinfo:
+            await context.call_dependency("fake-dep", throttled)
+        assert excinfo.value.retry_after == 3.0
+    assert calls == 4
+    assert context.breaker("fake-dep").current_state == "closed"
+
+
+async def test_breaker_auth_errors_do_not_open() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    context = _context(store, threshold=2)
+    calls = 0
+
+    async def unauthenticated() -> None:
+        nonlocal calls
+        calls += 1
+        raise CollectorAuthError("bad credentials")
+
+    for _ in range(4):
+        with pytest.raises(CollectorAuthError):
+            await context.call_dependency("fake-dep", unauthenticated)
+    assert calls == 4
+    assert context.breaker("fake-dep").current_state == "closed"
+
+
+async def _open_breaker(context: CollectorContext, name: str, calls: list[int]) -> None:
+    async def failing() -> None:
+        calls.append(1)
+        raise RuntimeError("dependency down")
+
+    with pytest.raises(RuntimeError):
+        await context.call_dependency(name, failing)
+    with pytest.raises(pybreaker.CircuitBreakerError):
+        await context.call_dependency(name, failing)
+    context.breaker(name)._state_storage.opened_at = datetime.now(UTC) - timedelta(seconds=120)
+
+
+async def test_breaker_half_open_single_trial_recovers_to_closed() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    context = _context(store, threshold=2)
+    calls: list[int] = []
+    await _open_breaker(context, "fake-dep", calls)
+    assert context.breaker("fake-dep").current_state == "open"
+    assert len(calls) == 2
+
+    async def recovering() -> str:
+        calls.append(1)
+        return "ok"
+
+    assert await context.call_dependency("fake-dep", recovering) == "ok"
+    assert len(calls) == 3
+    assert context.breaker("fake-dep").current_state == "closed"
+
+
+async def test_breaker_half_open_concurrent_call_queues_behind_trial() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    context = _context(store, threshold=2)
+    calls: list[int] = []
+    await _open_breaker(context, "fake-dep", calls)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    bodies = 0
+
+    async def trial() -> str:
+        nonlocal bodies
+        bodies += 1
+        entered.set()
+        await release.wait()
+        return "ok"
+
+    first = asyncio.create_task(context.call_dependency("fake-dep", trial))
+    await entered.wait()
+    second = asyncio.create_task(context.call_dependency("fake-dep", trial))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not second.done()
+    assert bodies == 1
+    release.set()
+    assert await first == "ok"
+    assert await second == "ok"
+    assert bodies == 2
+    assert context.breaker("fake-dep").current_state == "closed"
 
 
 async def test_breaker_opens_and_health_shows_degraded() -> None:
@@ -326,6 +547,7 @@ async def test_run_once_success_and_auth_failure_health() -> None:
     assert row.status is SourceHealthStatus.HEALTHY
     assert row.last_item_at == item.collected_at
     assert store[("connector_cursors", "telegram")].last_success_at is not None
+    last_success_at = store[("connector_cursors", "telegram")].last_success_at
 
     class AuthCollector(Collector):
         source = Source.TELEGRAM
@@ -336,6 +558,7 @@ async def test_run_once_success_and_auth_failure_health() -> None:
     with pytest.raises(CollectorAuthError):
         await AuthCollector().run_once(context)
     assert row.status is SourceHealthStatus.AUTH_FAILED
+    assert store[("connector_cursors", "telegram")].last_success_at is last_success_at
 
 
 def test_runner_registry_and_unregistered_source() -> None:
@@ -348,9 +571,30 @@ def test_runner_main_unregistered_exits_with_clear_error(capsys: pytest.CaptureF
     assert "no collector registered for source 'telegram'" in capsys.readouterr().err
 
 
+async def test_runner_skips_poll_when_no_enabled_targets() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    context = _context(store)
+    polls = 0
+
+    class CountingCollector(Collector):
+        source = Source.TELEGRAM
+
+        async def poll(self, ctx: CollectorContext) -> int:
+            nonlocal polls
+            polls += 1
+            return 0
+
+    assert await run_collector(CountingCollector(), context, interval_seconds=0, max_polls=2) == 0
+    assert polls == 0
+    assert store == {}
+
+
 async def test_runner_auth_failure_stops_polling() -> None:
     store: dict[tuple[str, str], Any] = {}
     context = _context(store)
+    context.enabled_targets = lambda: [  # type: ignore[method-assign]
+        CollectorTarget(source=Source.TELEGRAM, target="chan-a", kind="channel", enabled=True)
+    ]
     polls = 0
 
     class AuthCollector(Collector):
@@ -514,6 +758,114 @@ def test_staleness_job_marks_aged_and_preserves_auth_failed(pg_engine) -> None:
         _cleanup_sources(pg_engine, [Source.GITHUB, Source.DISCORD, Source.X])
 
 
+def _seed_cursor_and_health(
+    pg_engine: Any,
+    source: Source,
+    *,
+    status: SourceHealthStatus,
+    checked_at: datetime,
+    last_success_at: datetime,
+    window: int = 60,
+) -> None:
+    with Session(pg_engine) as session:
+        cursor = session.get(ConnectorCursor, source)
+        if cursor is None:
+            session.add(
+                ConnectorCursor(
+                    source=source,
+                    cursor={},
+                    last_success_at=last_success_at,
+                    stale_after_seconds=window,
+                )
+            )
+        else:
+            cursor.last_success_at = last_success_at
+            cursor.stale_after_seconds = window
+        health = session.get(SourceHealth, source)
+        if health is None:
+            session.add(SourceHealth(source=source, status=status, consecutive_failures=1, checked_at=checked_at))
+        else:
+            health.status = status
+            health.checked_at = checked_at
+        session.commit()
+
+
+@DB_REQUIRED
+def test_staleness_preserves_auth_failed_with_newer_checked_at(pg_engine) -> None:
+    now = datetime.now(UTC)
+    try:
+        _seed_cursor_and_health(
+            pg_engine,
+            Source.GITHUB,
+            status=SourceHealthStatus.AUTH_FAILED,
+            checked_at=now,
+            last_success_at=now - timedelta(hours=2),
+        )
+        assert mark_stale_sources(session_scope_factory=_pg_scope(pg_engine), settings=Settings(), now=now) == 0
+        with Session(pg_engine) as session:
+            assert session.get(SourceHealth, Source.GITHUB).status is SourceHealthStatus.AUTH_FAILED  # type: ignore[union-attr]
+    finally:
+        _cleanup_sources(pg_engine, [Source.GITHUB])
+
+
+@DB_REQUIRED
+def test_staleness_skips_fresh_cursor_with_old_health(pg_engine) -> None:
+    now = datetime.now(UTC)
+    try:
+        _seed_cursor_and_health(
+            pg_engine,
+            Source.GITHUB,
+            status=SourceHealthStatus.DEGRADED,
+            checked_at=now - timedelta(hours=3),
+            last_success_at=now,
+        )
+        assert mark_stale_sources(session_scope_factory=_pg_scope(pg_engine), settings=Settings(), now=now) == 0
+        with Session(pg_engine) as session:
+            assert session.get(SourceHealth, Source.GITHUB).status is SourceHealthStatus.DEGRADED  # type: ignore[union-attr]
+    finally:
+        _cleanup_sources(pg_engine, [Source.GITHUB])
+
+
+@DB_REQUIRED
+def test_staleness_conditional_update_loses_race_to_concurrent_auth_failure(pg_engine) -> None:
+    now = datetime.now(UTC)
+    try:
+        _seed_cursor_and_health(
+            pg_engine,
+            Source.GITHUB,
+            status=SourceHealthStatus.DEGRADED,
+            checked_at=now - timedelta(hours=2),
+            last_success_at=now - timedelta(hours=2),
+        )
+        fired = False
+
+        def before_cursor_execute(
+            conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: Any
+        ) -> None:
+            nonlocal fired
+            if fired or not statement.lstrip().upper().startswith("UPDATE SOURCE_HEALTH"):
+                return
+            fired = True
+            with Session(pg_engine) as session:
+                row = session.get(SourceHealth, Source.GITHUB)
+                assert row is not None
+                row.status = SourceHealthStatus.AUTH_FAILED
+                row.checked_at = now
+                session.commit()
+
+        event.listen(pg_engine, "before_cursor_execute", before_cursor_execute)
+        try:
+            marked = mark_stale_sources(session_scope_factory=_pg_scope(pg_engine), settings=Settings(), now=now)
+        finally:
+            event.remove(pg_engine, "before_cursor_execute", before_cursor_execute)
+        assert fired
+        assert marked == 0
+        with Session(pg_engine) as session:
+            assert session.get(SourceHealth, Source.GITHUB).status is SourceHealthStatus.AUTH_FAILED  # type: ignore[union-attr]
+    finally:
+        _cleanup_sources(pg_engine, [Source.GITHUB])
+
+
 @DB_REQUIRED
 def test_targets_cli_round_trip_db(pg_engine, capsys: pytest.CaptureFixture[str]) -> None:
     suffix = uuid.uuid4().hex[:8]
@@ -555,6 +907,58 @@ def test_targets_cli_round_trip_db(pg_engine, capsys: pytest.CaptureFixture[str]
             row = session.execute(select(CollectorTarget).where(CollectorTarget.target == target_name)).scalar_one()
             assert row.enabled is False
             assert row.added_by == user_id
+    finally:
+        with Session(pg_engine) as session:
+            session.execute(delete(CollectorTarget).where(CollectorTarget.target == target_name))
+            if user_id is not None:
+                session.execute(delete(User).where(User.email == email))
+            session.commit()
+
+
+@DB_REQUIRED
+def test_targets_cli_errors_are_clean(pg_engine, capsys: pytest.CaptureFixture[str]) -> None:
+    suffix = uuid.uuid4().hex[:8]
+    email = f"targets-cli-{suffix}@example.test"
+    target_name = f"chan-{suffix}"
+    user_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            user = UserService(session).create_user(email=email, password="targets-pass", role=UserRole.ADMIN)
+            session.commit()
+            user_id = user.id
+
+        add = [
+            "targets",
+            "add",
+            "--source",
+            "telegram",
+            "--target",
+            target_name,
+            "--kind",
+            "channel",
+            "--added-by",
+            email,
+        ]
+        assert admin_main(add) == 0
+        capsys.readouterr()
+
+        assert admin_main(add) == 2
+        err = capsys.readouterr().err
+        assert "error:" in err
+        assert "already exists" not in err or "conflicts" in err
+        assert "Traceback" not in err
+
+        missing_user_add = [*add[:-1], f"missing-{suffix}@example.test"]
+        assert admin_main(missing_user_add) == 2
+        err = capsys.readouterr().err
+        assert "error:" in err
+        assert "Traceback" not in err
+
+        assert admin_main(["targets", "disable", "--source", "telegram", "--target", f"missing-{suffix}"]) == 2
+        err = capsys.readouterr().err
+        assert "error:" in err
+        assert "not found" in err
+        assert "Traceback" not in err
     finally:
         with Session(pg_engine) as session:
             session.execute(delete(CollectorTarget).where(CollectorTarget.target == target_name))

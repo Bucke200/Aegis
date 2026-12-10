@@ -8,12 +8,15 @@ from collections.abc import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from aegis.api.main import app
+from aegis.api.schemas import DomainCreate, canonical_domain
 from aegis.api.security import create_access_token
 from aegis.api.services.users import UserService
+from aegis.collectors.base import HealthReporter
 from aegis.common.db import get_session
 from aegis.common.models.collected import SourceHealth
 from aegis.common.models.enums import Source, SourceHealthStatus, UserRole
@@ -84,6 +87,46 @@ def api(pg_engine) -> Iterator[dict[str, object]]:
                 if user_row is not None:
                     session.delete(user_row)
             session.commit()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("example.com.", "example.com"),
+        ("EXAMPLE.COM", "example.com"),
+        ("münchen.de", "xn--mnchen-3ya.de"),
+        ("xn--mnchen-3ya.de", "xn--mnchen-3ya.de"),
+        ("  Official.Example.Test  ", "official.example.test"),
+    ],
+)
+def test_domain_canonicalisation(raw: str, expected: str) -> None:
+    assert canonical_domain(raw) == expected
+    assert DomainCreate(domain=raw).domain == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "   ",
+        "https://example.com/x",
+        "exa mple.com",
+        "a..b",
+        "-bad.com",
+        "bad-.com",
+        "example.com:8080",
+        "bad_domain.example.com",
+        "user@example.com",
+        "example.com/path",
+        "example.com?x=1",
+        "example.com#frag",
+        "a" * 64 + ".com",
+    ],
+)
+def test_domain_canonicalisation_rejects_invalid(raw: str) -> None:
+    with pytest.raises(ValueError, match="domain"):
+        canonical_domain(raw)
+    with pytest.raises(ValidationError):
+        DomainCreate(domain=raw)
 
 
 def _headers(api: dict[str, object], role: str) -> dict[str, str]:
@@ -220,3 +263,94 @@ def test_vip_domain_delete_cascades_with_vip(api: dict[str, object]) -> None:
         session.commit()
         assert session.get(VipDomain, (vip_id, "cascade.example.test")) is None
         session.rollback()
+
+
+@DB_REQUIRED
+def test_vip_domain_create_canonicalises_and_rejects_invalid(api: dict[str, object]) -> None:
+    client: TestClient = api["client"]  # type: ignore[assignment]
+    vip_id = api["vip_id"]
+    for raw in ("   ", "https://example.com/x", "exa mple.com", "a..b", "-bad.com", "bad-.com", "example.com:8080"):
+        response = client.post(f"/vips/{vip_id}/domains", json={"domain": raw}, headers=_headers(api, "lead"))
+        assert response.status_code == 422, raw
+
+    trailing = client.post(
+        f"/vips/{vip_id}/domains", json={"domain": "Trailed.Example.Test."}, headers=_headers(api, "lead")
+    )
+    assert trailing.status_code == 201
+    assert trailing.json()["domain"] == "trailed.example.test"
+
+    upper = client.post(f"/vips/{vip_id}/domains", json={"domain": "UPPER.example.test"}, headers=_headers(api, "lead"))
+    assert upper.status_code == 201
+    assert upper.json()["domain"] == "upper.example.test"
+
+    unicode_created = client.post(
+        f"/vips/{vip_id}/domains", json={"domain": "münchen.de"}, headers=_headers(api, "lead")
+    )
+    assert unicode_created.status_code == 201
+    assert unicode_created.json()["domain"] == "xn--mnchen-3ya.de"
+
+    listed = client.get(f"/vips/{vip_id}/domains", headers=_headers(api, "admin"))
+    assert listed.status_code == 200
+    assert {row["domain"] for row in listed.json()} == {
+        "trailed.example.test",
+        "upper.example.test",
+        "xn--mnchen-3ya.de",
+    }
+
+    assert (
+        client.delete(f"/vips/{vip_id}/domains/TRAILED.example.test.", headers=_headers(api, "lead")).status_code == 204
+    )
+    assert client.delete(f"/vips/{vip_id}/domains/upper.EXAMPLE.test", headers=_headers(api, "lead")).status_code == 204
+    assert client.delete(f"/vips/{vip_id}/domains/münchen.de", headers=_headers(api, "lead")).status_code == 204
+    assert client.get(f"/vips/{vip_id}/domains", headers=_headers(api, "admin")).json() == []
+
+
+@DB_REQUIRED
+def test_vip_domains_missing_vip_returns_404(api: dict[str, object]) -> None:
+    client: TestClient = api["client"]  # type: ignore[assignment]
+    missing_vip = uuid.uuid4()
+    assert client.get(f"/vips/{missing_vip}/domains", headers=_headers(api, "admin")).status_code == 404
+    assert (
+        client.post(
+            f"/vips/{missing_vip}/domains",
+            json={"domain": "example.test"},
+            headers=_headers(api, "admin"),
+        ).status_code
+        == 404
+    )
+
+
+@DB_REQUIRED
+def test_source_health_last_error_is_sanitized(api: dict[str, object]) -> None:
+    client: TestClient = api["client"]  # type: ignore[assignment]
+    pg_engine = api["engine"]
+    token = "TOKEN123"
+
+    def scope() -> Iterator[Session]:
+        session = Session(bind=pg_engine, expire_on_commit=False)
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    try:
+        reporter = HealthReporter(Source.TELEGRAM, session_scope_factory=scope)  # type: ignore[arg-type]
+        reporter.record_failure(RuntimeError(f"failed https://user:{token}@example.test/path\n" + "x" * 500))
+        response = client.get("/sources/health", headers=_headers(api, "viewer"))
+        assert response.status_code == 200
+        by_source = {row["source"]: row for row in response.json()}
+        last_error = by_source["telegram"]["last_error"]
+        assert last_error is not None
+        assert last_error.startswith("RuntimeError: ")
+        assert len(last_error) <= 200
+        assert "<url>" in last_error
+        assert "https://" not in last_error
+        assert token not in last_error
+    finally:
+        with Session(pg_engine) as session:
+            session.execute(delete(SourceHealth).where(SourceHealth.source.in_([Source.TELEGRAM, Source.GITHUB])))
+            session.commit()

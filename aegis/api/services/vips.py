@@ -206,7 +206,7 @@ class VipService:
 
     def add_domain(self, vip_id: uuid.UUID, payload: schemas.DomainCreate) -> VipDomain:
         vip = self.get_vip(vip_id)
-        domain = VipDomain(vip_id=vip.id, domain=payload.domain.strip().lower())
+        domain = VipDomain(vip_id=vip.id, domain=schemas.canonical_domain(payload.domain))
         self.session.add(domain)
         try:
             self.session.flush()
@@ -223,7 +223,10 @@ class VipService:
 
     def remove_domain(self, vip_id: uuid.UUID, domain: str) -> None:
         vip = self.get_vip(vip_id)
-        normalized = domain.strip().lower()
+        try:
+            normalized = schemas.canonical_domain(domain)
+        except ValueError as error:
+            raise VipNotFoundError("domain not found") from error
         row = self.session.get(VipDomain, (vip_id, normalized))
         if row is None:
             raise VipNotFoundError("domain not found")

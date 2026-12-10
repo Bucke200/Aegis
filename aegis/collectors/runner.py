@@ -51,7 +51,10 @@ async def run_collector(
         polls += 1
         try:
             context.targets = context.enabled_targets()
-            await collector.run_once(context)
+            if not context.targets:
+                log.warning("collector_no_enabled_targets", source=collector.source.value)
+            else:
+                await collector.run_once(context)
         except CollectorAuthError:
             log.error("collector_auth_failed", source=collector.source.value)
             return 1

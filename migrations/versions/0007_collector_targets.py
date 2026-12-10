@@ -57,6 +57,7 @@ def upgrade() -> None:
         sa.CheckConstraint(f"source IN ({source_check})", name="ck_collector_targets_source"),
         sa.UniqueConstraint("source", "target", name="uq_collector_targets_source_target"),
     )
+    op.create_index("ix_collector_targets_source_enabled", "collector_targets", ["source", "enabled"])
     op.create_table(
         "vip_domains",
         sa.Column(
@@ -72,4 +73,5 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_table("vip_domains")
+    op.drop_index("ix_collector_targets_source_enabled", table_name="collector_targets")
     op.drop_table("collector_targets")
