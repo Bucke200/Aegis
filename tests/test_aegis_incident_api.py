@@ -19,11 +19,12 @@ from aegis.api.services.users import UserService
 from aegis.collectors.synthetic import SyntheticConfig, generate
 from aegis.common.db import get_session
 from aegis.common.events import IncidentChange, parse_incident_event
-from aegis.common.models.collected import Item
+from aegis.common.models.collected import Item, ItemVip
 from aegis.common.models.enums import (
     IncidentEventType,
     IncidentStatus,
     IncidentSubject,
+    MatchSource,
     Severity,
     Source,
     UserRole,
@@ -32,6 +33,7 @@ from aegis.common.models.incidents import Incident, IncidentEvent, IncidentNote,
 from aegis.common.models.ops import Label, Outbox, User
 from aegis.common.models.reference import VIP
 from aegis.pipeline.normalizer import Normalizer
+from aegis.pipeline.scoring import DetectorScore, VipLink, build_explanation
 
 DB_REQUIRED = pytest.mark.skipif(
     not os.environ.get("AEGIS_TEST_DATABASE_URL"),
@@ -351,6 +353,117 @@ def test_mutation_responses_carry_the_callers_vip_scope(client: TestClient, cont
     changes = [parse_incident_event(payload).change for payload in payloads]
     assert changes.count(IncidentChange.STATUS) == 2
     assert changes.count(IncidentChange.ASSIGNED) == 1
+
+
+@DB_REQUIRED
+def test_vip_below_the_incident_threshold_stays_hidden_from_a_scoped_lead(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    """A VIP the item links but the incident does not must not leak.
+
+    The scorer names every VIP an item links in the explanation, while an
+    incident links only the VIPs at or above the incident threshold, so the
+    explanation of an incident can name a second VIP that has no incident
+    link. The rows are built directly to that state because the threshold
+    itself is the scoring rule and is covered by the scoring tests.
+    """
+
+    with Session(pg_engine) as session:
+        item = _create_item(session, "below threshold vip item", seed=160)
+        incident = _create_incident(session, item, context["vip_a_uuid"], severity=Severity.HIGH)
+        session.add(
+            ItemVip(
+                item_id=item,
+                vip_id=context["vip_b_uuid"],
+                match_confidence=0.4,
+                match_source=MatchSource.ALIAS,
+                matched_value=context["vip_b_name"],
+            )
+        )
+        incident.explanation = build_explanation(
+            [DetectorScore(detector="text_lexicon", score=0.9)],
+            [
+                VipLink(vip_id=context["vip_a_uuid"], name=context["vip_a_name"]),
+                VipLink(vip_id=context["vip_b_uuid"], name=context["vip_b_name"]),
+            ],
+            risk=0.81,
+            severity="high",
+            followers=0,
+            engagement_total=42,
+        )
+        session.commit()
+        incident_id = str(incident.id)
+        linked = {
+            str(value)
+            for value in session.execute(
+                select(IncidentVip.vip_id).where(IncidentVip.incident_id == incident.id)
+            ).scalars()
+        }
+        item_links = {
+            str(value) for value in session.execute(select(ItemVip.vip_id).where(ItemVip.item_id == item)).scalars()
+        }
+    assert linked == {context["vip_a"]}
+    assert context["vip_b"] in item_links
+
+    detail = client.get(f"/incidents/{incident_id}", headers=_auth(context, "lead"))
+    assert detail.status_code == 200, detail.text
+    body = detail.json()["incident"]
+    assert body["vip_ids"] == [context["vip_a"]]
+    assert context["vip_b_name"] not in body["explanation"]
+    assert context["vip_a_name"] in body["explanation"]
+
+    listed = client.get("/incidents", headers=_auth(context, "lead"))
+    assert listed.status_code == 200, listed.text
+    row = next(item for item in listed.json()["items"] if item["id"] == incident_id)
+    assert row["vip_ids"] == [context["vip_a"]]
+    assert context["vip_b_name"] not in row["explanation"]
+    assert context["vip_a_name"] in row["explanation"]
+
+    transition = client.post(
+        f"/incidents/{incident_id}/status",
+        json={"status": "under_review"},
+        headers=_auth(context, "lead"),
+    )
+    assert transition.status_code == 200, transition.text
+    assert transition.json()["vip_ids"] == [context["vip_a"]]
+    assert context["vip_b_name"] not in transition.json()["explanation"]
+    assert context["vip_a_name"] in transition.json()["explanation"]
+
+    assigned = client.post(
+        f"/incidents/{incident_id}/assign",
+        json={"assignee_id": context["user_ids"]["analyst"]},
+        headers=_auth(context, "lead"),
+    )
+    assert assigned.status_code == 200, assigned.text
+    assert assigned.json()["vip_ids"] == [context["vip_a"]]
+    assert context["vip_b_name"] not in assigned.json()["explanation"]
+    assert context["vip_a_name"] in assigned.json()["explanation"]
+
+    admin = client.get(f"/incidents/{incident_id}", headers=_auth(context, "admin"))
+    assert admin.status_code == 200, admin.text
+    admin_body = admin.json()["incident"]
+    assert admin_body["vip_ids"] == [context["vip_a"]]
+    assert context["vip_a_name"] in admin_body["explanation"]
+    assert context["vip_b_name"] in admin_body["explanation"]
+
+    with Session(pg_engine) as session:
+        single_item = _create_item(session, "single vip item", seed=161)
+        single = _create_incident(session, single_item, context["vip_a_uuid"], severity=Severity.HIGH)
+        single.explanation = build_explanation(
+            [DetectorScore(detector="text_lexicon", score=0.9)],
+            [VipLink(vip_id=context["vip_a_uuid"], name=context["vip_a_name"])],
+            risk=0.81,
+            severity="high",
+            followers=0,
+            engagement_total=42,
+        )
+        session.commit()
+        single_id = str(single.id)
+        single_explanation = single.explanation
+    single_detail = client.get(f"/incidents/{single_id}", headers=_auth(context, "lead"))
+    assert single_detail.status_code == 200, single_detail.text
+    assert single_detail.json()["incident"]["vip_ids"] == [context["vip_a"]]
+    assert single_detail.json()["incident"]["explanation"] == single_explanation
 
 
 @DB_REQUIRED

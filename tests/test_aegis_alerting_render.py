@@ -12,18 +12,20 @@ from sqlalchemy import Engine, delete
 from sqlalchemy.orm import Session
 
 from aegis.alerting.render import masked_snippet, render_alert
-from aegis.common.models.collected import Account, Item
+from aegis.common.models.collected import Account, Item, ItemVip
 from aegis.common.models.enums import (
     AlertKind,
     DiscoveredVia,
     IncidentSubject,
     ItemType,
+    MatchSource,
     Severity,
     Source,
 )
 from aegis.common.models.incidents import Incident, IncidentVip
 from aegis.common.models.ops import Alert
 from aegis.common.models.reference import VIP
+from aegis.pipeline.scoring import DetectorScore, VipLink, build_explanation
 
 DB_REQUIRED = pytest.mark.skipif(
     not os.environ.get("AEGIS_TEST_DATABASE_URL"),
@@ -250,6 +252,100 @@ def test_render_redacts_other_vip_names_from_the_snippet(pg_engine: Engine) -> N
             assert fallback["snippet"] is not None
             assert "snippet alpha" in fallback["snippet"]
             assert "Snippet Beta" in fallback["snippet"]
+    finally:
+        _cleanup(pg_engine, vip_b_id, [item_id] if item_id is not None else [], [], None)
+        _cleanup(
+            pg_engine,
+            vip_a_id,
+            [],
+            [incident_id] if incident_id is not None else [],
+            None,
+        )
+
+
+@DB_REQUIRED
+def test_render_hides_a_vip_the_incident_does_not_link(pg_engine: Engine) -> None:
+    """A VIP the item links but the incident does not must not reach the alert.
+
+    The scorer names every VIP an item links in the explanation, while an
+    incident links only the VIPs at or above the incident threshold, so the
+    explanation and the item text of an incident can name a VIP that has no
+    incident link. The rows are built directly to that state because the
+    threshold itself is the scoring rule and is covered by the scoring tests.
+    """
+
+    vip_a_id: uuid.UUID | None = None
+    vip_b_id: uuid.UUID | None = None
+    item_id: uuid.UUID | None = None
+    incident_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            vip_a = VIP(name="Threshold Alpha")
+            vip_b = VIP(name="Threshold Beta")
+            session.add_all([vip_a, vip_b])
+            session.flush()
+            vip_a_id, vip_b_id = vip_a.id, vip_b.id
+            item = Item(
+                source=Source.TELEGRAM,
+                platform_item_id=uuid.uuid4().hex,
+                dedup_key=uuid.uuid4().hex,
+                item_type=ItemType.POST,
+                text="threat against Threshold Alpha and Threshold Beta",
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            session.add(
+                ItemVip(
+                    item_id=item.id,
+                    vip_id=vip_b.id,
+                    match_confidence=0.4,
+                    match_source=MatchSource.ALIAS,
+                    matched_value=vip_b.name,
+                )
+            )
+            incident = Incident(
+                subject_type=IncidentSubject.ITEM,
+                item_id=item.id,
+                source=Source.TELEGRAM,
+                severity=Severity.HIGH,
+                threat_types=["violent_threat"],
+                explanation=build_explanation(
+                    [DetectorScore(detector="text_lexicon", score=0.9)],
+                    [
+                        VipLink(vip_id=vip_a.id, name=vip_a.name),
+                        VipLink(vip_id=vip_b.id, name=vip_b.name),
+                    ],
+                    risk=0.81,
+                    severity="high",
+                    followers=0,
+                    engagement_total=42,
+                ),
+            )
+            session.add(incident)
+            session.flush()
+            incident_id = incident.id
+            session.add(IncidentVip(incident_id=incident.id, vip_id=vip_a.id))
+            alert = Alert(
+                incident_ids=[incident.id],
+                group_key=f"{vip_a.id}:unspecified:violent_threat",
+                vip_id=vip_a.id,
+                severity=Severity.HIGH,
+                threat_type="violent_threat",
+                kind=AlertKind.IMMEDIATE,
+            )
+            session.add(alert)
+            session.commit()
+
+            rendered = render_alert(session, incident.id, alert, dashboard_base_url="http://localhost:5173")
+            assert rendered["vip_names"] == [vip_a.name]
+            assert vip_a.name in rendered["explanation"]
+            assert vip_b.name not in rendered["explanation"]
+            assert "[other VIP]" in rendered["explanation"]
+            assert rendered["snippet"] is not None
+            assert vip_a.name in rendered["snippet"]
+            assert vip_b.name not in rendered["snippet"]
+            assert "[other VIP]" in rendered["snippet"]
     finally:
         _cleanup(pg_engine, vip_b_id, [item_id] if item_id is not None else [], [], None)
         _cleanup(

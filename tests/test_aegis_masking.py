@@ -121,3 +121,19 @@ def test_redact_vip_names_matches_a_name_in_any_case() -> None:
     assert "vip alpha" not in redacted
     assert "Vip Alpha" not in redacted
     assert redacted.count("[other VIP]") == 3
+
+
+def test_redact_vip_names_keeps_a_visible_name_a_hidden_name_starts_with() -> None:
+    redacted = redact_vip_names("VIP: Vip A 1a2b3c, Vip B 4d5e6f", ["Vip A", "Vip B"], ["Vip A 1a2b3c"])
+
+    assert redacted is not None
+    assert "Vip A 1a2b3c" in redacted
+    assert "Vip B" not in redacted
+
+
+def test_redact_vip_names_redacts_a_hidden_name_that_extends_a_visible_one() -> None:
+    redacted = redact_vip_names("VIP: Ram, Ram Kumar", ["Ram Kumar"], ["Ram"])
+
+    assert redacted is not None
+    assert "Ram Kumar" not in redacted
+    assert "Ram" in redacted

@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from aegis.api.dependencies import scoped_vip_ids
 from aegis.common.events import IncidentChange, build_incident_event
 from aegis.common.logging import get_logger
-from aegis.common.masking import redact_vip_names
+from aegis.common.masking import redact_vip_names, scoped_vip_names
 from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import (
     IncidentEventType,
@@ -33,7 +33,6 @@ from aegis.common.models.incidents import (
     IncidentVip,
 )
 from aegis.common.models.ops import EvidenceArtifact, Label, User
-from aegis.common.models.reference import VIP
 from aegis.common.outbox import INCIDENT_UPDATED, enqueue
 
 SEVERITY_RANKS = {"low": 0, "medium": 1, "high": 2, "critical": 3}
@@ -144,18 +143,22 @@ class IncidentService:
         return stmt
 
     def _enrich(self, incidents: list[Incident], scopes: set[uuid.UUID] | None) -> list[IncidentView]:
-        """Attach VIP ids, item, account, and assignee for the API response."""
+        """Attach VIP ids, item, account, and assignee for the API response.
+
+        The names of the VIPs the caller may not see are collected once for
+        the whole batch, so a list of fifty incidents does not scan the VIP
+        table fifty times.
+        """
 
         if not incidents:
             return []
         incident_ids = [incident.id for incident in incidents]
-        vip_map: dict[uuid.UUID, list[tuple[uuid.UUID, str]]] = {incident_id: [] for incident_id in incident_ids}
-        for incident_id, vip_id, name in self.session.execute(
-            select(IncidentVip.incident_id, IncidentVip.vip_id, VIP.name)
-            .join(VIP, VIP.id == IncidentVip.vip_id)
-            .where(IncidentVip.incident_id.in_(incident_ids))
+        vip_map: dict[uuid.UUID, list[uuid.UUID]] = {incident_id: [] for incident_id in incident_ids}
+        for incident_id, vip_id in self.session.execute(
+            select(IncidentVip.incident_id, IncidentVip.vip_id).where(IncidentVip.incident_id.in_(incident_ids))
         ):
-            vip_map[incident_id].append((vip_id, name))
+            vip_map[incident_id].append(vip_id)
+        hidden_names, visible_names = scoped_vip_names(self.session, scopes)
 
         item_ids = {incident.item_id for incident in incidents if incident.item_id is not None}
         items = (
@@ -186,15 +189,10 @@ class IncidentService:
             account = accounts.get(incident.account_id) if incident.account_id is not None else None
             if account is None and item is not None and item.account_id is not None:
                 account = accounts.get(item.account_id)
-            pairs = vip_map[incident.id]
-            if scopes is None:
-                allowed = [vip_id for vip_id, _ in pairs]
-                hidden: list[str] = []
-            else:
-                allowed = [vip_id for vip_id, _ in pairs if vip_id in scopes]
-                hidden = [name for vip_id, name in pairs if vip_id not in scopes]
+            linked = vip_map[incident.id]
+            allowed = list(linked) if scopes is None else [vip_id for vip_id in linked if vip_id in scopes]
             visible = sorted(allowed, key=str)
-            explanation = redact_vip_names(incident.explanation, hidden)
+            explanation = redact_vip_names(incident.explanation, hidden_names, visible_names)
             setattr(incident, "vip_ids", visible)  # noqa: B010
             setattr(incident, "item", item)  # noqa: B010
             setattr(incident, "account", account)  # noqa: B010

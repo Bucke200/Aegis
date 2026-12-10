@@ -1,7 +1,10 @@
 """Build masked alert summaries from database rows, never event text.
 
-An alert for one VIP carries only that VIP, so the names of the incident's
-other VIPs are redacted from the explanation, the summary and the snippet.
+An alert for one VIP carries only that VIP, so the names of every other VIP
+are redacted from the explanation, the summary and the snippet. The hidden
+names come from the whole VIP table rather than from the links of the
+incident, because an explanation names every VIP an item links while an
+incident links only the VIPs that scored above the incident threshold.
 """
 
 from __future__ import annotations
@@ -13,7 +16,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aegis.common.masking import mask_text, redact_vip_names
+from aegis.common.masking import mask_text, redact_vip_names, scoped_vip_names
 from aegis.common.models.collected import Item
 from aegis.common.models.incidents import Incident, IncidentVip
 from aegis.common.models.ops import Alert
@@ -27,6 +30,7 @@ def masked_snippet(
     threat_types: list[str] | None,
     text: str | None,
     hidden_names: Iterable[str] = (),
+    visible_names: Iterable[str] = (),
 ) -> str | None:
     """Masked snippet of at most 280 characters, or None for leak incidents.
 
@@ -36,7 +40,7 @@ def masked_snippet(
 
     if not text or LEAK_THREAT_TYPE in (threat_types or []):
         return None
-    masked = redact_vip_names(mask_text(text), hidden_names) or ""
+    masked = redact_vip_names(mask_text(text), hidden_names, visible_names) or ""
     if not masked.strip():
         return None
     return masked[:SNIPPET_LIMIT]
@@ -77,17 +81,10 @@ def render_alert(
         alert_vip = session.get(VIP, alert.vip_id)
         vip_ids = [alert.vip_id]
         vip_names = [alert_vip.name] if alert_vip is not None else []
-        hidden_names = list(
-            session.execute(
-                select(VIP.name)
-                .join(IncidentVip, IncidentVip.vip_id == VIP.id)
-                .where(IncidentVip.incident_id == incident.id)
-                .where(VIP.id != alert.vip_id)
-                .order_by(VIP.name)
-            ).scalars()
-        )
+        hidden_names, visible_names = scoped_vip_names(session, {alert.vip_id})
     else:
         hidden_names = []
+        visible_names = []
         vip_names = list(
             session.execute(
                 select(VIP.name)
@@ -111,10 +108,10 @@ def render_alert(
     severity = (alert_severity or incident.severity).value
     threat_label = ", ".join(threat_types) if threat_types else "unspecified"
     vip_label = ", ".join(vip_names) if vip_names else "unknown VIP"
-    snippet = masked_snippet(threat_types, snippet_source, hidden_names)
+    snippet = masked_snippet(threat_types, snippet_source, hidden_names, visible_names)
     title = f"[{severity}] {threat_label} threat for {vip_label}"
-    explanation = redact_vip_names(incident.explanation, hidden_names)
-    summary = redact_vip_names(incident.explanation or title, hidden_names)
+    explanation = redact_vip_names(incident.explanation, hidden_names, visible_names)
+    summary = redact_vip_names(incident.explanation or title, hidden_names, visible_names)
 
     return {
         "incident_id": str(incident.id),
