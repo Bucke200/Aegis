@@ -188,7 +188,7 @@ class Alert(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
 class AlertDelivery(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "alert_deliveries"
 
-    alert_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("alerts.id", ondelete="CASCADE"), nullable=False)
+    alert_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("alerts.id", ondelete="CASCADE"), nullable=True)
     channel: Mapped[AlertChannel] = mapped_column(enum_column(AlertChannel, name="alert_channel"), nullable=False)
     recipient: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[AlertDeliveryStatus] = mapped_column(
