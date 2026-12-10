@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import threading
@@ -1428,5 +1427,3 @@ async def test_broker_lands_on_items_raw(context: dict[str, Any], harness: Simpl
         assert payload["platform_item_id"] == url
         await message.ack()
     assert _row(pg_engine, submission_id).status is SubmissionStatus.PUBLISHED
-    with contextlib.suppress(Exception):
-        pass
