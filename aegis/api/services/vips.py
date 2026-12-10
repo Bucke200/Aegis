@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from aegis.api import schemas
 from aegis.common.audit import record
+from aegis.common.events import ConfigChangedEvent
 from aegis.common.images import hash_image
 from aegis.common.models.enums import AliasKind, ReferenceMediaKind
 from aegis.common.models.reference import (
@@ -25,6 +26,7 @@ from aegis.common.models.reference import (
     VipAlias,
     VipContextKeyword,
 )
+from aegis.common.outbox import CONFIG_CHANGED, enqueue
 from aegis.common.storage import ObjectStorage, sha256_hex
 
 
@@ -34,6 +36,14 @@ class VipNotFoundError(LookupError):
 
 class DuplicateVipConfigError(ValueError):
     """Raised when a change would create a duplicate configuration row."""
+
+
+def bump_config_version(session: Session, vip: VIP, change: str) -> None:
+    """Increment the VIP config version and enqueue a ``config.changed`` event."""
+
+    vip.config_version += 1
+    event = ConfigChangedEvent(vip_id=vip.id, config_version=vip.config_version, change=change)
+    enqueue(session, CONFIG_CHANGED, event.model_dump(mode="json", by_alias=True))
 
 
 class VipService:
@@ -95,11 +105,11 @@ class VipService:
         if not changes:
             return vip
 
-        self._bump(vip)
         if monitoring_changed:
             action = "vip.monitoring_resumed" if payload.monitoring_active else "vip.monitoring_paused"
         else:
             action = "vip.updated"
+        self._bump(vip, action)
         record(self.session, action=action, target=str(vip.id), details=changes)
         self.session.flush()
         return vip
@@ -123,7 +133,7 @@ class VipService:
             self.session.flush()
         except IntegrityError as error:
             raise DuplicateVipConfigError("alias already exists") from error
-        self._bump(vip)
+        self._bump(vip, "vip.alias_added")
         record(
             self.session,
             action="vip.alias_added",
@@ -138,7 +148,7 @@ class VipService:
         if row is None:
             raise VipNotFoundError("alias not found")
         self.session.delete(row)
-        self._bump(vip)
+        self._bump(vip, "vip.alias_removed")
         record(
             self.session,
             action="vip.alias_removed",
@@ -162,7 +172,7 @@ class VipService:
             self.session.flush()
         except IntegrityError as error:
             raise DuplicateVipConfigError("context keyword already exists") from error
-        self._bump(vip)
+        self._bump(vip, "vip.context_keyword_added")
         record(
             self.session,
             action="vip.context_keyword_added",
@@ -177,7 +187,7 @@ class VipService:
         if row is None:
             raise VipNotFoundError("context keyword not found")
         self.session.delete(row)
-        self._bump(vip)
+        self._bump(vip, "vip.context_keyword_removed")
         record(
             self.session,
             action="vip.context_keyword_removed",
@@ -207,7 +217,7 @@ class VipService:
             self.session.flush()
         except IntegrityError as error:
             raise DuplicateVipConfigError("official account already registered for this source") from error
-        self._bump(vip)
+        self._bump(vip, "vip.official_account_added")
         record(
             self.session,
             action="vip.official_account_added",
@@ -228,7 +238,7 @@ class VipService:
             raise VipNotFoundError("official account not found")
         details = {"source": account.source.value, "handle": account.handle}
         self.session.delete(account)
-        self._bump(vip)
+        self._bump(vip, "vip.official_account_removed")
         record(
             self.session,
             action="vip.official_account_removed",
@@ -236,9 +246,8 @@ class VipService:
             details=details,
         )
 
-    @staticmethod
-    def _bump(vip: VIP) -> None:
-        vip.config_version += 1
+    def _bump(self, vip: VIP, change: str) -> None:
+        bump_config_version(self.session, vip, change)
 
     def list_reference_media(self, vip_id: uuid.UUID) -> list[ReferenceMedia]:
         self.get_vip(vip_id)
@@ -271,7 +280,7 @@ class VipService:
         )
         self.session.add(media)
         self.session.flush()
-        self._bump(vip)
+        self._bump(vip, "vip.reference_media_added")
         record(
             self.session,
             action="vip.reference_media_added",
@@ -292,7 +301,7 @@ class VipService:
             raise VipNotFoundError("reference media not found")
         details = {"kind": media.kind.value, "object_key": media.object_key}
         self.session.delete(media)
-        self._bump(vip)
+        self._bump(vip, "vip.reference_media_removed")
         record(
             self.session,
             action="vip.reference_media_removed",

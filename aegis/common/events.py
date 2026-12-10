@@ -1,4 +1,4 @@
-"""Incident events and evidence capture requests.
+"""Incident events, config changes, and evidence capture requests.
 
 ``IncidentEvent`` is the version 2 contract shared by the outbox publisher, the
 WebSocket gateway, and alerting (D-02); ``CaptureRequest`` is the job payload
@@ -81,6 +81,17 @@ class CaptureRequest(BaseModel):
     requested_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
+class ConfigChangedEvent(BaseModel):
+    """Version 1 VIP configuration change event."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_version: int = Field(default=1, alias="schema")
+    vip_id: uuid.UUID
+    config_version: int
+    change: str
+
+
 def _account_id_for(session: Session, incident: Incident) -> uuid.UUID | None:
     if incident.account_id is not None:
         return incident.account_id
@@ -145,3 +156,11 @@ def parse_incident_event(payload: Mapping[str, Any]) -> IncidentEvent:
     data = dict(payload)
     data.setdefault("schema", 1)
     return IncidentEvent.model_validate(data)
+
+
+def parse_config_changed(payload: Mapping[str, Any]) -> ConfigChangedEvent:
+    """Parse a config change payload, defaulting a missing schema to version 1."""
+
+    data = dict(payload)
+    data.setdefault("schema", 1)
+    return ConfigChangedEvent.model_validate(data)
