@@ -21,15 +21,17 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from aegis.alerting.grouping import apply_to_group, group_keys_for_event
+from aegis.alerting.grouping import apply_to_group, group_keys_for_event, lock_group_keys
 from aegis.alerting.render import render_alert
 from aegis.alerting.rules import evaluate_rule, load_enabled_rules, matched_vip_ids, recipients_for_rule
 from aegis.common.config import get_settings
 from aegis.common.db import session_scope
-from aegis.common.events import parse_incident_event
+from aegis.common.events import IncidentEvent, parse_incident_event
 from aegis.common.logging import configure_logging, get_logger
 from aegis.common.messaging import MessageContext, PermanentMessageError, QueueConsumer, broker_channel
+from aegis.common.models.collected import Item
 from aegis.common.models.enums import AlertKind
+from aegis.common.models.incidents import Incident
 from aegis.common.models.ops import Alert, ProcessedEvent
 from aegis.common.topology import ALERTING_INCIDENTS_QUEUE, declare_topology
 
@@ -46,8 +48,39 @@ class ProcessResult:
 
 
 def _fallback_event_id(payload: dict[str, Any]) -> str:
+    """Payload-hash dedupe id for headerless producers.
+
+    Identical payloads hash identically, so a headerless redelivery of the
+    same content is deduped, but two genuinely distinct events with identical
+    payloads would also collapse to one; producers should carry a message id.
+    """
+
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
     return f"payload:{digest}"
+
+
+def _enrich_from_incident(session: Session, event: IncidentEvent) -> IncidentEvent:
+    """Fill missing v1 fields from the incident row before grouping."""
+
+    if event.incident_id is None:
+        return event
+    incident = session.get(Incident, event.incident_id)
+    if incident is None:
+        return event
+    updates: dict[str, Any] = {}
+    if event.account_id is None:
+        account_id = incident.account_id
+        if account_id is None and incident.item_id is not None:
+            account_id = session.execute(
+                select(Item.account_id).where(Item.id == incident.item_id)
+            ).scalar_one_or_none()
+        if account_id is not None:
+            updates["account_id"] = account_id
+    if event.campaign_id is None and incident.campaign_id is not None:
+        updates["campaign_id"] = incident.campaign_id
+    if not event.threat_types and incident.threat_types:
+        updates["threat_types"] = list(incident.threat_types)
+    return event.model_copy(update=updates) if updates else event
 
 
 def _claim_event(session: Session, event_id: str) -> bool:
@@ -69,7 +102,17 @@ def process_event(
     dashboard_base_url: str,
     now: datetime | None = None,
 ) -> ProcessResult:
-    """Process one incident event inside the caller's transaction."""
+    """Process one incident event inside the caller's transaction.
+
+    Fallback chain for v1 payloads: the payload ``change`` field wins when
+    present; otherwise the outbox ``event_type`` header carried by
+    ``MessageContext`` (``event_type`` here) classifies a v1 created event.
+    Dedupe prefers the message id and falls back to a payload hash for
+    headerless producers, with the identical-payload limitation documented
+    on ``_fallback_event_id``. Missing v2 grouping fields are enriched from
+    the incident row, and every group key is advisory-locked in sorted
+    order before any open-alert lookup.
+    """
 
     event = parse_incident_event(payload)
     resolved_event_id = event_id or _fallback_event_id(payload)
@@ -77,11 +120,15 @@ def process_event(
         return ProcessResult(duplicate=True)
     if event.incident_id is None or event.severity is None:
         return ProcessResult()
+    incident_id = event.incident_id
+    event = _enrich_from_incident(session, event)
 
     moment = now if now is not None else session.execute(select(func.now())).scalar_one()
 
+    event_groups = group_keys_for_event(event)
+    lock_group_keys(session, [group_key for _, _, group_key in event_groups])
     keys_by_vip: dict[uuid.UUID, list[tuple[uuid.UUID, str, str]]] = defaultdict(list)
-    for vip_id, threat_type, group_key in group_keys_for_event(event):
+    for vip_id, threat_type, group_key in event_groups:
         keys_by_vip[vip_id].append((vip_id, threat_type, group_key))
 
     def render_for(alert: Alert, incident_id: uuid.UUID) -> dict[str, Any]:
@@ -111,7 +158,7 @@ def process_event(
                     vip_id=vip_id,
                     threat_type=threat_type,
                     group_key=group_key,
-                    incident_id=event.incident_id,
+                    incident_id=incident_id,
                     severity=decision.severity,
                     kind=decision.kind,
                     recipients=recipients,

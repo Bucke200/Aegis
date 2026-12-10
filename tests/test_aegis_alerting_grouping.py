@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, delete, func, select
+from sqlalchemy import Engine, delete, func, select, text
 from sqlalchemy.orm import Session
 
 from aegis.alerting.grouping import apply_to_group, group_key_for, group_keys_for_event
@@ -114,6 +117,7 @@ def _apply(
     severity: Severity = Severity.HIGH,
     kind: AlertKind = AlertKind.IMMEDIATE,
     threat_type: str = "violent_threat",
+    recipients: Sequence[tuple[Any, str]] = RECIPIENTS,
 ) -> Any:
     return apply_to_group(
         session,
@@ -124,7 +128,7 @@ def _apply(
         incident_id=incident_id,
         severity=severity,
         kind=kind,
-        recipients=RECIPIENTS,
+        recipients=recipients,
         now=now,
         render=_render,
     )
@@ -154,6 +158,7 @@ def test_grouping_appends_throttles_escalates_and_expires(pg_engine: Engine) -> 
             assert first.delivery_kind is not None
             assert first.delivery_kind.value == "initial"
             assert first.alert.window_ends_at == BASE + timedelta(minutes=30)
+            assert first.alert.last_update_sent_at == BASE
             assert _delivery_counts(session, alert_id) == {"initial": 1}
 
             second_incident = uuid.uuid4()
@@ -259,4 +264,196 @@ def test_grouping_campaign_key_vs_account_key(pg_engine: Engine) -> None:
             session.commit()
             assert other_campaign.alert.id != outcome_one.alert.id
     finally:
+        _cleanup(pg_engine, vip_id, rule_id)
+
+
+@DB_REQUIRED
+def test_grouping_without_recipients_leaves_last_update_sent_at_unset(pg_engine: Engine) -> None:
+    vip_id, rule_id = _seed(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            rule = session.get(AlertRule, rule_id)
+            assert rule is not None
+            key = group_key_for(vip_id, campaign_id=None, account_id=uuid.uuid4(), threat_type="violent_threat")
+            outcome = _apply(session, rule, vip_id, uuid.uuid4(), now=BASE, key=key, recipients=[])
+            session.commit()
+            assert outcome.created is True
+            assert outcome.delivery_kind is None
+            assert outcome.alert.last_update_sent_at is None
+            assert _delivery_counts(session, outcome.alert.id) == {}
+    finally:
+        _cleanup(pg_engine, vip_id, rule_id)
+
+
+@DB_REQUIRED
+def test_digest_reopens_after_digest_sent(pg_engine: Engine) -> None:
+    vip_id, rule_id = _seed(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            rule = session.get(AlertRule, rule_id)
+            assert rule is not None
+            key = group_key_for(vip_id, campaign_id=None, account_id=uuid.uuid4(), threat_type="harassment")
+            first = _apply(
+                session,
+                rule,
+                vip_id,
+                uuid.uuid4(),
+                now=BASE,
+                key=key,
+                kind=AlertKind.DIGEST,
+                severity=Severity.MEDIUM,
+                threat_type="harassment",
+            )
+            session.commit()
+            first_alert = session.get(Alert, first.alert.id)
+            assert first_alert is not None
+            first_alert.digest_sent_at = BASE + timedelta(minutes=2)
+            session.commit()
+
+            second = _apply(
+                session,
+                rule,
+                vip_id,
+                uuid.uuid4(),
+                now=BASE + timedelta(minutes=3),
+                key=key,
+                kind=AlertKind.DIGEST,
+                severity=Severity.MEDIUM,
+                threat_type="harassment",
+            )
+            session.commit()
+            assert second.created is True
+            assert second.alert.id != first.alert.id
+            assert second.alert.kind is AlertKind.DIGEST
+            assert second.alert.digest_sent_at is None
+    finally:
+        _cleanup(pg_engine, vip_id, rule_id)
+
+
+@DB_REQUIRED
+def test_immediate_and_digest_alerts_coexist_for_same_group(pg_engine: Engine) -> None:
+    vip_id, rule_id = _seed(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            rule = session.get(AlertRule, rule_id)
+            assert rule is not None
+            key = group_key_for(vip_id, campaign_id=None, account_id=uuid.uuid4(), threat_type="violent_threat")
+            immediate_incident = uuid.uuid4()
+            immediate = _apply(
+                session,
+                rule,
+                vip_id,
+                immediate_incident,
+                now=BASE,
+                key=key,
+                kind=AlertKind.IMMEDIATE,
+                severity=Severity.HIGH,
+            )
+            session.commit()
+            immediate_id = immediate.alert.id
+
+            digest_incident = uuid.uuid4()
+            digest = _apply(
+                session,
+                rule,
+                vip_id,
+                digest_incident,
+                now=BASE + timedelta(minutes=1),
+                key=key,
+                kind=AlertKind.DIGEST,
+                severity=Severity.MEDIUM,
+            )
+            session.commit()
+
+            assert digest.created is True
+            assert digest.alert.id != immediate_id
+            assert digest.alert.kind is AlertKind.DIGEST
+            assert digest.alert.incident_ids == [digest_incident]
+
+            stored_immediate = session.get(Alert, immediate_id)
+            assert stored_immediate is not None
+            assert stored_immediate.kind is AlertKind.IMMEDIATE
+            assert stored_immediate.severity is Severity.HIGH
+            assert stored_immediate.incident_ids == [immediate_incident]
+            assert _delivery_counts(session, immediate_id) == {"initial": 1}
+            assert _delivery_counts(session, digest.alert.id) == {}
+    finally:
+        _cleanup(pg_engine, vip_id, rule_id)
+
+
+@DB_REQUIRED
+def test_grouping_concurrent_transactions_create_one_open_alert(pg_engine: Engine) -> None:
+    vip_id, rule_id = _seed(pg_engine)
+    first_session = Session(pg_engine)
+    outcome: dict[str, Any] = {}
+    started = threading.Event()
+    thread: threading.Thread | None = None
+
+    def run_second() -> None:
+        session = Session(pg_engine)
+        try:
+            rule = session.get(AlertRule, rule_id)
+            assert rule is not None
+            started.set()
+            result = _apply(
+                session,
+                rule,
+                vip_id,
+                second_incident,
+                now=BASE + timedelta(minutes=1),
+                key=key,
+            )
+            session.commit()
+            outcome["alert_id"] = result.alert.id
+            outcome["created"] = result.created
+        except Exception as error:  # noqa: B902
+            outcome["error"] = error
+        finally:
+            session.close()
+
+    try:
+        first_rule = first_session.get(AlertRule, rule_id)
+        assert first_rule is not None
+        key = group_key_for(vip_id, campaign_id=None, account_id=uuid.uuid4(), threat_type="violent_threat")
+        first_incident = uuid.uuid4()
+        second_incident = uuid.uuid4()
+        first = _apply(first_session, first_rule, vip_id, first_incident, now=BASE, key=key)
+        first_alert_id = first.alert.id
+        assert first.created is True
+
+        thread = threading.Thread(target=run_second, daemon=True)
+        thread.start()
+        assert started.wait(timeout=5)
+
+        deadline = time.monotonic() + 5
+        blocked = False
+        while time.monotonic() < deadline:
+            with pg_engine.connect() as connection:
+                waiting_locks = connection.execute(
+                    text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted = false")
+                ).scalar_one()
+            if waiting_locks:
+                blocked = True
+                break
+            time.sleep(0.05)
+        assert blocked, "second transaction never blocked on the group advisory lock"
+        assert thread.is_alive()
+        assert "alert_id" not in outcome
+
+        first_session.commit()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert "error" not in outcome, str(outcome.get("error"))
+        assert outcome["alert_id"] == first_alert_id
+        assert outcome["created"] is False
+
+        with Session(pg_engine) as session:
+            alerts = list(session.execute(select(Alert).where(Alert.rule_id == rule_id)).scalars())
+            assert len(alerts) == 1
+            assert set(alerts[0].incident_ids) == {first_incident, second_incident}
+    finally:
+        first_session.rollback()
+        first_session.close()
+        if thread is not None:
+            thread.join(timeout=10)
         _cleanup(pg_engine, vip_id, rule_id)

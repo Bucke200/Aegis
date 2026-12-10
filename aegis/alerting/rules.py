@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from aegis.api.dependencies import scoped_vip_ids
 from aegis.common.events import IncidentChange, IncidentEvent
+from aegis.common.logging import get_logger
 from aegis.common.models.enums import AlertChannel, AlertKind, AlertScope, Severity
 from aegis.common.models.ops import AlertRule, User
 
@@ -39,7 +40,13 @@ def severity_rank(severity: Severity | str) -> int:
 
 
 def effective_change(event: IncidentEvent, event_type: str | None = None) -> IncidentChange | None:
-    """Resolve the change for v1 payloads, which carry no ``change`` field."""
+    """Resolve the change for v1 payloads, which carry no ``change`` field.
+
+    Fallback chain: a payload ``change`` wins when present; otherwise the
+    outbox ``event_type`` header (from ``MessageContext``) classifies a v1
+    ``incident.created`` event as created. Headerless v1 payloads resolve
+    to no change and never fire as creations.
+    """
 
     if event.change is not None:
         return event.change
@@ -88,14 +95,28 @@ def _parse_time(value: Any) -> time | None:
 
 
 def is_in_quiet_hours(rule: AlertRule, moment: datetime) -> bool:
-    """Whether a moment falls in the rule's quiet window in its own time zone."""
+    """Whether a moment falls in the rule's quiet window in its own time zone.
+
+    A window with ``start == end`` is empty and never quiet. Malformed
+    ``quiet_hours`` JSON fails open (no quiet window) with a warning, so a
+    bad rule cannot suppress alerts.
+    """
 
     quiet = rule.quiet_hours or {}
     if not isinstance(quiet, dict):
+        get_logger("alerting.rules").warning(
+            "alert_quiet_hours_malformed", rule_id=str(rule.id) if rule.id is not None else None
+        )
         return False
     start = _parse_time(quiet.get("start"))
     end = _parse_time(quiet.get("end"))
-    if start is None or end is None or start == end:
+    if start is None or end is None:
+        if quiet:
+            get_logger("alerting.rules").warning(
+                "alert_quiet_hours_malformed", rule_id=str(rule.id) if rule.id is not None else None
+            )
+        return False
+    if start == end:
         return False
     aware = moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
     local = aware.astimezone(_zone_for(rule.timezone)).time()

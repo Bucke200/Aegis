@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from aegis.alerting.render import masked_snippet, render_alert
 from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import (
+    AlertKind,
     DiscoveredVia,
     IncidentSubject,
     ItemType,
@@ -21,6 +22,7 @@ from aegis.common.models.enums import (
     Source,
 )
 from aegis.common.models.incidents import Incident, IncidentVip
+from aegis.common.models.ops import Alert
 from aegis.common.models.reference import VIP
 
 DB_REQUIRED = pytest.mark.skipif(
@@ -60,6 +62,7 @@ def _cleanup(
         if account_id is not None:
             session.execute(delete(Account).where(Account.id == account_id))
         if vip_id is not None:
+            session.execute(delete(Alert).where(Alert.vip_id == vip_id))
             session.execute(delete(VIP).where(VIP.id == vip_id))
         session.commit()
 
@@ -180,6 +183,77 @@ def test_render_for_leak_incident_has_no_snippet(pg_engine: Engine) -> None:
             pg_engine,
             vip_id,
             [item_id] if item_id is not None else [],
+            [incident_id] if incident_id is not None else [],
+            None,
+        )
+
+
+@DB_REQUIRED
+def test_render_restricts_vips_to_alert_vip(pg_engine: Engine) -> None:
+    suffix = uuid.uuid4().hex[:8]
+    vip_a_id: uuid.UUID | None = None
+    vip_b_id: uuid.UUID | None = None
+    item_id: uuid.UUID | None = None
+    incident_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            vip_a = VIP(name=f"Render A {suffix}")
+            vip_b = VIP(name=f"Render B {suffix}")
+            session.add_all([vip_a, vip_b])
+            session.flush()
+            vip_a_id, vip_b_id = vip_a.id, vip_b.id
+            item = Item(
+                source=Source.TELEGRAM,
+                platform_item_id=uuid.uuid4().hex,
+                dedup_key=uuid.uuid4().hex,
+                item_type=ItemType.POST,
+                text="multi vip threat text",
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            incident = Incident(
+                subject_type=IncidentSubject.ITEM,
+                item_id=item.id,
+                source=Source.TELEGRAM,
+                severity=Severity.HIGH,
+                threat_types=["violent_threat"],
+                explanation="High risk 0.81; signals: text_lexicon (0.90).",
+            )
+            session.add(incident)
+            session.flush()
+            incident_id = incident.id
+            session.add_all(
+                [
+                    IncidentVip(incident_id=incident.id, vip_id=vip_a.id),
+                    IncidentVip(incident_id=incident.id, vip_id=vip_b.id),
+                ]
+            )
+            alert = Alert(
+                incident_ids=[incident.id],
+                group_key=f"{vip_b.id}:unspecified:violent_threat",
+                vip_id=vip_b.id,
+                severity=Severity.HIGH,
+                threat_type="violent_threat",
+                kind=AlertKind.IMMEDIATE,
+            )
+            session.add(alert)
+            session.commit()
+
+            rendered = render_alert(session, incident.id, alert, dashboard_base_url="http://localhost:5173")
+            assert rendered["vip_ids"] == [str(vip_b.id)]
+            assert rendered["vip_names"] == [vip_b.name]
+            assert vip_a.name not in rendered["title"]
+
+            fallback = render_alert(session, incident.id, dashboard_base_url="http://localhost:5173")
+            assert set(fallback["vip_ids"]) == {str(vip_a.id), str(vip_b.id)}
+            assert set(fallback["vip_names"]) == {vip_a.name, vip_b.name}
+    finally:
+        _cleanup(pg_engine, vip_b_id, [item_id] if item_id is not None else [], [], None)
+        _cleanup(
+            pg_engine,
+            vip_a_id,
+            [],
             [incident_id] if incident_id is not None else [],
             None,
         )

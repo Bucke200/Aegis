@@ -387,6 +387,35 @@ def test_alerting_enum_checks_reject_unknown_values(db_session: Session, stateme
     db_session.rollback()
 
 
+def test_alert_delivery_kind_check_rejects_unknown_values(db_session: Session) -> None:
+    alert_id = uuid.uuid4()
+    db_session.execute(
+        text("INSERT INTO alerts (id, incident_ids, group_key, kind) VALUES (:id, '{}', 'k', 'immediate')"),
+        {"id": alert_id},
+    )
+    db_session.commit()
+
+    db_session.execute(
+        text(
+            "INSERT INTO alert_deliveries (id, alert_id, channel, recipient, kind) "
+            "VALUES (gen_random_uuid(), :alert_id, 'email', 'team@example.test', 'carrier-pigeon')"
+        ),
+        {"alert_id": alert_id},
+    )
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
+
+    db_session.execute(
+        text(
+            "INSERT INTO alert_deliveries (id, alert_id, channel, recipient, kind) "
+            "VALUES (gen_random_uuid(), :alert_id, 'email', 'team@example.test', 'initial')"
+        ),
+        {"alert_id": alert_id},
+    )
+    db_session.commit()
+
+
 def test_audit_log_is_insert_only(db_session: Session) -> None:
     db_session.execute(
         text("INSERT INTO audit_log (id, action, details) VALUES (gen_random_uuid(), 'test', '{}'::jsonb)")

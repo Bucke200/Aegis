@@ -60,19 +60,24 @@ def render_alert(
             "summary": "Aegis alert",
         }
 
-    vip_names = list(
-        session.execute(
-            select(VIP.name)
-            .join(IncidentVip, IncidentVip.vip_id == VIP.id)
-            .where(IncidentVip.incident_id == incident.id)
-            .order_by(VIP.name)
-        ).scalars()
-    )
-    vip_ids = list(
-        session.execute(
-            select(IncidentVip.vip_id).where(IncidentVip.incident_id == incident.id).order_by(IncidentVip.vip_id)
-        ).scalars()
-    )
+    if alert is not None and alert.vip_id is not None:
+        alert_vip = session.get(VIP, alert.vip_id)
+        vip_ids = [alert.vip_id]
+        vip_names = [alert_vip.name] if alert_vip is not None else []
+    else:
+        vip_names = list(
+            session.execute(
+                select(VIP.name)
+                .join(IncidentVip, IncidentVip.vip_id == VIP.id)
+                .where(IncidentVip.incident_id == incident.id)
+                .order_by(VIP.name)
+            ).scalars()
+        )
+        vip_ids = list(
+            session.execute(
+                select(IncidentVip.vip_id).where(IncidentVip.incident_id == incident.id).order_by(IncidentVip.vip_id)
+            ).scalars()
+        )
     item = session.get(Item, incident.item_id) if incident.item_id is not None else None
     snippet_source = None
     if item is not None:

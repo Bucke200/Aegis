@@ -157,6 +157,43 @@ def _make_vip_rule(session: Session, fixture: Fixture, vip_id: uuid.UUID) -> Ale
     return rule
 
 
+def _make_item_incident(
+    fixture: Fixture,
+    session: Session,
+    *,
+    vip_id: uuid.UUID,
+    account_id: uuid.UUID,
+    severity: Severity,
+) -> Incident:
+    item = Item(
+        source=Source.TELEGRAM,
+        platform_item_id=uuid.uuid4().hex,
+        dedup_key=uuid.uuid4().hex,
+        account_id=account_id,
+        item_type=ItemType.POST,
+        text="a threatening message mentioning the protected person",
+        collected_at=datetime(2026, 10, 13, 11, 0, tzinfo=UTC),
+    )
+    session.add(item)
+    session.flush()
+    fixture.item_ids.append(item.id)
+    incident = Incident(
+        subject_type=IncidentSubject.ITEM,
+        item_id=item.id,
+        source=Source.TELEGRAM,
+        severity=severity,
+        threat_types=["violent_threat"],
+        explanation="High risk 0.81; signals: text_lexicon (0.90).",
+        created_at=datetime(2026, 10, 13, 11, 5, tzinfo=UTC),
+    )
+    session.add(incident)
+    session.flush()
+    fixture.incident_ids.append(incident.id)
+    session.add(IncidentVip(incident_id=incident.id, vip_id=vip_id))
+    session.flush()
+    return incident
+
+
 def _alert_count(engine: Engine, rule_id: uuid.UUID) -> int:
     with Session(engine) as session:
         return int(
@@ -302,6 +339,93 @@ def test_user_scope_without_vip_scope_never_matches(pg_engine: Engine) -> None:
             )
         assert set(alert_rule_ids) == {rule_ids["scoped"], rule_ids["lead_scoped"], rule_ids["admin"]}
         assert len(result.alert_ids) == 3
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_v1_events_enrich_accounts_before_grouping(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            vip = VIP(name=f"Alert V1 VIP {uuid.uuid4().hex[:8]}")
+            session.add(vip)
+            session.flush()
+            fixture.vip_ids.append(vip.id)
+            accounts = []
+            for _ in range(2):
+                account = Account(
+                    source=Source.TELEGRAM,
+                    platform_account_id=uuid.uuid4().hex,
+                    discovered_via=DiscoveredVia.AUTHORED_ITEM,
+                )
+                session.add(account)
+                session.flush()
+                fixture.account_ids.append(account.id)
+                accounts.append(account)
+            incident_a = _make_item_incident(
+                fixture, session, vip_id=vip.id, account_id=accounts[0].id, severity=Severity.HIGH
+            )
+            incident_b = _make_item_incident(
+                fixture, session, vip_id=vip.id, account_id=accounts[1].id, severity=Severity.HIGH
+            )
+            rule = _make_vip_rule(session, fixture, vip.id)
+            session.commit()
+            vip_id = vip.id
+            rule_id = rule.id
+            account_ids = [account.id for account in accounts]
+            incident_ids = [incident_a.id, incident_b.id]
+
+        def v1_payload(incident_id: uuid.UUID) -> dict:
+            return {
+                "incident_id": str(incident_id),
+                "severity": "high",
+                "risk_score": 0.81,
+                "vip_ids": [str(vip_id)],
+            }
+
+        headerless_event = f"test-alert-v1-headerless-{uuid.uuid4().hex}"
+        fixture.event_ids.append(headerless_event)
+        with Session(pg_engine) as session:
+            headerless = process_event(
+                session,
+                v1_payload(incident_ids[0]),
+                event_id=headerless_event,
+                dashboard_base_url="http://localhost:5173",
+            )
+            session.commit()
+        assert headerless.alert_ids == []
+        assert _alert_count(pg_engine, rule_id) == 0
+
+        results = []
+        for incident_id in incident_ids:
+            event_id = f"test-alert-v1-{uuid.uuid4().hex}"
+            fixture.event_ids.append(event_id)
+            with Session(pg_engine) as session:
+                result = process_event(
+                    session,
+                    v1_payload(incident_id),
+                    event_id=event_id,
+                    event_type=INCIDENT_CREATED,
+                    dashboard_base_url="http://localhost:5173",
+                )
+                session.commit()
+            results.append(result)
+
+        assert _alert_count(pg_engine, rule_id) == 2
+        assert results[0].alert_ids != results[1].alert_ids
+        with Session(pg_engine) as session:
+            alerts = list(
+                session.execute(select(Alert).where(Alert.rule_id == rule_id).order_by(Alert.group_key)).scalars()
+            )
+        assert len(alerts) == 2
+        assert alerts[0].group_key != alerts[1].group_key
+        for alert in alerts:
+            assert len(alert.incident_ids) == 1
+            expected_account_id = account_ids[incident_ids.index(alert.incident_ids[0])]
+            assert str(expected_account_id) in alert.group_key
+            assert alert.group_key.endswith(":violent_threat")
+        assert {str(account_id) for account_id in account_ids} == {alert.group_key.split(":")[1] for alert in alerts}
     finally:
         fixture.cleanup()
 

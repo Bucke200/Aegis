@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
+import structlog
 from sqlalchemy import Engine, delete
 from sqlalchemy.orm import Session
 
@@ -31,6 +34,19 @@ DB_REQUIRED = pytest.mark.skipif(
 )
 
 MIDDAY_UTC = datetime(2026, 10, 13, 6, 30, tzinfo=UTC)
+
+
+@pytest.fixture
+def stdlib_structlog() -> Iterator[None]:
+    previous = structlog.get_config()
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.make_filtering_bound_logger(logging.DEBUG),
+    )
+    try:
+        yield
+    finally:
+        structlog.configure(**previous)
 
 
 def make_rule(**overrides: Any) -> AlertRule:
@@ -212,6 +228,53 @@ def test_quiet_hours_same_day_window() -> None:
     assert is_in_quiet_hours(rule, datetime(2026, 10, 13, 9, 0, tzinfo=UTC)) is True
     assert is_in_quiet_hours(rule, datetime(2026, 10, 13, 17, 0, tzinfo=UTC)) is False
     assert is_in_quiet_hours(rule, datetime(2026, 10, 13, 8, 59, tzinfo=UTC)) is False
+
+
+@pytest.mark.parametrize(
+    ("moment", "expected"),
+    [
+        ("2026-03-08T05:30:00+00:00", False),
+        ("2026-03-08T06:30:00+00:00", True),
+        ("2026-03-08T06:59:00+00:00", True),
+        ("2026-03-08T07:00:00+00:00", True),
+        ("2026-03-08T07:30:00+00:00", True),
+        ("2026-03-08T08:00:00+00:00", False),
+    ],
+)
+def test_quiet_hours_spring_forward_dst_transition(moment: str, expected: bool) -> None:
+    rule = make_rule(quiet_hours={"start": "01:00", "end": "04:00"}, timezone="America/New_York")
+
+    assert is_in_quiet_hours(rule, datetime.fromisoformat(moment)) is expected
+
+
+def test_quiet_hours_start_equal_end_is_empty_window() -> None:
+    rule = make_rule(quiet_hours={"start": "22:00", "end": "22:00"}, timezone="UTC")
+
+    assert is_in_quiet_hours(rule, datetime(2026, 10, 13, 22, 0, tzinfo=UTC)) is False
+    assert is_in_quiet_hours(rule, datetime(2026, 10, 13, 12, 0, tzinfo=UTC)) is False
+    assert is_in_quiet_hours(rule, datetime(2026, 10, 13, 0, 0, tzinfo=UTC)) is False
+
+
+@pytest.mark.parametrize(
+    "quiet_hours",
+    [
+        "not-a-dict",
+        ["22:00", "06:00"],
+        {"start": "25:00", "end": "06:00"},
+        {"start": "22:00"},
+        {"start": 22, "end": "06:00"},
+    ],
+)
+def test_malformed_quiet_hours_fails_open_with_warning(
+    quiet_hours: Any, caplog: pytest.LogCaptureFixture, stdlib_structlog: None
+) -> None:
+    rule = make_rule(quiet_hours=quiet_hours, timezone="Asia/Kolkata")
+
+    with caplog.at_level(logging.WARNING):
+        assert is_in_quiet_hours(rule, datetime(2026, 10, 13, 18, 0, tzinfo=UTC)) is False
+
+    warnings = [record for record in caplog.records if "alert_quiet_hours_malformed" in record.getMessage()]
+    assert len(warnings) == 1
 
 
 def test_critical_inside_quiet_hours_is_immediate() -> None:

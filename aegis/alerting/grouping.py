@@ -1,14 +1,26 @@
-"""Alert grouping within a thirty minute window (D-06)."""
+"""Alert grouping within a thirty minute window (D-06).
+
+Immediate and digest alerts are looked up separately, so the two kinds can
+coexist for the same group and window: an immediate alert stays unchanged
+when a digest-severity match opens its own digest alert beside it (the
+digest entries WP-05 bundles). A digest alert whose digest has already been
+sent is closed to new matches; later matches open a fresh digest alert.
+
+Open-alert selection is guarded by a transaction-scoped advisory lock on the
+group key, taken before the lookup and re-checked against the window expiry
+after the lock is held. Callers processing several groups lock every key in
+sorted order first, so concurrent events cannot deadlock on lock ordering.
+"""
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from aegis.alerting.rules import severity_rank
@@ -21,6 +33,19 @@ UPDATE_THROTTLE = timedelta(minutes=5)
 UNSPECIFIED = "unspecified"
 
 RenderFn = Callable[[Alert, uuid.UUID], dict[str, Any]]
+
+_ADVISORY_LOCK = text("SELECT pg_advisory_xact_lock(hashtext(:group_key))")
+
+
+def lock_group_keys(session: Session, group_keys: Iterable[str]) -> None:
+    """Lock group keys for this transaction in sorted order.
+
+    Sorting every event's keys the same way avoids deadlock between
+    concurrent transactions that touch overlapping groups.
+    """
+
+    for group_key in sorted(set(group_keys)):
+        session.execute(_ADVISORY_LOCK, {"group_key": group_key})
 
 
 @dataclass(frozen=True)
@@ -90,6 +115,8 @@ def _open_alert(
         )
         .order_by(Alert.created_at.desc())
     )
+    if kind is AlertKind.DIGEST:
+        statement = statement.where(Alert.digest_sent_at.is_(None))
     if rule_id is None:
         statement = statement.where(Alert.rule_id.is_(None))
     else:
@@ -138,6 +165,7 @@ def apply_to_group(
 ) -> GroupingResult:
     """Append a match to its open alert or open a new alert for it."""
 
+    lock_group_keys(session, [group_key])
     existing = _open_alert(session, rule_id=rule.id, group_key=group_key, kind=kind, now=now)
     if existing is None:
         alert = Alert(
@@ -149,7 +177,7 @@ def apply_to_group(
             threat_type=threat_type,
             kind=kind,
             window_ends_at=now + GROUP_WINDOW,
-            last_update_sent_at=now if kind is AlertKind.IMMEDIATE else None,
+            last_update_sent_at=None,
         )
         session.add(alert)
         session.flush()
@@ -163,6 +191,8 @@ def apply_to_group(
             recipients=recipients,
             render=render,
         )
+        if created:
+            alert.last_update_sent_at = now
         session.flush()
         return GroupingResult(
             alert=alert,
