@@ -242,6 +242,19 @@ def test_hostile_zip_fails_cleanly(tmp_path: Path) -> None:
     assert not (tmp_path.parent / "evil.txt").exists()
 
 
+def test_empty_manifests_zip_is_invalid(tmp_path: Path) -> None:
+    path = tmp_path / "empty-manifests.zip"
+    metadata = {"incident_id": str(INCIDENT_ID), "manifests": [], "artifacts": []}
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("summary.pdf", b"%PDF-fake")
+        archive.writestr("VERIFY.md", "# verify\n")
+        archive.writestr("export.json", json.dumps(metadata))
+    report = verify_export(path)
+    assert not report.ok
+    assert VerifyCategory.INVALID in _categories(report)
+    assert main([str(path)]) == 2
+
+
 def test_huge_manifest_version_is_invalid_without_looping(tmp_path: Path) -> None:
     path = tmp_path / "huge-version.zip"
     metadata = {

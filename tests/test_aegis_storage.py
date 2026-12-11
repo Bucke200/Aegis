@@ -78,6 +78,33 @@ def test_get_bytes_closes_response() -> None:
     response.release_conn.assert_called_once()
 
 
+def test_stream_bytes_yields_chunks_and_closes_response() -> None:
+    client = Mock(spec=Minio)
+    response = Mock()
+    response.read.side_effect = [b"ab", b"cd", b""]
+    client.get_object.return_value = response
+    storage = make_storage(client)
+
+    assert list(storage.stream_bytes("aegis-media", "media/x", chunk_size=2)) == [b"ab", b"cd"]
+    response.close.assert_called_once()
+    response.release_conn.assert_called_once()
+
+
+def test_stream_bytes_close_releases_response_early() -> None:
+    client = Mock(spec=Minio)
+    response = Mock()
+    response.read.side_effect = [b"ab", b"cd", b""]
+    client.get_object.return_value = response
+    storage = make_storage(client)
+
+    stream = storage.stream_bytes("aegis-media", "media/x", chunk_size=2)
+    assert next(stream) == b"ab"
+    stream.close()
+
+    response.close.assert_called_once()
+    response.release_conn.assert_called_once()
+
+
 def test_presigned_url_uses_expiry() -> None:
     client = Mock(spec=Minio)
     client.presigned_get_object.return_value = "https://example.test/signed"

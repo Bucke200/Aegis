@@ -60,6 +60,8 @@ class FakeStorage:
         self.media_bucket = "aegis-media"
         self.objects: dict[tuple[str, str], bytes] = {}
         self._lock = threading.Lock()
+        self.stream_closed = False
+        self.stream_close_count = 0
 
     def put_bytes(
         self,
@@ -76,6 +78,17 @@ class FakeStorage:
 
     def get_bytes(self, bucket: str, object_key: str) -> bytes:
         return self.objects[(bucket, object_key)]
+
+    def stream_bytes(self, bucket: str, object_key: str, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+        data = self.objects[(bucket, object_key)]
+        step = min(chunk_size, 4) if chunk_size > 0 else 4
+        self.stream_closed = False
+        try:
+            for offset in range(0, len(data), step):
+                yield data[offset : offset + step]
+        finally:
+            self.stream_closed = True
+            self.stream_close_count += 1
 
 
 @pytest.fixture
@@ -267,6 +280,7 @@ def test_list_download_manifest_scope_and_custody(client: TestClient, pg_engine,
 
         listing = client.get(f"/incidents/{incident_id}/evidence", headers=seed.auth("lead"))
         assert listing.status_code == 200, listing.text
+        assert listing.headers["cache-control"] == "no-store"
         body = listing.json()
         assert body["incident_id"] == str(incident_id)
         assert {row["id"] for row in body["artifacts"]} == {str(shot.id), str(html.id)}
@@ -281,6 +295,10 @@ def test_list_download_manifest_scope_and_custody(client: TestClient, pg_engine,
         assert inline.content == b"png-bytes"
         assert inline.headers["content-disposition"].startswith("attachment")
         assert inline.headers["x-content-type-options"] == "nosniff"
+        assert inline.headers["cache-control"] == "no-store"
+        assert inline.headers["content-length"] == str(len(b"png-bytes"))
+        assert storage.stream_closed
+        assert storage.stream_close_count >= 2
 
         download = client.get(
             f"/evidence/artifacts/{shot.id}", params={"disposition": "attachment"}, headers=seed.auth("viewer")
@@ -293,6 +311,7 @@ def test_list_download_manifest_scope_and_custody(client: TestClient, pg_engine,
         assert manifest.status_code == 200
         assert manifest.content == manifest_bytes
         assert manifest.headers["x-content-type-options"] == "nosniff"
+        assert manifest.headers["cache-control"] == "no-store"
 
         admin_view = client.get(f"/evidence/artifacts/{shot.id}", headers=seed.auth("admin"))
         assert admin_view.status_code == 200
@@ -304,6 +323,20 @@ def test_list_download_manifest_scope_and_custody(client: TestClient, pg_engine,
         assert viewer_rows[1].manifest_incident_id == incident_id
         assert viewer_rows[1].manifest_version == 1
         assert viewer_rows[1].artifact_id is None
+
+
+@DB_REQUIRED
+def test_tampered_stored_artifact_download_fails_integrity_without_custody(
+    client: TestClient, pg_engine, storage: FakeStorage
+) -> None:
+    with Seed(pg_engine, storage) as seed:
+        incident_id, _ = seed.make_incident(vip_id=seed.vip_a)
+        shot, _, _ = seed.add_evidence(incident_id)
+        storage.objects[(storage.evidence_bucket, shot.object_key)] = b"tampered-bytes"
+
+        response = client.get(f"/evidence/artifacts/{shot.id}", headers=seed.auth("analyst"))
+        assert response.status_code == 500, response.text
+        assert seed.custody(seed.user_ids_by_role["analyst"]) == []
 
 
 @DB_REQUIRED
@@ -359,3 +392,18 @@ def test_out_of_scope_and_missing_are_indistinguishable(client: TestClient, pg_e
                 ).scalars()
             )
         assert rows == []
+
+
+@DB_REQUIRED
+def test_export_missing_and_out_of_scope_bodies_are_identical(
+    client: TestClient, pg_engine, storage: FakeStorage
+) -> None:
+    with Seed(pg_engine, storage) as seed:
+        other_incident, _ = seed.make_incident(vip_id=seed.vip_b)
+        seed.add_evidence(other_incident)
+
+        missing = client.post(f"/incidents/{uuid.uuid4()}/evidence/export", headers=seed.auth("analyst"))
+        out_of_scope = client.post(f"/incidents/{other_incident}/evidence/export", headers=seed.auth("analyst"))
+        assert missing.status_code == out_of_scope.status_code == 404
+        assert missing.json() == out_of_scope.json() == {"detail": "evidence not found"}
+        assert seed.custody(seed.user_ids_by_role["analyst"]) == []

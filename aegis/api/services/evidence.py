@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +18,7 @@ from sqlalchemy.orm import Session
 from aegis.api.dependencies import scoped_vip_ids
 from aegis.api.services.incidents import IncidentNotFoundError, IncidentService
 from aegis.common.logging import get_logger
-from aegis.common.masking import mask_text
+from aegis.common.masking import mask_text, redact_vip_names, scoped_vip_names
 from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import CustodyAction
 from aegis.common.models.incidents import Incident, IncidentEvent
@@ -26,6 +28,8 @@ from aegis.common.storage import ObjectStorage, sha256_hex
 from aegis.evidence.capture import profile_url_for_source
 from aegis.evidence.custody import record_access
 from aegis.evidence.export import (
+    EXPORT_TEMP_PREFIX,
+    EXPORT_TEMP_SUFFIX,
     ArtifactExportEntry,
     ManifestExportEntry,
     artifact_entry_name,
@@ -35,6 +39,7 @@ from aegis.evidence.export import (
     extension_for_kind,
     format_timestamp,
     manifest_entry_name,
+    sweep_stale_export_files,
     write_export_zip,
 )
 from aegis.evidence.manifest import format_rfc3339
@@ -52,10 +57,37 @@ class EvidenceIntegrityError(RuntimeError):
     """Raised when stored bytes do not match their recorded SHA-256."""
 
 
+class EvidenceEmptyError(RuntimeError):
+    """Raised when an incident has no artifacts or manifests to export."""
+
+
+class _HashingStream:
+    """Hash chunks as they are copied so streamed exports can verify stored bytes."""
+
+    def __init__(self, chunks: Iterator[bytes]) -> None:
+        self._chunks = chunks
+        self._digest = hashlib.sha256()
+        self.total = 0
+
+    def __iter__(self) -> Iterator[bytes]:
+        return self
+
+    def __next__(self) -> bytes:
+        chunk = next(self._chunks)
+        self._digest.update(chunk)
+        self.total += len(chunk)
+        return chunk
+
+    @property
+    def hexdigest(self) -> str:
+        return self._digest.hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class ArtifactDownload:
     artifact: EvidenceArtifact
-    data: bytes
+    stream: Iterator[bytes]
+    size: int
     content_type: str
     filename: str
     action: CustodyAction
@@ -129,14 +161,19 @@ class EvidenceService:
         self._scoped_incident_id(user, artifact.incident_id, kind="artifact", target=str(artifact_id))
         action = CustodyAction.VIEW if disposition == "inline" else CustodyAction.DOWNLOAD
         record_access(self.session, user.id, action, artifact_id=artifact.id)
-        data = self.storage.get_bytes(self.storage.evidence_bucket, artifact.object_key)
-        if sha256_hex(data) != artifact.sha256:
+        digest = hashlib.sha256()
+        total = 0
+        for chunk in self.storage.stream_bytes(self.storage.evidence_bucket, artifact.object_key):
+            digest.update(chunk)
+            total += len(chunk)
+        if digest.hexdigest() != artifact.sha256:
             raise EvidenceIntegrityError("artifact bytes do not match their recorded SHA-256")
         self.session.commit()
         filename = f"{artifact.kind.value}-{artifact.sha256}.{extension_for_kind(artifact.kind)}"
         return ArtifactDownload(
             artifact=artifact,
-            data=data,
+            stream=self.storage.stream_bytes(self.storage.evidence_bucket, artifact.object_key),
+            size=total,
             content_type=content_type_for_kind(artifact.kind),
             filename=filename,
             action=action,
@@ -157,9 +194,14 @@ class EvidenceService:
 
     def export_incident(self, user: User, incident_id: uuid.UUID) -> ExportResult:
         incidents = IncidentService(self.session)
-        incident = incidents.get_incident(user, incident_id)
+        try:
+            incident = incidents.get_incident(user, incident_id)
+        except IncidentNotFoundError:
+            _log.warning("evidence_not_found", incident_id=str(incident_id), reason="out_of_scope", kind="export")
+            raise EvidenceNotFoundError("evidence not found") from None
         view = incidents.view_for(user, incident)
         scopes = scoped_vip_ids(self.session, user)
+        sweep_stale_export_files()
 
         artifacts = list(
             self.session.execute(
@@ -179,6 +221,8 @@ class EvidenceService:
             .scalars()
             .all()
         )
+        if not artifacts and not manifests:
+            raise EvidenceEmptyError("incident has no evidence to export")
         events = list(
             self.session.execute(
                 select(IncidentEvent).where(IncidentEvent.incident_id == incident_id).order_by(IncidentEvent.at)
@@ -193,11 +237,9 @@ class EvidenceService:
         account = self.session.get(Account, account_id) if account_id is not None else None
 
         artifact_entries: list[ArtifactExportEntry] = []
-        artifact_blobs: list[tuple[str, bytes]] = []
+        artifact_streams: list[tuple[str, _HashingStream]] = []
+        hash_checks: list[tuple[_HashingStream, str]] = []
         for artifact in artifacts:
-            data = self.storage.get_bytes(self.storage.evidence_bucket, artifact.object_key)
-            if sha256_hex(data) != artifact.sha256:
-                raise EvidenceIntegrityError("artifact bytes do not match their recorded SHA-256")
             entry = artifact_entry_name(artifact.kind, artifact.sha256)
             artifact_entries.append(
                 ArtifactExportEntry(
@@ -208,15 +250,14 @@ class EvidenceService:
                     entry=entry,
                 )
             )
-            artifact_blobs.append((entry, data))
+            stream = _HashingStream(self.storage.stream_bytes(self.storage.evidence_bucket, artifact.object_key))
+            artifact_streams.append((entry, stream))
+            hash_checks.append((stream, artifact.sha256))
 
         manifest_entries: list[ManifestExportEntry] = []
-        manifest_blobs: list[tuple[str, bytes]] = []
+        manifest_streams: list[tuple[str, _HashingStream]] = []
         latest_source_url: str | None = None
         for manifest in manifests:
-            data = self.storage.get_bytes(self.storage.evidence_bucket, manifest.manifest_object_key)
-            if sha256_hex(data) != manifest.manifest_sha256:
-                raise EvidenceIntegrityError("manifest bytes do not match their recorded SHA-256")
             entry = manifest_entry_name(manifest.version)
             manifest_entries.append(
                 ManifestExportEntry(
@@ -227,15 +268,23 @@ class EvidenceService:
                     entry=entry,
                 )
             )
-            manifest_blobs.append((entry, data))
-            if manifest.version == manifests[-1].version:
-                try:
-                    parsed = json.loads(data)
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    parsed = None
-                if isinstance(parsed, dict):
-                    source_value = parsed.get("source_url")
-                    latest_source_url = source_value if isinstance(source_value, str) else None
+            stream = _HashingStream(
+                self.storage.stream_bytes(self.storage.evidence_bucket, manifest.manifest_object_key)
+            )
+            manifest_streams.append((entry, stream))
+            hash_checks.append((stream, manifest.manifest_sha256))
+        if manifests:
+            latest = manifests[-1]
+            data = self.storage.get_bytes(self.storage.evidence_bucket, latest.manifest_object_key)
+            if sha256_hex(data) != latest.manifest_sha256:
+                raise EvidenceIntegrityError("manifest bytes do not match their recorded SHA-256")
+            try:
+                parsed = json.loads(data)
+            except (UnicodeDecodeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                source_value = parsed.get("source_url")
+                latest_source_url = source_value if isinstance(source_value, str) else None
 
         source_url = item.url if item is not None else None
         if source_url is None and account is not None:
@@ -257,11 +306,15 @@ class EvidenceService:
                 name_by_id[vip_id] = name
             vip_names = [name_by_id[vip_id] for vip_id in view.vip_ids if vip_id in name_by_id]
 
+        hidden_names, visible_names = scoped_vip_names(self.session, scopes) if scopes is not None else ([], [])
         event_lines: list[str] = []
         for event in events:
             line = f"{format_rfc3339(event.at)} {event.event_type.value}"
             if event.reason:
-                line = f"{line} {mask_text(event.reason)}"
+                reason = mask_text(event.reason)
+                if scopes is not None:
+                    reason = redact_vip_names(reason, hidden_names, visible_names) or reason
+                line = f"{line} {reason}"
             event_lines.append(line)
 
         summary_pdf = build_summary_pdf(
@@ -299,17 +352,20 @@ class EvidenceService:
             manifests=manifest_entries,
         )
 
-        handle, raw_path = tempfile.mkstemp(prefix="aegis-evidence-", suffix=".zip")
+        handle, raw_path = tempfile.mkstemp(prefix=EXPORT_TEMP_PREFIX, suffix=EXPORT_TEMP_SUFFIX)
         os.close(handle)
         path = Path(raw_path)
         try:
             write_export_zip(
                 path,
                 summary_pdf=summary_pdf,
-                artifact_blobs=artifact_blobs,
-                manifest_blobs=manifest_blobs,
+                artifact_blobs=artifact_streams,
+                manifest_blobs=manifest_streams,
                 metadata=metadata,
             )
+            for stream, expected_sha256 in hash_checks:
+                if stream.hexdigest != expected_sha256:
+                    raise EvidenceIntegrityError("stored bytes do not match their recorded SHA-256")
         except Exception:
             path.unlink(missing_ok=True)
             raise

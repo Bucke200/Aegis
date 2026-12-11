@@ -20,7 +20,7 @@ from aegis.api.routers.sources import router as sources_router
 from aegis.api.routers.submissions import router as submissions_router
 from aegis.api.routers.users import router as users_router
 from aegis.api.routers.vips import router as vips_router
-from aegis.api.services.evidence import EvidenceIntegrityError, EvidenceNotFoundError
+from aegis.api.services.evidence import EvidenceEmptyError, EvidenceIntegrityError, EvidenceNotFoundError
 from aegis.api.services.incidents import (
     IncidentNotFoundError,
     InvalidTransitionError,
@@ -125,6 +125,10 @@ def create_app() -> FastAPI:
     @app.exception_handler(EvidenceIntegrityError)
     async def _evidence_integrity(request: Request, exc: EvidenceIntegrityError) -> JSONResponse:
         return JSONResponse(status_code=500, content={"detail": "evidence integrity check failed"})
+
+    @app.exception_handler(EvidenceEmptyError)
+    async def _evidence_empty(request: Request, exc: EvidenceEmptyError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": "incident has no evidence to export"})
 
     @app.exception_handler(InvalidTransitionError)
     async def _invalid_transition(request: Request, exc: InvalidTransitionError) -> JSONResponse:

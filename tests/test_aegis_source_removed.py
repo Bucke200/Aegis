@@ -289,7 +289,7 @@ def test_404_marks_removed_with_event_outbox_and_evidence_kept(pg_engine) -> Non
             admin_user = session.get(User, admin_id)
             assert admin_user is not None
             download = service.download_artifact(admin_user, artifact_id, "attachment")
-            assert download.data == b"source-bytes"
+            assert b"".join(download.stream) == b"source-bytes"
 
         again = harness.run(fetcher, now=CREATED + timedelta(hours=3))
         assert again.checked == 0

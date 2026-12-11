@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Query, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
@@ -18,7 +18,12 @@ from aegis.common.models.enums import UserRole
 from aegis.common.models.ops import User
 from aegis.common.storage import ObjectStorage, get_object_storage
 
-router = APIRouter(tags=["evidence"])
+
+def _no_store_cache(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+router = APIRouter(tags=["evidence"], dependencies=[Depends(_no_store_cache)])
 
 ExportRoles = Depends(require_role(UserRole.ANALYST, UserRole.LEAD, UserRole.ADMIN))
 
@@ -37,9 +42,11 @@ def _remove_file(path: str) -> None:
 @router.get("/incidents/{incident_id}/evidence", response_model=schemas.EvidenceDetailResponse)
 def list_evidence(
     incident_id: uuid.UUID,
+    response: Response,
     user: User = Depends(get_current_user),
     service: EvidenceService = Depends(get_evidence_service),
 ) -> schemas.EvidenceDetailResponse:
+    response.headers["Cache-Control"] = "no-store"
     incident, artifacts, manifests, captures = service.list_evidence(user, incident_id)
     return schemas.EvidenceDetailResponse(
         incident_id=incident.id,
@@ -57,12 +64,14 @@ def download_artifact(
     service: EvidenceService = Depends(get_evidence_service),
 ) -> Response:
     result = service.download_artifact(user, artifact_id, disposition)
-    return Response(
-        content=result.data,
+    return StreamingResponse(
+        result.stream,
         media_type=result.content_type,
         headers={
             "Content-Disposition": f'attachment; filename="{result.filename}"',
+            "Content-Length": str(result.size),
             "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
         },
     )
 
@@ -83,6 +92,7 @@ def download_manifest(
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
         },
     )
 
@@ -98,6 +108,6 @@ def export_evidence(
         result.path,
         media_type="application/zip",
         filename=result.filename,
-        headers={"X-Content-Type-Options": "nosniff"},
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
         background=BackgroundTask(_remove_file, str(result.path)),
     )

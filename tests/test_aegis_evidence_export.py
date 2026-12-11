@@ -11,6 +11,7 @@ import time
 import zipfile
 import zlib
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -22,11 +23,12 @@ from test_aegis_evidence_api import DB_REQUIRED, FakeStorage, Seed
 from aegis.api.main import app
 from aegis.common.config import Settings
 from aegis.common.db import get_session
-from aegis.common.models.enums import CustodyAction, CustodyTargetType, Severity
-from aegis.common.models.incidents import Incident
+from aegis.common.models.enums import CustodyAction, CustodyTargetType, IncidentEventType, Severity
+from aegis.common.models.incidents import Incident, IncidentEvent
 from aegis.common.models.ops import CustodyLog, EvidenceArtifact, EvidenceManifest
 from aegis.common.storage import ObjectStorage, get_object_storage
 from aegis.evidence.export import sweep_stale_export_files, verify_md_text, write_export_zip
+from aegis.evidence.store import write_manifest_version
 from aegis.evidence.verify import verify_export
 
 
@@ -157,6 +159,9 @@ def test_export_zip_inventory_custody_and_verify_round_trip(
         assert response.status_code == 200, response.text
         assert response.headers["content-disposition"].startswith("attachment")
         assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["cache-control"] == "no-store"
+        assert storage.stream_closed
+        assert storage.stream_close_count >= 2
 
         archive = zipfile.ZipFile(io.BytesIO(response.content))
         names = set(archive.namelist())
@@ -282,6 +287,90 @@ def test_viewer_cannot_export_and_unscoped_lead_gets_404(client: TestClient, pg_
                 ).scalars()
             )
         assert rows == []
+
+
+@DB_REQUIRED
+def test_export_without_evidence_is_conflict_and_manifest_only_export_is_allowed(
+    client: TestClient, pg_engine, storage: FakeStorage, tmp_path: Path
+) -> None:
+    with Seed(pg_engine, storage) as seed:
+        incident_id, _ = seed.make_incident(vip_id=seed.vip_a)
+
+        empty = client.post(f"/incidents/{incident_id}/evidence/export", headers=seed.auth("analyst"))
+        assert empty.status_code == 409, empty.text
+        assert empty.json() == {"detail": "incident has no evidence to export"}
+        assert seed.custody(seed.user_ids_by_role["analyst"]) == []
+
+        with Session(pg_engine) as session:
+            write_manifest_version(
+                session,
+                storage,
+                incident_id,
+                "https://example.invalid/post/1",
+                captured_at=datetime(2026, 10, 13, 12, 0, 0, tzinfo=UTC),
+            )
+            session.commit()
+
+        allowed = client.post(f"/incidents/{incident_id}/evidence/export", headers=seed.auth("analyst"))
+        assert allowed.status_code == 200, allowed.text
+        zip_path = tmp_path / "manifest-only.zip"
+        try:
+            zip_path.write_bytes(allowed.content)
+            report = verify_export(zip_path)
+            assert report.ok, report.render()
+            assert report.manifest_count == 1
+            assert report.artifact_count == 0
+        finally:
+            zip_path.unlink(missing_ok=True)
+
+
+@DB_REQUIRED
+def test_export_timeline_redacts_other_vip_for_scoped_exporter_only(
+    client: TestClient, pg_engine, storage: FakeStorage
+) -> None:
+    with Seed(pg_engine, storage) as seed:
+        incident_id, _ = seed.make_incident(vip_id=seed.vip_a, with_both_vips=True)
+        with Session(pg_engine) as session:
+            session.add(
+                IncidentEvent(
+                    incident_id=incident_id,
+                    at=datetime(2026, 10, 13, 12, 0, 0, tzinfo=UTC),
+                    actor_id=seed.user_ids_by_role["analyst"],
+                    event_type=IncidentEventType.NOTE,
+                    reason=f"Other Vip {seed.suffix} contacted Scope Vip {seed.suffix}",
+                )
+            )
+            session.commit()
+        seed.add_evidence(incident_id)
+
+        scoped = client.post(f"/incidents/{incident_id}/evidence/export", headers=seed.auth("analyst"))
+        assert scoped.status_code == 200, scoped.text
+        scoped_archive = zipfile.ZipFile(io.BytesIO(scoped.content))
+        scoped_text = "".join(_pdf_text(scoped_archive.read("summary.pdf")).split())
+        assert f"OtherVip{seed.suffix}" not in scoped_text
+        assert "[otherVIP]" in scoped_text
+        assert f"ScopeVip{seed.suffix}" in scoped_text
+
+        admin = client.post(f"/incidents/{incident_id}/evidence/export", headers=seed.auth("admin"))
+        assert admin.status_code == 200, admin.text
+        admin_archive = zipfile.ZipFile(io.BytesIO(admin.content))
+        admin_text = "".join(_pdf_text(admin_archive.read("summary.pdf")).split())
+        assert f"OtherVip{seed.suffix}" in admin_text
+        assert f"ScopeVip{seed.suffix}" in admin_text
+
+
+@DB_REQUIRED
+def test_export_with_tampered_stored_artifact_fails_integrity_without_custody(
+    client: TestClient, pg_engine, storage: FakeStorage
+) -> None:
+    with Seed(pg_engine, storage) as seed:
+        incident_id, _ = seed.make_incident(vip_id=seed.vip_a)
+        shot, _html, _version = seed.add_evidence(incident_id)
+        storage.objects[(storage.evidence_bucket, shot.object_key)] = b"tampered-bytes"
+
+        response = client.post(f"/incidents/{incident_id}/evidence/export", headers=seed.auth("analyst"))
+        assert response.status_code == 500, response.text
+        assert seed.custody(seed.user_ids_by_role["analyst"]) == []
 
 
 MINIO_REQUIRED = pytest.mark.skipif(

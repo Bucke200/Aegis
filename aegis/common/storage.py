@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import io
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -140,6 +141,20 @@ class ObjectStorage:
         response = self.client.get_object(bucket, object_key)
         try:
             return bytes(response.read())
+        finally:
+            response.close()
+            response.release_conn()
+
+    def stream_bytes(self, bucket: str, object_key: str, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+        """Yield an object's contents in chunks, releasing the response when exhausted or closed."""
+
+        response = self.client.get_object(bucket, object_key)
+        try:
+            while True:
+                chunk = response.read(chunk_size)
+                if not chunk:
+                    break
+                yield chunk
         finally:
             response.close()
             response.release_conn()
