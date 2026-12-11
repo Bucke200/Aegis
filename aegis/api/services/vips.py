@@ -39,11 +39,13 @@ class DuplicateVipConfigError(ValueError):
     """Raised when a change would create a duplicate configuration row."""
 
 
-def bump_config_version(session: Session, vip: VIP, change: str) -> None:
+def bump_config_version(session: Session, vip: VIP, change: str, changed_fields: list[str] | None = None) -> None:
     """Increment the VIP config version and enqueue a ``config.changed`` event."""
 
     vip.config_version += 1
-    event = ConfigChangedEvent(vip_id=vip.id, config_version=vip.config_version, change=change)
+    event = ConfigChangedEvent(
+        vip_id=vip.id, config_version=vip.config_version, change=change, changed_fields=changed_fields
+    )
     enqueue(session, CONFIG_CHANGED, event.model_dump(mode="json", by_alias=True))
 
 
@@ -58,6 +60,7 @@ class VipService:
             name=payload.name,
             sensitivity=payload.sensitivity,
             monitoring_active=payload.monitoring_active,
+            impersonation_threshold=payload.impersonation_threshold,
         )
         self.session.add(vip)
         self.session.flush()
@@ -92,6 +95,15 @@ class VipService:
         if payload.sensitivity is not None and payload.sensitivity != vip.sensitivity:
             changes["sensitivity"] = {"from": vip.sensitivity.value, "to": payload.sensitivity.value}
             vip.sensitivity = payload.sensitivity
+        if (
+            payload.impersonation_threshold is not None
+            and payload.impersonation_threshold != vip.impersonation_threshold
+        ):
+            changes["impersonation_threshold"] = {
+                "from": vip.impersonation_threshold,
+                "to": payload.impersonation_threshold,
+            }
+            vip.impersonation_threshold = payload.impersonation_threshold
 
         monitoring_changed = (
             payload.monitoring_active is not None and payload.monitoring_active != vip.monitoring_active
@@ -110,7 +122,7 @@ class VipService:
             action = "vip.monitoring_resumed" if payload.monitoring_active else "vip.monitoring_paused"
         else:
             action = "vip.updated"
-        self._bump(vip, action)
+        self._bump(vip, action, changed_fields=sorted(changes))
         record(self.session, action=action, target=str(vip.id), details=changes)
         self.session.flush()
         return vip
@@ -290,8 +302,8 @@ class VipService:
             details=details,
         )
 
-    def _bump(self, vip: VIP, change: str) -> None:
-        bump_config_version(self.session, vip, change)
+    def _bump(self, vip: VIP, change: str, changed_fields: list[str] | None = None) -> None:
+        bump_config_version(self.session, vip, change, changed_fields=changed_fields)
 
     def list_reference_media(self, vip_id: uuid.UUID) -> list[ReferenceMedia]:
         self.get_vip(vip_id)

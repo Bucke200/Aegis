@@ -84,8 +84,21 @@ def test_config_changed_event_round_trips() -> None:
 
     assert payload["schema"] == 1
     assert "schema_version" not in payload
-    assert set(payload) == {"schema", "vip_id", "config_version", "change"}
+    assert set(payload) == {"schema", "vip_id", "config_version", "change", "changed_fields"}
     assert parse_config_changed(payload) == event
+
+
+def test_config_changed_event_changed_fields_round_trip_and_legacy_payload() -> None:
+    vip_id = uuid.uuid4()
+    event = ConfigChangedEvent(
+        vip_id=vip_id, config_version=4, change="vip.updated", changed_fields=["impersonation_threshold"]
+    )
+    payload = event.model_dump(mode="json", by_alias=True)
+    assert payload["changed_fields"] == ["impersonation_threshold"]
+    assert parse_config_changed(payload) == event
+
+    legacy = parse_config_changed({"vip_id": str(vip_id), "config_version": 1, "change": "vip.alias_added"})
+    assert legacy.changed_fields is None
 
 
 def test_config_changed_defaults_missing_schema_to_1() -> None:

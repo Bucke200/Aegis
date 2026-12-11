@@ -9,6 +9,7 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -43,6 +44,7 @@ class VIP(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
     monitoring_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     scoring_config_version: Mapped[int | None] = mapped_column(ForeignKey("scoring_configs.version"), nullable=True)
     config_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    impersonation_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=0.70, server_default="0.70")
 
 
 class VipAlias(Base):

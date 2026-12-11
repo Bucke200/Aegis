@@ -138,6 +138,8 @@ class Settings(BaseSettings):
     media_keyframe_min_gap_seconds: float = 2.0
     media_keyframe_max_frames: int = 30
     media_keyframe_timeout_seconds: float = 120.0
+    impersonation_prescreen_threshold: float = 0.35
+    impersonation_pending_timeout_minutes: int = 10
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod
