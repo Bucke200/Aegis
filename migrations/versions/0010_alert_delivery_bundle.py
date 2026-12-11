@@ -38,6 +38,11 @@ def upgrade() -> None:
         "alert_deliveries",
         ["status", "next_attempt_at"],
     )
+    op.create_index(
+        "ix_alert_deliveries_status_updated_at",
+        "alert_deliveries",
+        ["status", "updated_at"],
+    )
     op.drop_constraint("alert_delivery_status", "alert_deliveries", type_="check")
     op.create_check_constraint(
         "alert_delivery_status",
@@ -55,6 +60,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index("uq_users_slack_user_id", table_name="users")
+    op.drop_index("ix_alert_deliveries_status_updated_at", table_name="alert_deliveries")
     op.drop_index("ix_alert_deliveries_status_next_attempt_at", table_name="alert_deliveries")
     op.execute("DELETE FROM alert_deliveries WHERE alert_id IS NULL")
     op.execute("UPDATE alert_deliveries SET status = 'pending' WHERE status = 'sending'")

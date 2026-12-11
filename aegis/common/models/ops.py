@@ -188,7 +188,10 @@ class Alert(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
 
 class AlertDelivery(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "alert_deliveries"
-    __table_args__ = (Index("ix_alert_deliveries_status_next_attempt_at", "status", "next_attempt_at"),)
+    __table_args__ = (
+        Index("ix_alert_deliveries_status_next_attempt_at", "status", "next_attempt_at"),
+        Index("ix_alert_deliveries_status_updated_at", "status", "updated_at"),
+    )
 
     alert_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("alerts.id", ondelete="CASCADE"), nullable=True)
     channel: Mapped[AlertChannel] = mapped_column(enum_column(AlertChannel, name="alert_channel"), nullable=False)
