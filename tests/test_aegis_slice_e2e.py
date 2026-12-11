@@ -610,9 +610,6 @@ def test_slice_replay_capture_alert_export_end_to_end(pg_engine: Engine, tmp_pat
             )
             alert_id = alert["id"]
             alert_created_at = alert["created_at"]
-            ack = client.post(f"/alerts/{alert_id}/acknowledge", headers=headers)
-            assert ack.status_code == 200, ack.text
-            assert ack.json()["acknowledged_at"] is not None
 
             def _deliveries_sent() -> Any:
                 current = _alert_for_incident(pg_engine, critical_incident_id)
@@ -653,6 +650,10 @@ def test_slice_replay_capture_alert_export_end_to_end(pg_engine: Engine, tmp_pat
                 path.endswith("/chat.postMessage") and payload.get("channel") == SLACK_CHANNEL
                 for path, payload in slack_posts
             ), f"no chat.postMessage to {SLACK_CHANNEL} recorded by the Slack mock: {slack_posts!r}"
+
+            ack = client.post(f"/alerts/{alert_id}/acknowledge", headers=headers)
+            assert ack.status_code == 200, ack.text
+            assert ack.json()["acknowledged_at"] is not None
 
             for incident_id, label in ((critical_incident_id, "critical"), (medium_incident_id, "medium")):
 
