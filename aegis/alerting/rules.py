@@ -76,9 +76,16 @@ def threshold_fires(rule: AlertRule, event: IncidentEvent, event_type: str | Non
 
 
 def _zone_for(name: str | None) -> ZoneInfo:
+    """The rule's zone, falling back to Asia/Kolkata when it is unusable.
+
+    A missing or malformed zone name never fails a rule evaluation: the
+    fallback zone is used and the malformed value is logged.
+    """
+
     try:
         return ZoneInfo(name or DEFAULT_TIMEZONE)
     except (ZoneInfoNotFoundError, ValueError):
+        get_logger("alerting.rules").warning("alert_rule_timezone_malformed", timezone=name)
         return ZoneInfo(DEFAULT_TIMEZONE)
 
 

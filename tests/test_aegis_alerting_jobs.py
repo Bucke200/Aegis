@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import structlog
 from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session
 
@@ -34,6 +37,21 @@ DB_REQUIRED = pytest.mark.skipif(
 )
 
 BASE = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def stdlib_structlog(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    previous = structlog.get_config()
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.make_filtering_bound_logger(logging.DEBUG),
+        cache_logger_on_first_use=False,
+    )
+    monkeypatch.setattr(jobs_module, "_log", structlog.get_logger("alerting.jobs"))
+    try:
+        yield
+    finally:
+        structlog.configure(**previous)
 
 
 class Fixture:
@@ -434,6 +452,115 @@ def test_escalation_slack_secondary_and_ignores_non_critical(pg_engine: Engine) 
         deliveries = _deliveries_for_recipient(pg_engine, "U_SECONDARY")
         assert len(deliveries) == 1
         assert deliveries[0].channel is AlertChannel.SLACK
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_escalation_ignores_secondary_for_user_rules(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    external = f"external-{uuid.uuid4().hex[:8]}@example.test"
+    owner_email = f"owner-{uuid.uuid4().hex[:8]}@example.test"
+    fixture.recipients.extend([external, owner_email])
+    try:
+        with Session(pg_engine) as session:
+            owner = User(
+                email=owner_email,
+                password_hash="x",
+                role=UserRole.ANALYST,
+            )
+            session.add(owner)
+            session.flush()
+            fixture.user_ids.append(owner.id)
+            rule = AlertRule(
+                scope=AlertScope.USER,
+                scope_id=owner.id,
+                min_severity=Severity.LOW,
+                enabled=True,
+                escalation_after=1,
+                secondary_recipient=f"email:{external}",
+                digest_interval=DigestInterval.HOURLY,
+                timezone="UTC",
+                recipients=[],
+            )
+            session.add(rule)
+            session.flush()
+            fixture.rule_ids.append(rule.id)
+            alert = fixture.make_alert(session, rule_id=rule.id, created_at=BASE - timedelta(minutes=5))
+            session.commit()
+            alert_id = alert.id
+
+        with Session(pg_engine) as session:
+            assert escalate_alerts(session, now=BASE) == 1
+            session.commit()
+
+        assert _deliveries_for_recipient(pg_engine, external) == []
+        owner_deliveries = _deliveries_for_recipient(pg_engine, owner_email)
+        assert len(owner_deliveries) == 1
+        assert owner_deliveries[0].kind is AlertDeliveryKind.ESCALATION
+        assert owner_deliveries[0].alert_id == alert_id
+        assert owner_deliveries[0].channel is AlertChannel.EMAIL
+        assert _load_alert(pg_engine, alert_id).escalated_at == BASE
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_digest_without_recipients_closes_alerts_once(
+    pg_engine: Engine,
+    caplog: pytest.LogCaptureFixture,
+    stdlib_structlog: None,
+) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            owner = User(
+                email=f"digest-owner-{uuid.uuid4().hex[:8]}@example.test",
+                password_hash="x",
+                role=UserRole.ANALYST,
+                is_active=False,
+            )
+            session.add(owner)
+            session.flush()
+            fixture.user_ids.append(owner.id)
+            rule = AlertRule(
+                scope=AlertScope.USER,
+                scope_id=owner.id,
+                min_severity=Severity.LOW,
+                enabled=True,
+                digest_interval=DigestInterval.HOURLY,
+                timezone="UTC",
+                recipients=[],
+            )
+            session.add(rule)
+            session.flush()
+            fixture.rule_ids.append(rule.id)
+            alert = fixture.make_alert(
+                session,
+                rule_id=rule.id,
+                kind=AlertKind.DIGEST,
+                severity=Severity.HIGH,
+                created_at=BASE.replace(minute=3),
+            )
+            session.commit()
+            alert_id = alert.id
+            rule_id = rule.id
+
+        run_time = BASE.replace(minute=6)
+        with caplog.at_level(logging.WARNING), Session(pg_engine) as session:
+            assert send_hourly_digests(session, now=run_time) == 0
+            session.commit()
+        assert _load_alert(pg_engine, alert_id).digest_sent_at == run_time
+        warnings = [record for record in caplog.records if "alert_digest_closed_no_recipients" in record.getMessage()]
+        assert len(warnings) == 1
+        assert str(rule_id) in warnings[0].getMessage()
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING), Session(pg_engine) as session:
+            assert send_hourly_digests(session, now=run_time + timedelta(minutes=10)) == 0
+            session.commit()
+        assert not [record for record in caplog.records if "alert_digest_closed_no_recipients" in record.getMessage()]
+        assert _load_alert(pg_engine, alert_id).digest_sent_at == run_time
     finally:
         fixture.cleanup()
 
