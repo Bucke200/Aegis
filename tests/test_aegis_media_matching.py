@@ -28,6 +28,7 @@ from aegis.common.models.enums import (
 from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP, ReferenceMedia
 from aegis.common.storage import media_object_key, sha256_hex
+from aegis.pipeline import media_backfill as media_backfill_module
 from aegis.pipeline.matching import (
     apply_media_matches,
     clip_match_confidence,
@@ -36,7 +37,7 @@ from aegis.pipeline.matching import (
     is_repurposed,
     match_confidence,
 )
-from aegis.pipeline.media_backfill import backfill_media_embeddings
+from aegis.pipeline.media_backfill import BackfillResult, backfill_media_embeddings
 
 DB_REQUIRED = pytest.mark.skipif(
     not os.environ.get("AEGIS_TEST_DATABASE_URL"),
@@ -1009,6 +1010,7 @@ def test_backfill_fills_null_embeddings_and_second_run_noops(db_session: Session
         first = backfill_media_embeddings(storage=storage, embedder=embedder, session_factory=factory)
         assert first.reference_updated == 1
         assert first.media_updated == 1
+        assert first.failures == 0
 
         db_session.rollback()
         filled_reference = db_session.get(ReferenceMedia, reference_id)
@@ -1032,6 +1034,95 @@ def test_backfill_fills_null_embeddings_and_second_run_noops(db_session: Session
         second = backfill_media_embeddings(storage=storage, embedder=embedder, session_factory=factory)
         assert second.reference_updated == 0
         assert second.media_updated == 0
+        assert second.failures == 0
         assert len(embedder.calls) == calls_after_first
     finally:
         _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+class _FlakyEmbedder:
+    def __init__(self, fail_sha: str) -> None:
+        self.fail_sha = fail_sha
+        self.calls: list[bytes] = []
+
+    def embed(self, data: bytes) -> list[float]:
+        self.calls.append(data)
+        if sha256_hex(data) == self.fail_sha:
+            raise RuntimeError("embed boom")
+        return _vector(1.0)
+
+
+@DB_REQUIRED
+def test_backfill_embedder_failure_isolated_per_row(db_session: Session, pg_engine: Any) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        vip = _add_vip(db_session, vip_ids)
+        db_session.commit()
+        storage = FakeBackfillStorage()
+        payloads = [b"backfill-flaky-row-1", b"backfill-flaky-row-2", b"backfill-flaky-row-3"]
+        reference_ids: list[uuid.UUID] = []
+        for payload in payloads:
+            digest = sha256_hex(payload)
+            key = f"reference/{vip.id}/{digest}"
+            storage.objects[(storage.media_bucket, key)] = payload
+            row = ReferenceMedia(
+                vip_id=vip.id,
+                object_key=key,
+                kind=ReferenceMediaKind.PORTRAIT,
+                phash="0" * 16,
+                dhash="0" * 16,
+                embedding=None,
+            )
+            db_session.add(row)
+            db_session.commit()
+            reference_ids.append(row.id)
+        failed_id = reference_ids[1]
+        embedder = _FlakyEmbedder(sha256_hex(payloads[1]))
+        factory = lambda: Session(pg_engine)  # noqa: E731
+        result = backfill_media_embeddings(storage=storage, embedder=embedder, session_factory=factory)
+        assert result.reference_updated == 2
+        assert result.media_updated == 0
+        assert result.failures == 1
+
+        db_session.rollback()
+        db_session.expire_all()
+        for reference_id in reference_ids:
+            row = db_session.get(ReferenceMedia, reference_id)
+            assert row is not None
+            if reference_id == failed_id:
+                assert row.embedding is None
+            else:
+                assert row.embedding is not None
+    finally:
+        _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+def test_backfill_main_exits_nonzero_on_failures(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class _FakeStorageFactory:
+        @classmethod
+        def from_settings(cls, settings: Any) -> Any:
+            return object()
+
+    monkeypatch.setattr(media_backfill_module, "configure_logging", lambda: None)
+    monkeypatch.setattr(media_backfill_module, "get_settings", lambda: object())
+    monkeypatch.setattr(media_backfill_module, "ObjectStorage", _FakeStorageFactory)
+    monkeypatch.setattr(media_backfill_module, "get_media_embedder", lambda settings: object())
+    monkeypatch.setattr(media_backfill_module, "get_session_factory", lambda: lambda: None)
+    monkeypatch.setattr(
+        media_backfill_module,
+        "backfill_media_embeddings",
+        lambda **kwargs: BackfillResult(reference_updated=2, media_updated=0, failures=1),
+    )
+    assert media_backfill_module.main() == 1
+    assert "failures=1" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        media_backfill_module,
+        "backfill_media_embeddings",
+        lambda **kwargs: BackfillResult(reference_updated=2, media_updated=0, failures=0),
+    )
+    assert media_backfill_module.main() == 0
+    assert "failures=0" in capsys.readouterr().out

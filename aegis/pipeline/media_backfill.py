@@ -44,6 +44,7 @@ class BackfillStorage(Protocol):
 class BackfillResult:
     reference_updated: int
     media_updated: int
+    failures: int = 0
 
 
 @contextmanager
@@ -152,11 +153,26 @@ def backfill_media_embeddings(
             ).scalars()
         )
 
-    reference_updated = sum(
-        1 for reference_id in reference_ids if _backfill_reference(storage, embedder, session_factory, reference_id)
-    )
-    media_updated = sum(1 for media_id in media_ids if _backfill_media(storage, embedder, session_factory, media_id))
-    return BackfillResult(reference_updated=reference_updated, media_updated=media_updated)
+    reference_updated = 0
+    media_updated = 0
+    failures = 0
+    for reference_id in reference_ids:
+        try:
+            if _backfill_reference(storage, embedder, session_factory, reference_id):
+                reference_updated += 1
+        except Exception as error:
+            failures += 1
+            get_logger(__name__).warning(
+                "media_backfill_reference_failed", reference_id=str(reference_id), error=str(error)
+            )
+    for media_id in media_ids:
+        try:
+            if _backfill_media(storage, embedder, session_factory, media_id):
+                media_updated += 1
+        except Exception as error:
+            failures += 1
+            get_logger(__name__).warning("media_backfill_media_failed", media_id=str(media_id), error=str(error))
+    return BackfillResult(reference_updated=reference_updated, media_updated=media_updated, failures=failures)
 
 
 def main() -> int:
@@ -170,8 +186,10 @@ def main() -> int:
         embedder=get_media_embedder(settings),
         session_factory=get_session_factory(),
     )
-    print(f"backfilled reference_media={result.reference_updated} media={result.media_updated}")
-    return 0
+    print(
+        f"backfilled reference_media={result.reference_updated} media={result.media_updated} failures={result.failures}"
+    )
+    return 1 if result.failures > 0 else 0
 
 
 if __name__ == "__main__":
