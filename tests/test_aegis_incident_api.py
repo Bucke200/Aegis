@@ -793,3 +793,46 @@ def test_payload_includes_vip_item_and_assignee(client: TestClient, context: dic
         )
     assert payload is not None
     assert payload["vip_ids"] == [context["vip_a"]]
+
+
+@DB_REQUIRED
+def test_source_removed_serializes_on_list_detail_and_mutation_views(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    with Session(pg_engine) as session:
+        item = _create_item(session, "source removed flag item", seed=170)
+        incident = _create_incident(session, item, context["vip_a_uuid"])
+        session.commit()
+        incident_id = str(incident.id)
+
+    listed = client.get("/incidents", headers=_auth(context, "lead"))
+    assert listed.status_code == 200, listed.text
+    row = next(item for item in listed.json()["items"] if item["id"] == incident_id)
+    assert row["source_removed"] is False
+
+    detail = client.get(f"/incidents/{incident_id}", headers=_auth(context, "lead"))
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["incident"]["source_removed"] is False
+
+    with Session(pg_engine) as session:
+        flagged = session.get(Incident, uuid.UUID(incident_id))
+        assert flagged is not None
+        flagged.source_removed = True
+        session.commit()
+
+    listed_after = client.get("/incidents", headers=_auth(context, "lead"))
+    assert listed_after.status_code == 200, listed_after.text
+    row_after = next(item for item in listed_after.json()["items"] if item["id"] == incident_id)
+    assert row_after["source_removed"] is True
+
+    detail_after = client.get(f"/incidents/{incident_id}", headers=_auth(context, "lead"))
+    assert detail_after.status_code == 200, detail_after.text
+    assert detail_after.json()["incident"]["source_removed"] is True
+
+    transition = client.post(
+        f"/incidents/{incident_id}/status",
+        json={"status": "under_review"},
+        headers=_auth(context, "lead"),
+    )
+    assert transition.status_code == 200, transition.text
+    assert transition.json()["source_removed"] is True
