@@ -14,6 +14,7 @@ import structlog
 from sqlalchemy import Engine, delete
 from sqlalchemy.orm import Session
 
+import aegis.alerting.rules as rules_module
 from aegis.alerting.rules import (
     decision_kind,
     evaluate_rule,
@@ -274,6 +275,28 @@ def test_malformed_quiet_hours_fails_open_with_warning(
         assert is_in_quiet_hours(rule, datetime(2026, 10, 13, 18, 0, tzinfo=UTC)) is False
 
     warnings = [record for record in caplog.records if "alert_quiet_hours_malformed" in record.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_malformed_timezone_warns_once_per_name(
+    caplog: pytest.LogCaptureFixture, stdlib_structlog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rules_module, "_warned_timezones", set())
+    rule = make_rule(quiet_hours={"start": "22:00", "end": "06:00"}, timezone="Not/AZone")
+    other = make_rule(quiet_hours={"start": "22:00", "end": "06:00"}, timezone="Also/Bad")
+
+    with caplog.at_level(logging.WARNING):
+        assert is_in_quiet_hours(rule, datetime(2026, 10, 13, 12, 0, tzinfo=UTC)) is False
+        assert is_in_quiet_hours(rule, datetime(2026, 10, 13, 13, 0, tzinfo=UTC)) is False
+
+    warnings = [record for record in caplog.records if "alert_rule_timezone_malformed" in record.getMessage()]
+    assert len(warnings) == 1
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert is_in_quiet_hours(other, datetime(2026, 10, 13, 12, 0, tzinfo=UTC)) is False
+
+    warnings = [record for record in caplog.records if "alert_rule_timezone_malformed" in record.getMessage()]
     assert len(warnings) == 1
 
 

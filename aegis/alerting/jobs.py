@@ -31,19 +31,24 @@ _log = get_logger("alerting.jobs")
 HOURLY_BOUNDARY_MINUTE = 5
 DAILY_BOUNDARY = time(9, 0)
 SEVERITY_ORDER: tuple[Severity, ...] = (Severity.LOW, Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL)
+_warned_timezones: set[str] = set()
 
 
 def _zone_for(name: str | None) -> ZoneInfo:
     """The rule's zone, falling back to Asia/Kolkata when it is unusable.
 
     A missing or malformed zone name never fails a digest: the fallback zone
-    is used and the malformed value is logged.
+    is used and the malformed value is logged once per distinct name for the
+    lifetime of the process.
     """
 
     try:
         return ZoneInfo(name or DEFAULT_TIMEZONE)
     except (ZoneInfoNotFoundError, ValueError):
-        _log.warning("alert_rule_timezone_malformed", timezone=name)
+        key = name or ""
+        if key not in _warned_timezones:
+            _warned_timezones.add(key)
+            _log.warning("alert_rule_timezone_malformed", timezone=name)
         return ZoneInfo(DEFAULT_TIMEZONE)
 
 

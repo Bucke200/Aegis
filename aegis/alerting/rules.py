@@ -21,6 +21,7 @@ from aegis.common.models.ops import AlertRule, User
 DEFAULT_TIMEZONE = "Asia/Kolkata"
 SEVERITY_ORDER: tuple[Severity, ...] = (Severity.LOW, Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL)
 CREATED_EVENT_TYPE = "incident.created"
+_warned_timezones: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -79,13 +80,17 @@ def _zone_for(name: str | None) -> ZoneInfo:
     """The rule's zone, falling back to Asia/Kolkata when it is unusable.
 
     A missing or malformed zone name never fails a rule evaluation: the
-    fallback zone is used and the malformed value is logged.
+    fallback zone is used and the malformed value is logged once per distinct
+    name for the lifetime of the process.
     """
 
     try:
         return ZoneInfo(name or DEFAULT_TIMEZONE)
     except (ZoneInfoNotFoundError, ValueError):
-        get_logger("alerting.rules").warning("alert_rule_timezone_malformed", timezone=name)
+        key = name or ""
+        if key not in _warned_timezones:
+            _warned_timezones.add(key)
+            get_logger("alerting.rules").warning("alert_rule_timezone_malformed", timezone=name)
         return ZoneInfo(DEFAULT_TIMEZONE)
 
 

@@ -456,6 +456,27 @@ def test_escalation_slack_secondary_and_ignores_non_critical(pg_engine: Engine) 
         fixture.cleanup()
 
 
+def test_malformed_timezone_warns_once_per_name(
+    caplog: pytest.LogCaptureFixture,
+    stdlib_structlog: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jobs_module, "_warned_timezones", set())
+    with caplog.at_level(logging.WARNING):
+        digest_boundary_before(BASE, "Not/AZone", DigestInterval.HOURLY)
+        digest_boundary_before(BASE, "Not/AZone", DigestInterval.DAILY)
+
+    warnings = [record for record in caplog.records if "alert_rule_timezone_malformed" in record.getMessage()]
+    assert len(warnings) == 1
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        digest_boundary_before(BASE, "Also/Bad", DigestInterval.HOURLY)
+
+    warnings = [record for record in caplog.records if "alert_rule_timezone_malformed" in record.getMessage()]
+    assert len(warnings) == 1
+
+
 @DB_REQUIRED
 def test_escalation_ignores_secondary_for_user_rules(pg_engine: Engine) -> None:
     fixture = Fixture(pg_engine)
