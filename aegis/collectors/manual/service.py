@@ -35,13 +35,17 @@ from aegis.common.logging import get_logger
 from aegis.common.messaging import Producer, broker_channel
 from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import DiscoveredVia, Source, SubmissionKind, SubmissionStatus
-from aegis.common.models.reference import VIP
 from aegis.common.models.submissions import Submission
 from aegis.common.safe_fetch import BlockedDestinationError, FetchError, SafeFetcher
 from aegis.common.schemas import Author, Collection, Content, ItemV1, load_item
 from aegis.common.text import MAX_EXTRACTED_TEXT_CHARS, strip_control_chars
 from aegis.common.topology import ITEMS_RAW, MEDIA_ANALYZE
-from aegis.detectors.impersonation.prescreen import compute_profile_hash, run_prescreen
+from aegis.detectors.impersonation.prescreen import (
+    PrescreenCacheEntry,
+    compute_profile_hash,
+    run_prescreen,
+    store_prescreen_cache_entries,
+)
 
 SessionScopeFactory = Callable[[], AbstractContextManager[Session]]
 
@@ -124,6 +128,7 @@ class _Snapshot:
     extractor: str | None
     item_dedup_key: str | None
     status: SubmissionStatus
+    vip_id: uuid.UUID | None = None
 
 
 class ManualSubmissionService:
@@ -579,6 +584,8 @@ class ManualSubmissionService:
             Account.created_at_platform,
             Account.avatar_url,
         )
+        account_profile_jobs: list[MediaJob] = []
+        prescreen_cache_entries: tuple[PrescreenCacheEntry, ...] = ()
         with self._session_scope_factory() as session:
             (
                 account_id,
@@ -609,11 +616,13 @@ class ManualSubmissionService:
                 row.updated_at = self._clock()
             session.flush()
             account_row = session.get(Account, account_id)
-            account_profile_jobs: list[MediaJob] = []
             if account_row is not None:
                 account_row.profile_hash = merged_hash
-                vip_ids = list(session.execute(select(VIP.id).where(VIP.monitoring_active.is_(True))).scalars())
-                account_profile_jobs = run_prescreen(session, account_row, vip_ids)
+                if snapshot.vip_id is not None:
+                    outcome = run_prescreen(session, account_row, [snapshot.vip_id])
+                    account_profile_jobs = outcome.jobs
+                    prescreen_cache_entries = outcome.cache_entries
+        store_prescreen_cache_entries(prescreen_cache_entries)
         for job in account_profile_jobs:
             body = job.model_dump_json(by_alias=True).encode()
             try:
@@ -676,6 +685,7 @@ class ManualSubmissionService:
                 extractor=row.extractor,
                 item_dedup_key=row.item_dedup_key,
                 status=row.status,
+                vip_id=row.vip_id,
             )
 
     def _update(self, submission_id: uuid.UUID, **fields: Any) -> None:

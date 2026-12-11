@@ -238,7 +238,7 @@ def test_official_account_is_excluded(db_session: Session) -> None:
         official = db.official(vip, platform_id="official-1")
         account = db.account(platform_account_id=official.platform_account_id)
         db_session.flush()
-        jobs = run_prescreen(db_session, account, [vip.id], now=NOW)
+        jobs = run_prescreen(db_session, account, [vip.id], now=NOW).jobs
         row = db.score_row(account.id, vip.id)
         assert jobs == []
         assert row.state is ScoreState.SCREENED_OUT
@@ -256,7 +256,7 @@ def test_unverified_official_does_not_suppress_prescreen(db_session: Session) ->
         official = db.official(vip, platform_id="unverified-1", verified=False)
         account = db.account(platform_account_id=official.platform_account_id)
         db_session.flush()
-        jobs = run_prescreen(db_session, account, [vip.id], now=NOW)
+        jobs = run_prescreen(db_session, account, [vip.id], now=NOW).jobs
         row = db.score_row(account.id, vip.id)
         assert row.components != {"official_exclusion": True}
         assert row.prescreen_score is not None
@@ -282,7 +282,7 @@ def test_alias_token_bypasses_low_score(db_session: Session) -> None:
             verified=True,
         )
         db_session.flush()
-        jobs = run_prescreen(db_session, account, [vip.id], now=NOW)
+        jobs = run_prescreen(db_session, account, [vip.id], now=NOW).jobs
         row = db.score_row(account.id, vip.id)
         assert row.state is ScoreState.PENDING_EMBEDDINGS
         assert row.components["alias_token"] is True
@@ -322,12 +322,12 @@ def test_threshold_edge_is_inclusive(db_session: Session) -> None:
             verified=account.verified,
             source=account.source,
         )
-        jobs = run_prescreen(db_session, account, [vip.id], now=NOW, threshold=exact.prescreen_score)
+        jobs = run_prescreen(db_session, account, [vip.id], now=NOW, threshold=exact.prescreen_score).jobs
         if exact.prescreen_score > 0:
             assert db.score_row(account.id, vip.id).state is ScoreState.PENDING_EMBEDDINGS
             assert len(jobs) == 1
         else:
-            jobs = run_prescreen(db_session, account, [vip.id], now=NOW, threshold=0.0)
+            jobs = run_prescreen(db_session, account, [vip.id], now=NOW, threshold=0.0).jobs
             assert db.score_row(account.id, vip.id).state is ScoreState.PENDING_EMBEDDINGS
             assert jobs == []
     finally:
@@ -350,7 +350,7 @@ def test_screened_out_below_threshold(db_session: Session) -> None:
             verified=True,
         )
         db_session.flush()
-        jobs = run_prescreen(db_session, account, [vip.id], now=NOW)
+        jobs = run_prescreen(db_session, account, [vip.id], now=NOW).jobs
         row = db.score_row(account.id, vip.id)
         assert jobs == []
         assert row.state is ScoreState.SCREENED_OUT
@@ -370,13 +370,13 @@ def test_short_circuit_and_hash_change_represcreen(db_session: Session) -> None:
         db.official(vip)
         account = db.account()
         db_session.flush()
-        first_jobs = run_prescreen(db_session, account, [vip.id], now=NOW)
+        first_jobs = run_prescreen(db_session, account, [vip.id], now=NOW).jobs
         assert len(first_jobs) == 1
         first_components = dict(db.score_row(account.id, vip.id).components)
 
         account.handle = "zzzzqqqq"
         db_session.flush()
-        second_jobs = run_prescreen(db_session, account, [vip.id], now=NOW)
+        second_jobs = run_prescreen(db_session, account, [vip.id], now=NOW).jobs
         assert second_jobs == []
         assert db.score_row(account.id, vip.id).components == first_components
 
@@ -386,7 +386,7 @@ def test_short_circuit_and_hash_change_represcreen(db_session: Session) -> None:
         account.created_at_platform = NOW - timedelta(days=400)
         account.following = 10
         db_session.flush()
-        third_jobs = run_prescreen(db_session, account, [vip.id], now=NOW)
+        third_jobs = run_prescreen(db_session, account, [vip.id], now=NOW).jobs
         row = db.score_row(account.id, vip.id)
         assert third_jobs == []
         assert row.profile_hash == "hash-changed"
@@ -414,7 +414,7 @@ def test_multi_vip_rows_and_inactive_vip_skipped(db_session: Session) -> None:
         db.official(inactive)
         account = db.account()
         db_session.flush()
-        jobs = run_prescreen(db_session, account, [vip_a.id, vip_b.id, inactive.id], now=NOW)
+        jobs = run_prescreen(db_session, account, [vip_a.id, vip_b.id, inactive.id], now=NOW).jobs
         rows = list(
             db_session.execute(select(AccountVipScore).where(AccountVipScore.account_id == account.id)).scalars()
         )
@@ -440,7 +440,7 @@ def test_pending_for_three_vips_publishes_one_job_and_finalizes_all(db_session: 
             vips.append(vip)
         account = db.account()
         db_session.flush()
-        jobs = run_prescreen(db_session, account, [vip.id for vip in vips], now=NOW)
+        jobs = run_prescreen(db_session, account, [vip.id for vip in vips], now=NOW).jobs
         assert len(jobs) == 1
         assert jobs[0].account_id == account.id
         finalize_account(db_session, account.id, avatar_ready=True, bio_ready=True)
@@ -600,6 +600,7 @@ def test_manual_profile_runs_prescreen_and_publishes_job(pg_engine) -> None:
             normalized_url=f"https://x.com/xxashaexamplexx{suffix}",
             kind=SubmissionKind.PROFILE,
             submitted_by=user.id,
+            vip_id=vip.id,
             status=SubmissionStatus.QUEUED,
             analyst_text="profile bio text",
             item_dedup_key=f"manual-{suffix}",
@@ -691,11 +692,15 @@ def test_prepare_throughput_prescreen_within_ten_percent(
         iterations = 200
 
         def timed() -> float:
+            from aegis.detectors.impersonation.prescreen import store_prescreen_cache_entries
+
             start = time.perf_counter()
             for _ in range(iterations):
                 with Session(pg_engine) as session:
-                    prepare_analysis(session, {"item_id": str(item_id)}, resolver=resolver)
+                    context = prepare_analysis(session, {"item_id": str(item_id)}, resolver=resolver)
                     session.commit()
+                    if context is not None:
+                        store_prescreen_cache_entries(context.prescreen_cache_entries)
             return time.perf_counter() - start
 
         assert vip_id is not None
@@ -704,8 +709,10 @@ def test_prepare_throughput_prescreen_within_ten_percent(
         on_times: list[float] = []
         off_times: list[float] = []
 
-        def prescreen_off(*a: object, **k: object) -> list:
-            return []
+        def prescreen_off(*a: object, **k: object) -> object:
+            from aegis.detectors.impersonation.prescreen import PrescreenOutcome
+
+            return PrescreenOutcome()
 
         for round_index in range(3):
             if round_index % 2 == 0:
@@ -727,3 +734,263 @@ def test_prepare_throughput_prescreen_within_ten_percent(
             db_session.execute(delete(Item).where(Item.id.in_(item_ids)))
             db_session.commit()
         db.cleanup()
+
+
+def test_screen_cache_is_bounded_fifo() -> None:
+    from aegis.detectors.impersonation.prescreen import (
+        _SCREEN_CACHE,
+        PrescreenCacheEntry,
+        clear_prescreen_cache,
+        store_prescreen_cache_entries,
+    )
+
+    clear_prescreen_cache()
+    try:
+        entries = [
+            PrescreenCacheEntry(account_id=uuid.uuid4(), vip_id=uuid.uuid4(), profile_hash="hash", config_version=1)
+            for _ in range(10002)
+        ]
+        store_prescreen_cache_entries(entries)
+        assert len(_SCREEN_CACHE) == 10000
+        assert (entries[0].account_id, entries[0].vip_id) not in _SCREEN_CACHE
+        assert (entries[-1].account_id, entries[-1].vip_id) in _SCREEN_CACHE
+    finally:
+        clear_prescreen_cache()
+
+
+@DB_REQUIRED
+def test_prescreen_cache_not_populated_on_rollback(db_session: Session) -> None:
+    from aegis.detectors.impersonation.prescreen import _screen_cache_hit, clear_prescreen_cache
+
+    clear_prescreen_cache()
+    db = _Db(db_session)
+    try:
+        vip = db.vip()
+        db.alias(vip)
+        db.official(vip)
+        account = db.account()
+        db_session.flush()
+        outcome = run_prescreen(db_session, account, [vip.id], now=NOW)
+        assert len(outcome.jobs) == 1
+        assert _screen_cache_hit(account.id, vip.id, account.profile_hash, vip.config_version) is False
+        db_session.rollback()
+
+        vip2 = db.vip()
+        db.alias(vip2)
+        db.official(vip2)
+        account2 = db.account()
+        db_session.flush()
+        outcome2 = run_prescreen(db_session, account2, [vip2.id], now=NOW)
+        assert len(outcome2.jobs) == 1
+        assert db.score_row(account2.id, vip2.id).state is ScoreState.PENDING_EMBEDDINGS
+    finally:
+        clear_prescreen_cache()
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_cache_hit_prepare_issues_no_account_vip_scores_statements(pg_engine) -> None:
+    from sqlalchemy import event
+
+    from aegis.common.models.collected import ItemVip
+    from aegis.common.models.enums import ItemType, MatchSource
+    from aegis.detectors.impersonation.prescreen import clear_prescreen_cache
+    from aegis.pipeline.analysis import AnalysisWorker, VipConfigCache
+
+    clear_prescreen_cache()
+    suffix = uuid.uuid4().hex[:8]
+    vip_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    item_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            vip = VIP(name="Asha Example")
+            session.add(vip)
+            session.flush()
+            vip_id = vip.id
+            session.add(VipAlias(vip_id=vip.id, alias="Asha Example", kind=AliasKind.NAME))
+            session.add(
+                OfficialAccount(
+                    vip_id=vip.id,
+                    source=Source.X,
+                    platform_account_id=f"official-{suffix}",
+                    handle="asha_example",
+                    verified_at=NOW,
+                )
+            )
+            account = Account(
+                source=Source.X,
+                platform_account_id=f"acct-{suffix}",
+                handle="asha_example",
+                display_name="Asha Example",
+                bio="hello",
+                followers=10,
+                following=500,
+                verified=False,
+                self_labels=[],
+                discovered_via=DiscoveredVia.AUTHORED_ITEM,
+                profile_hash=f"hash-{suffix}",
+                avatar_url="https://cdn.example.invalid/avatar.png",
+            )
+            session.add(account)
+            session.flush()
+            account_id = account.id
+            item = Item(
+                source=Source.X,
+                platform_item_id=f"cachehit-{suffix}",
+                dedup_key=uuid.uuid4().hex,
+                item_type=ItemType.POST,
+                account_id=account.id,
+                url="https://example.invalid/cachehit",
+                text="Asha Example spoke today",
+                collected_at=NOW,
+                raw={},
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            session.add(ItemVip(item_id=item.id, vip_id=vip.id, match_confidence=1.0, match_source=MatchSource.ALIAS))
+            session.commit()
+
+        worker = AnalysisWorker(vip_config_cache=VipConfigCache(ttl_seconds=3600.0))
+        first = worker._prepare({"item_id": str(item_id)})
+        assert first is not None
+
+        statements: list[str] = []
+
+        def count_score_statements(conn, cursor, statement, parameters, context, executemany) -> None:
+            if "account_vip_scores" in statement:
+                statements.append(statement)
+
+        event.listen(pg_engine, "before_cursor_execute", count_score_statements)
+        try:
+            second = worker._prepare({"item_id": str(item_id)})
+        finally:
+            event.remove(pg_engine, "before_cursor_execute", count_score_statements)
+        assert second is not None
+        assert statements == []
+    finally:
+        clear_prescreen_cache()
+        with Session(pg_engine) as session:
+            session.rollback()
+            if item_id is not None:
+                session.execute(delete(Item).where(Item.id == item_id))
+            if account_id is not None:
+                session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_id))
+                session.execute(delete(Account).where(Account.id == account_id))
+            if vip_id is not None:
+                session.execute(delete(VIP).where(VIP.id == vip_id))
+            session.commit()
+
+
+@DB_REQUIRED
+def test_manual_profile_prescreens_only_submitted_vip(pg_engine) -> None:
+    import asyncio
+    import json as json_module
+
+    from sqlalchemy.orm import Session as PgSession
+
+    from aegis.collectors.manual.service import ManualSubmissionService
+    from aegis.common.db import session_scope
+    from aegis.common.models.enums import SubmissionKind, SubmissionStatus, UserRole
+    from aegis.common.models.ops import User
+    from aegis.common.models.submissions import Submission
+    from aegis.common.topology import MEDIA_ANALYZE
+
+    suffix = uuid.uuid4().hex[:8]
+    user_id: uuid.UUID | None = None
+    vip_a_id: uuid.UUID | None = None
+    vip_b_id: uuid.UUID | None = None
+    account_after: uuid.UUID | None = None
+    with PgSession(pg_engine) as session:
+        user = User(email=f"manual-{suffix}@example.test", password_hash="x", role=UserRole.ANALYST)
+        session.add(user)
+        session.flush()
+        user_id = user.id
+        vip_a = VIP(name="Asha Example")
+        session.add(vip_a)
+        session.flush()
+        vip_a_id = vip_a.id
+        session.add(VipAlias(vip_id=vip_a.id, alias="Asha Example", kind=AliasKind.NAME))
+        session.add(
+            OfficialAccount(
+                vip_id=vip_a.id,
+                source=Source.X,
+                platform_account_id=f"official-a-{suffix}",
+                handle="asha_example",
+                verified_at=NOW,
+            )
+        )
+        vip_b = VIP(name="Meera Solvane")
+        session.add(vip_b)
+        session.flush()
+        vip_b_id = vip_b.id
+        session.add(VipAlias(vip_id=vip_b.id, alias="Meera Solvane", kind=AliasKind.NAME))
+        session.add(
+            OfficialAccount(
+                vip_id=vip_b.id,
+                source=Source.X,
+                platform_account_id=f"official-b-{suffix}",
+                handle="meera_example",
+                verified_at=NOW,
+            )
+        )
+        submission = Submission(
+            url=f"https://x.com/xxashaexamplexx{suffix}",
+            normalized_url=f"https://x.com/xxashaexamplexx{suffix}",
+            kind=SubmissionKind.PROFILE,
+            submitted_by=user.id,
+            vip_id=vip_a.id,
+            status=SubmissionStatus.QUEUED,
+            analyst_text="profile bio text",
+            item_dedup_key=f"manual-{suffix}",
+        )
+        session.add(submission)
+        session.flush()
+        submission_id = submission.id
+        session.commit()
+
+    published: list[tuple[str, bytes]] = []
+
+    class FakeProducer:
+        async def publish_raw(self, queue_name: str, body: bytes, **kwargs: object) -> None:
+            published.append((queue_name, body))
+
+    service = ManualSubmissionService(session_scope_factory=session_scope, producer=FakeProducer())
+    try:
+        result = asyncio.run(service.process_submission(submission_id))
+        assert result is SubmissionStatus.PUBLISHED
+        media_publishes = [body for queue, body in published if queue == MEDIA_ANALYZE]
+        assert len(media_publishes) == 1
+        account_after = uuid.UUID(json_module.loads(media_publishes[0].decode())["account_id"])
+        with PgSession(pg_engine) as session:
+            rows_a = list(
+                session.execute(
+                    select(AccountVipScore).where(
+                        AccountVipScore.account_id == account_after, AccountVipScore.vip_id == vip_a_id
+                    )
+                ).scalars()
+            )
+            rows_b = list(
+                session.execute(
+                    select(AccountVipScore).where(
+                        AccountVipScore.account_id == account_after, AccountVipScore.vip_id == vip_b_id
+                    )
+                ).scalars()
+            )
+            assert len(rows_a) == 1
+            assert rows_a[0].state is ScoreState.PENDING_EMBEDDINGS
+            assert rows_b == []
+    finally:
+        with PgSession(pg_engine) as session:
+            if account_after is not None:
+                session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_after))
+                session.execute(delete(Account).where(Account.id == account_after))
+            session.execute(delete(Submission).where(Submission.id == submission_id))
+            if vip_a_id is not None:
+                session.execute(delete(VIP).where(VIP.id == vip_a_id))
+            if vip_b_id is not None:
+                session.execute(delete(VIP).where(VIP.id == vip_b_id))
+            if user_id is not None:
+                session.execute(delete(User).where(User.id == user_id))
+            session.commit()

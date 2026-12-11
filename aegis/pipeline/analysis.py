@@ -61,7 +61,12 @@ from aegis.common.topology import (
     MEDIA_ANALYZED,
     declare_topology,
 )
-from aegis.detectors.impersonation.prescreen import clear_prescreen_cache, run_prescreen
+from aegis.detectors.impersonation.prescreen import (
+    PrescreenCacheEntry,
+    clear_prescreen_cache,
+    run_prescreen,
+    store_prescreen_cache_entries,
+)
 from aegis.detectors.intent import INTENT_DETECTOR, IntentClassifier, OpenAICompatibleClient, run_stage2
 from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
 from aegis.detectors.persistence import upsert_detection
@@ -149,6 +154,7 @@ class AnalysisContext:
     rescore: bool
     stage1_passes: bool
     account_profile_jobs: list[MediaJob] = field(default_factory=list)
+    prescreen_cache_entries: tuple[PrescreenCacheEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -232,15 +238,16 @@ def prepare_analysis(
 
     account = session.get(Account, item.account_id) if item.account_id else None
     account_profile_jobs: list[MediaJob] = []
+    prescreen_cache_entries: tuple[PrescreenCacheEntry, ...] = ()
     if account is not None:
         vip_states = {
             link.vip_id: (link.config_version, link.monitoring_active)
             for link in links
             if link.config_version is not None
         }
-        account_profile_jobs = run_prescreen(
-            session, account, [link.vip_id for link in links], vip_states=vip_states or None
-        )
+        outcome = run_prescreen(session, account, [link.vip_id for link in links], vip_states=vip_states or None)
+        account_profile_jobs = outcome.jobs
+        prescreen_cache_entries = outcome.cache_entries
     vip_domains: dict[uuid.UUID, frozenset[str]] = {}
     if links:
         domain_rows = session.execute(
@@ -263,6 +270,7 @@ def prepare_analysis(
         rescore=bool(payload.get("rescore")),
         stage1_passes=stage1.passes,
         account_profile_jobs=account_profile_jobs,
+        prescreen_cache_entries=prescreen_cache_entries,
     )
 
 
@@ -741,68 +749,78 @@ class AnalysisWorker:
 
     def _prepare_media_ocr(self, item_id: uuid.UUID) -> _MediaOcrSnapshot:
         with session_scope() as session:
-            item = _load_item(session, item_id)
-            links = _vip_links(session, item.id)
-            account = session.get(Account, item.account_id) if item.account_id else None
-            account_profile_jobs: list[MediaJob] = []
-            if account is not None and links:
-                vip_states = {
-                    link.vip_id: (link.config_version, link.monitoring_active)
-                    for link in links
-                    if link.config_version is not None
-                }
-                account_profile_jobs = run_prescreen(
-                    session, account, [link.vip_id for link in links], vip_states=vip_states or None
-                )
-            context = AnalysisContext(
-                item_id=item.id,
-                text=item.text or "",
-                vip_names=[link.name or str(link.vip_id) for link in links],
-                links=links,
-                followers=account.followers if account and account.followers else 0,
-                engagement_total=_engagement_total(item.engagement),
-                rescore=True,
-                stage1_passes=False,
-                account_profile_jobs=account_profile_jobs,
-            )
-            ocr_text = item.ocr_text or ""
-            if not ocr_text.strip() or not links:
-                return _MediaOcrSnapshot(
-                    context=context,
-                    ocr_text=ocr_text,
-                    stage1_passes=False,
-                    aggregate_sha256=None,
-                    stage2_already_run=False,
-                )
-            result = run_stage1(
-                ocr_text,
-                None,
-                toxicity_scorer=self.toxicity_scorer,
-                input_variant=InputVariant.OCR_TEXT,
-            )
-            for draft in result.detections:
-                upsert_detection(session, draft, scope=DetectionScope.ITEM, item_id=item.id)
-            aggregate_sha256 = sha256_hex(ocr_text.encode("utf-8"))
-            stage2_rows = session.execute(
-                select(Detection).where(
-                    Detection.item_id == item.id,
-                    Detection.detector == INTENT_DETECTOR,
-                    Detection.input_variant == InputVariant.OCR_TEXT,
-                )
-            ).scalars()
-            stage2_already_run = any((row.details or {}).get("ocr_sha256") == aggregate_sha256 for row in stage2_rows)
+            snapshot = self._prepare_media_ocr_in(session, item_id)
+        store_prescreen_cache_entries(snapshot.context.prescreen_cache_entries)
+        return snapshot
+
+    def _prepare_media_ocr_in(self, session: Session, item_id: uuid.UUID) -> _MediaOcrSnapshot:
+        item = _load_item(session, item_id)
+        links = _vip_links(session, item.id)
+        account = session.get(Account, item.account_id) if item.account_id else None
+        account_profile_jobs: list[MediaJob] = []
+        prescreen_cache_entries: tuple[PrescreenCacheEntry, ...] = ()
+        if account is not None and links:
+            vip_states = {
+                link.vip_id: (link.config_version, link.monitoring_active)
+                for link in links
+                if link.config_version is not None
+            }
+            outcome = run_prescreen(session, account, [link.vip_id for link in links], vip_states=vip_states or None)
+            account_profile_jobs = outcome.jobs
+            prescreen_cache_entries = outcome.cache_entries
+        context = AnalysisContext(
+            item_id=item.id,
+            text=item.text or "",
+            vip_names=[link.name or str(link.vip_id) for link in links],
+            links=links,
+            followers=account.followers if account and account.followers else 0,
+            engagement_total=_engagement_total(item.engagement),
+            rescore=True,
+            stage1_passes=False,
+            account_profile_jobs=account_profile_jobs,
+            prescreen_cache_entries=prescreen_cache_entries,
+        )
+        ocr_text = item.ocr_text or ""
+        if not ocr_text.strip() or not links:
             return _MediaOcrSnapshot(
                 context=context,
                 ocr_text=ocr_text,
-                stage1_passes=result.passes,
-                aggregate_sha256=aggregate_sha256,
-                stage2_already_run=stage2_already_run,
+                stage1_passes=False,
+                aggregate_sha256=None,
+                stage2_already_run=False,
             )
+        result = run_stage1(
+            ocr_text,
+            None,
+            toxicity_scorer=self.toxicity_scorer,
+            input_variant=InputVariant.OCR_TEXT,
+        )
+        for draft in result.detections:
+            upsert_detection(session, draft, scope=DetectionScope.ITEM, item_id=item.id)
+        aggregate_sha256 = sha256_hex(ocr_text.encode("utf-8"))
+        stage2_rows = session.execute(
+            select(Detection).where(
+                Detection.item_id == item.id,
+                Detection.detector == INTENT_DETECTOR,
+                Detection.input_variant == InputVariant.OCR_TEXT,
+            )
+        ).scalars()
+        stage2_already_run = any((row.details or {}).get("ocr_sha256") == aggregate_sha256 for row in stage2_rows)
+        return _MediaOcrSnapshot(
+            context=context,
+            ocr_text=ocr_text,
+            stage1_passes=result.passes,
+            aggregate_sha256=aggregate_sha256,
+            stage2_already_run=stage2_already_run,
+        )
 
     def _prepare(self, payload: dict[str, Any]) -> AnalysisContext | None:
         resolver = self.vip_config_cache.get_resolver()
         with session_scope() as session:
-            return prepare_analysis(session, payload, toxicity_scorer=self.toxicity_scorer, resolver=resolver)
+            context = prepare_analysis(session, payload, toxicity_scorer=self.toxicity_scorer, resolver=resolver)
+        if context is not None:
+            store_prescreen_cache_entries(context.prescreen_cache_entries)
+        return context
 
     def _finalize(
         self,
