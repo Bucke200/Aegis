@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ from aegis.collectors.base import (
     Collector,
     CollectorAuthError,
     CollectorContext,
+    CollectorPermanentError,
     CollectorRateLimitError,
     HealthReporter,
     TokenBucket,
@@ -103,6 +105,7 @@ def _context(
     producer: Any = None,
     threshold: int = 3,
     settings: Settings | None = None,
+    clock: Any = None,
 ) -> CollectorContext:
     resolved = settings or Settings(collector_degraded_failure_threshold=threshold)
     return CollectorContext(
@@ -110,6 +113,7 @@ def _context(
         producer=producer,
         session_scope_factory=_fake_scope(store),
         settings=resolved,
+        clock=clock or (lambda: datetime.now(UTC)),
     )
 
 
@@ -464,7 +468,7 @@ async def test_token_bucket_raises_when_total_wait_budget_is_exhausted() -> None
         now[0] += seconds
 
     bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep, max_wait=60.0, total_max_wait_seconds=120.0)
-    bucket.update_from_headers({"X-RateLimit-Reset": "100000"})
+    bucket.update_from_headers({"X-RateLimit-Reset": "80000"})
     with pytest.raises(CollectorRateLimitError) as excinfo:
         await bucket.acquire()
     assert excinfo.value.retry_after == 60.0
@@ -472,7 +476,31 @@ async def test_token_bucket_raises_when_total_wait_budget_is_exhausted() -> None
     assert len(sleeps) <= 2
 
 
-async def test_token_bucket_raises_on_infinite_reset() -> None:
+async def test_token_bucket_ignores_nonfinite_and_far_future_resets() -> None:
+    header_sets = [
+        {"X-RateLimit-Reset": "inf"},
+        {"retry-after": "inf"},
+        {"X-RateLimit-Reset": "1000000000000000000"},
+        {"retry-after": "nan"},
+    ]
+    for headers in header_sets:
+        now = [1000.0]
+        sleeps: list[float] = []
+
+        async def fake_sleep(seconds: float, _now: list[float] = now, _sleeps: list[float] = sleeps) -> None:
+            _sleeps.append(seconds)
+            _now[0] += seconds
+
+        bucket = TokenBucket(
+            5, 1.0, clock=lambda _now=now: _now[0], sleep=fake_sleep, max_wait=60.0, total_max_wait_seconds=120.0
+        )
+        bucket.update_from_headers(headers)
+        await bucket.acquire()
+        await bucket.acquire()
+        assert sleeps == []
+
+
+async def test_token_bucket_clears_reset_after_budget_exhaustion() -> None:
     now = [1000.0]
     sleeps: list[float] = []
 
@@ -481,11 +509,13 @@ async def test_token_bucket_raises_on_infinite_reset() -> None:
         now[0] += seconds
 
     bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep, max_wait=60.0, total_max_wait_seconds=120.0)
-    bucket.update_from_headers({"X-RateLimit-Reset": "inf"})
+    bucket.update_from_headers({"X-RateLimit-Reset": "80000"})
     with pytest.raises(CollectorRateLimitError):
         await bucket.acquire()
-    assert len(sleeps) <= 2
-    assert sum(sleeps) <= 120.0
+    assert sleeps == [60.0, 60.0]
+
+    await bucket.acquire()
+    assert sleeps == [60.0, 60.0]
 
 
 async def test_token_bucket_small_wait_stays_within_budget() -> None:
@@ -535,6 +565,43 @@ async def test_breaker_auth_errors_do_not_open() -> None:
             await context.call_dependency("fake-dep", unauthenticated)
     assert calls == 4
     assert context.breaker("fake-dep").current_state == "closed"
+
+
+async def test_breaker_permanent_errors_do_not_open() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    context = _context(store, threshold=2)
+    calls = 0
+
+    async def invalid() -> None:
+        nonlocal calls
+        calls += 1
+        raise CollectorPermanentError("invalid query")
+
+    for _ in range(4):
+        with pytest.raises(CollectorPermanentError):
+            await context.call_dependency("fake-dep", invalid)
+    assert calls == 4
+    assert context.breaker("fake-dep").current_state == "closed"
+
+
+def test_record_degraded_preserves_auth_failed() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    reporter = HealthReporter(
+        Source.TELEGRAM,
+        session_scope_factory=_fake_scope(store),
+    )
+    reporter.record_auth_failure("bad credentials")
+    row = store[("source_health", "telegram")]
+    assert row.status is SourceHealthStatus.AUTH_FAILED
+    failures_before = row.consecutive_failures
+
+    status = reporter.record_degraded("rate limited; reset at 2026-10-01T03:05:05+00:00")
+
+    assert status is SourceHealthStatus.AUTH_FAILED
+    assert row.status is SourceHealthStatus.AUTH_FAILED
+    assert row.consecutive_failures == failures_before
+    assert row.last_error is not None
+    assert "reset at 2026-10-01T03:05:05+00:00" in row.last_error
 
 
 async def _open_breaker(context: CollectorContext, name: str, calls: list[int]) -> None:
@@ -691,14 +758,78 @@ async def test_run_once_success_and_auth_failure_health() -> None:
     assert store[("connector_cursors", "telegram")].last_success_at is last_success_at
 
 
+async def test_run_once_rate_limit_marks_degraded_immediately_with_reset_time() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    fixed_now = datetime(2026, 10, 1, 3, 4, 5, tzinfo=UTC)
+    context = _context(store, clock=lambda: fixed_now)
+    context.health.record_failure("earlier failure")
+    row = store[("source_health", "telegram")]
+    assert row.status is SourceHealthStatus.HEALTHY
+    assert row.consecutive_failures == 1
+
+    class RateLimitedCollector(Collector):
+        source = Source.TELEGRAM
+
+        async def poll(self, ctx: CollectorContext) -> int:
+            raise CollectorRateLimitError("slow down", retry_after=120.0)
+
+    with pytest.raises(CollectorRateLimitError) as excinfo:
+        await RateLimitedCollector().run_once(context)
+
+    assert excinfo.value.retry_after == 120.0
+    assert row.status is SourceHealthStatus.DEGRADED
+    assert row.consecutive_failures == 1
+    expected_reset = (fixed_now + timedelta(seconds=120)).isoformat()
+    assert row.last_error is not None
+    assert f"rate limited; reset at {expected_reset}" in row.last_error
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected_advance_seconds"),
+    [
+        (float("inf"), 0.0),
+        (float("nan"), 0.0),
+        (-5.0, 0.0),
+        (1e18, 86400.0),
+    ],
+)
+async def test_run_once_rate_limit_retry_after_is_guarded(retry_after: float, expected_advance_seconds: float) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    fixed_now = datetime(2026, 10, 1, 3, 4, 5, tzinfo=UTC)
+    context = _context(store, clock=lambda: fixed_now)
+
+    class RateLimitedCollector(Collector):
+        source = Source.TELEGRAM
+
+        async def poll(self, ctx: CollectorContext) -> int:
+            raise CollectorRateLimitError("slow down", retry_after=retry_after)
+
+    with pytest.raises(CollectorRateLimitError):
+        await RateLimitedCollector().run_once(context)
+
+    row = store[("source_health", "telegram")]
+    assert row.status is SourceHealthStatus.DEGRADED
+    expected_reset = (fixed_now + timedelta(seconds=expected_advance_seconds)).isoformat()
+    assert row.last_error is not None
+    assert f"rate limited; reset at {expected_reset}" in row.last_error
+
+
 def test_runner_registry_and_unregistered_source() -> None:
     with pytest.raises(LookupError, match="no collector registered"):
-        get_collector("github")
+        get_collector("x")
 
 
 def test_runner_main_unregistered_exits_with_clear_error(capsys: pytest.CaptureFixture[str]) -> None:
-    assert runner_main(["--source", "github"]) == 1
-    assert "no collector registered for source 'github'" in capsys.readouterr().err
+    assert runner_main(["--source", "x"]) == 1
+    assert "no collector registered for source 'x'" in capsys.readouterr().err
+
+
+def test_runner_registry_github_collector() -> None:
+    importlib.import_module("aegis.collectors.github")
+
+    collector = get_collector("github")
+    assert collector.source is Source.GITHUB
+    assert collector.requires_targets is False
 
 
 async def test_runner_skips_poll_when_no_enabled_targets() -> None:

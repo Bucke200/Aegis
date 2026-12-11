@@ -235,9 +235,10 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Honor FloodWait; report staleness and auth failures to source health
   - _Requirements: 2.1, 2.2, 2.4, 2.7_
 
-- [ ] 12.3 Build the GitHub code search collector
+- [x] 12.3 Build the GitHub code search collector
   - Use the authenticated REST code search API, with queries generated from VIP keywords and org domains; implement a rate-limit-aware scheduler
   - Written fresh under `aegis/collectors/github.py`; the legacy BeautifulSoup scraper lives only on `legacy/v0`
+  - Done per D-15: code complete against fakes; live smoke after G-05/G-06.
   - _Requirements: 2.1, 2.2, 2.4, 2.7_
 
 ---
