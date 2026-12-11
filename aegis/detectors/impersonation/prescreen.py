@@ -12,12 +12,15 @@ keeps the analysis hot path to one indexed lookup per linked VIP.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
@@ -74,7 +77,11 @@ def load_vip_context(session: Session, vip: VIP) -> VipPrescreenContext:
         vip_name=vip.name,
         aliases=aliases,
         official_handles=tuple(official.handle for official in officials if official.handle),
-        official_keys=frozenset((official.source, official.platform_account_id) for official in officials),
+        official_keys=frozenset(
+            (official.source, official.platform_account_id)
+            for official in officials
+            if official.verified_at is not None
+        ),
         verified_official_sources=frozenset(
             official.source for official in officials if official.verified_at is not None
         ),
@@ -96,6 +103,59 @@ def alias_token_match(handle: str | None, display_name: str | None, aliases: Ite
     return False
 
 
+def _as_utc(value: datetime | None) -> datetime | None:
+    """Normalise a timestamp to aware UTC; naive collector timestamps are assumed UTC."""
+
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def avatar_url_without_query(avatar_url: str | None) -> str | None:
+    """Return the avatar URL reduced to scheme, host, and path (query and fragment dropped)."""
+
+    if avatar_url is None:
+        return None
+    parts = urlsplit(avatar_url)
+    if parts.netloc or parts.scheme:
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    return parts.path
+
+
+def compute_profile_hash(
+    *,
+    handle: str | None,
+    display_name: str | None,
+    bio: str | None,
+    avatar_url: str | None,
+    self_labels: Iterable[str | object] | None,
+) -> str:
+    """Hash the profile fields that trigger an impersonation re-pre-screen.
+
+    Composition is ``(handle, display_name, bio, self_labels,
+    avatar_url_without_query)``. Followers, following, and verified are
+    deliberately excluded: follower-only changes refresh the stored
+    metadata at pre-screen time but do not re-pre-screen scored accounts,
+    and avatar URLs that differ only by query string (signed CDN URLs)
+    hash identically. This is the single hash source shared by the
+    normalizer (authored items) and manual profile submissions.
+    """
+
+    material = json.dumps(
+        {
+            "handle": handle,
+            "display_name": display_name,
+            "bio": bio,
+            "avatar_url": avatar_url_without_query(avatar_url),
+            "self_labels": [str(getattr(label, "value", label)) for label in (self_labels or [])],
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
 def metadata_signals(
     *,
     now: datetime,
@@ -106,7 +166,13 @@ def metadata_signals(
     source: Source,
     verified_official_sources: frozenset[Source],
 ) -> dict[str, bool]:
-    young = created_at_platform is not None and (now - created_at_platform).days < YOUNG_ACCOUNT_DAYS
+    resolved_created = _as_utc(created_at_platform)
+    resolved_now = _as_utc(now)
+    young = (
+        resolved_created is not None
+        and resolved_now is not None
+        and max((resolved_now - resolved_created).days, 0) < YOUNG_ACCOUNT_DAYS
+    )
     follow_ratio = (
         following is not None
         and followers is not None

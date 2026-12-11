@@ -18,6 +18,7 @@ from aegis.detectors.impersonation.normalize import normalize_handle
 from aegis.detectors.impersonation.prescreen import (
     PRESCREEN_CAP,
     VipPrescreenContext,
+    compute_profile_hash,
     prescreen_components,
     run_prescreen,
 )
@@ -82,6 +83,59 @@ def test_prescreen_alias_token_substring_rule() -> None:
     assert _components(context, handle="xxashaexamplexx", display_name="Unrelated Person").alias_token is True
     assert _components(context, handle="zzzzqq", display_name="asha example fan").alias_token is True
     assert _components(context, handle="zzzzqq", display_name="Unrelated Person").alias_token is False
+
+
+def test_profile_hash_composition() -> None:
+    base = compute_profile_hash(
+        handle="asha_example",
+        display_name="Asha Example",
+        bio="hello",
+        avatar_url="https://cdn.example.invalid/avatar.png?v=1&size=64",
+        self_labels=[],
+    )
+    assert base == compute_profile_hash(
+        handle="asha_example",
+        display_name="Asha Example",
+        bio="hello",
+        avatar_url="https://cdn.example.invalid/avatar.png?v=2&size=128",
+        self_labels=[],
+    )
+    assert base != compute_profile_hash(
+        handle="asha_example",
+        display_name="Asha Example",
+        bio="changed bio",
+        avatar_url="https://cdn.example.invalid/avatar.png?v=1",
+        self_labels=[],
+    )
+    assert base != compute_profile_hash(
+        handle="other_handle",
+        display_name="Asha Example",
+        bio="hello",
+        avatar_url="https://cdn.example.invalid/avatar.png?v=1",
+        self_labels=[],
+    )
+    assert base != compute_profile_hash(
+        handle="asha_example",
+        display_name="Asha Example",
+        bio="hello",
+        avatar_url="https://cdn.example.invalid/other.png?v=1",
+        self_labels=[],
+    )
+    assert base != compute_profile_hash(
+        handle="asha_example",
+        display_name="Asha Example",
+        bio="hello",
+        avatar_url="https://cdn.example.invalid/avatar.png?v=1",
+        self_labels=["parody"],
+    )
+
+
+def test_prescreen_naive_and_future_created_at() -> None:
+    context = _context()
+    naive = _components(context, created_at_platform=datetime(2026, 12, 11, 12, 0, 0))
+    assert naive.metadata_signals["young_account"] is True
+    future = _components(context, created_at_platform=NOW + timedelta(days=30))
+    assert future.metadata_signals["young_account"] is True
 
 
 def test_prescreen_components_1000_profiles_fast() -> None:
@@ -189,6 +243,25 @@ def test_official_account_is_excluded(db_session: Session) -> None:
         assert jobs == []
         assert row.state is ScoreState.SCREENED_OUT
         assert row.components == {"official_exclusion": True}
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_unverified_official_does_not_suppress_prescreen(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        vip = db.vip()
+        db.alias(vip)
+        official = db.official(vip, platform_id="unverified-1", verified=False)
+        account = db.account(platform_account_id=official.platform_account_id)
+        db_session.flush()
+        jobs = run_prescreen(db_session, account, [vip.id], now=NOW)
+        row = db.score_row(account.id, vip.id)
+        assert row.components != {"official_exclusion": True}
+        assert row.prescreen_score is not None
+        assert row.state is ScoreState.PENDING_EMBEDDINGS
+        assert len(jobs) == 1
     finally:
         db.cleanup()
 
@@ -387,6 +460,67 @@ def test_normalizer_persists_avatar_url_and_hashes_it(db_session: Session) -> No
         item_ids.append(uuid.UUID(second.item_id))
         db_session.refresh(account)
         assert account.avatar_url == "https://cdn.example.invalid/two.png"
+        assert account.profile_hash != first_hash
+    finally:
+        db_session.rollback()
+        if item_ids:
+            db_session.execute(delete(Item).where(Item.id.in_(item_ids)))
+        if account_ids:
+            db_session.execute(delete(AccountVipScore).where(AccountVipScore.account_id.in_(account_ids)))
+            db_session.execute(delete(Account).where(Account.id.in_(account_ids)))
+        db_session.commit()
+
+
+@DB_REQUIRED
+def test_normalizer_hash_ignores_followers_and_avatar_query(db_session: Session) -> None:
+    import copy
+    import json
+
+    from aegis.collectors.synthetic import SyntheticConfig, generate
+    from aegis.common.schemas import compute_dedup_key
+    from aegis.pipeline.normalizer import Normalizer
+
+    suffix = uuid.uuid4().hex[:8]
+    account_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        template = generate(
+            SyntheticConfig(seed=71, campaign_accounts=1, impersonators=0, leaks=0, hinglish_threats=0, criticism=0)
+        )[0]
+        base_payload = json.loads(template.model_dump_json())
+
+        def run(index: int, **author_overrides: object) -> str:
+            payload = copy.deepcopy(base_payload)
+            payload["platform_item_id"] = f"hashvol-{suffix}-{index}"
+            payload["dedup_key"] = compute_dedup_key(Source.REPLAY, payload["platform_item_id"])
+            payload["author"].update(author_overrides)
+            normalized = Normalizer().normalize(db_session, payload)
+            item_ids.append(uuid.UUID(normalized.item_id))
+            account = db_session.get(Account, uuid.UUID(normalized.account_id))
+            assert account is not None
+            if account.id not in account_ids:
+                account_ids.append(account.id)
+            return normalized.account_id
+
+        first_account = run(1, avatar_url="https://cdn.example.invalid/one.png?v=1", followers=10, following=5)
+        account = db_session.get(Account, uuid.UUID(first_account))
+        assert account is not None
+        first_hash = account.profile_hash
+        assert first_hash == compute_profile_hash(
+            handle=account.handle,
+            display_name=account.display_name,
+            bio=account.bio,
+            avatar_url="https://cdn.example.invalid/one.png?v=1",
+            self_labels=list(account.self_labels or []),
+        )
+
+        run(2, avatar_url="https://cdn.example.invalid/one.png?v=2", followers=999, following=5)
+        db_session.refresh(account)
+        assert account.profile_hash == first_hash
+        assert account.followers == 999
+
+        run(3, avatar_url="https://cdn.example.invalid/two.png?v=1", followers=999, following=5)
+        db_session.refresh(account)
         assert account.profile_hash != first_hash
     finally:
         db_session.rollback()

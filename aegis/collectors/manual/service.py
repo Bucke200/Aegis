@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import uuid
 from collections.abc import Callable
@@ -42,7 +41,7 @@ from aegis.common.safe_fetch import BlockedDestinationError, FetchError, SafeFet
 from aegis.common.schemas import Author, Collection, Content, ItemV1, load_item
 from aegis.common.text import MAX_EXTRACTED_TEXT_CHARS, strip_control_chars
 from aegis.common.topology import ITEMS_RAW, MEDIA_ANALYZE
-from aegis.detectors.impersonation.prescreen import run_prescreen
+from aegis.detectors.impersonation.prescreen import compute_profile_hash, run_prescreen
 
 SessionScopeFactory = Callable[[], AbstractContextManager[Session]]
 
@@ -125,10 +124,6 @@ class _Snapshot:
     extractor: str | None
     item_dedup_key: str | None
     status: SubmissionStatus
-
-
-def _profile_hash(fields: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
 
 
 class ManualSubmissionService:
@@ -529,17 +524,12 @@ class ManualSubmissionService:
         bio = _sanitized(extraction.bio or extraction.text)
         if bio is not None:
             bio = bio[:MAX_EXTRACTED_TEXT_CHARS]
-        proposed_hash = _profile_hash(
-            {
-                "handle": handle,
-                "display_name": display_name,
-                "bio": bio,
-                "avatar_url": _sanitized(extraction.avatar_url),
-                "followers": extraction.followers,
-                "following": extraction.following,
-                "verified": extraction.verified,
-                "self_labels": [],
-            }
+        proposed_hash = compute_profile_hash(
+            handle=handle,
+            display_name=display_name,
+            bio=bio,
+            avatar_url=_sanitized(extraction.avatar_url),
+            self_labels=[],
         )
         insert_stmt = pg_insert(Account).values(
             id=uuid.uuid4(),
@@ -595,24 +585,19 @@ class ManualSubmissionService:
                 returned_handle,
                 returned_display_name,
                 returned_bio,
-                returned_followers,
-                returned_following,
-                returned_verified,
+                _returned_followers,
+                _returned_following,
+                _returned_verified,
                 returned_self_labels,
                 _returned_created_at,
                 returned_avatar_url,
             ) = session.execute(stmt).one()
-            merged_hash = _profile_hash(
-                {
-                    "handle": returned_handle,
-                    "display_name": returned_display_name,
-                    "bio": returned_bio,
-                    "avatar_url": returned_avatar_url,
-                    "followers": returned_followers,
-                    "following": returned_following,
-                    "verified": returned_verified,
-                    "self_labels": list(returned_self_labels or []),
-                }
+            merged_hash = compute_profile_hash(
+                handle=returned_handle,
+                display_name=returned_display_name,
+                bio=returned_bio,
+                avatar_url=returned_avatar_url,
+                self_labels=list(returned_self_labels or []),
             )
             session.execute(update(Account).where(Account.id == account_id).values(profile_hash=merged_hash))
             row = session.get(Submission, snapshot.submission_id)
