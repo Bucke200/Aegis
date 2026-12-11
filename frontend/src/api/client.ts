@@ -45,6 +45,19 @@ async function parseDetail(response: Response): Promise<string> {
     if (body && typeof body === 'object' && 'detail' in body && typeof body.detail === 'string') {
       return body.detail
     }
+    if (body && typeof body === 'object' && 'detail' in body && Array.isArray(body.detail) && body.detail.length > 0) {
+      const messages: string[] = []
+      for (const item of body.detail) {
+        if (!item || typeof item !== 'object' || typeof (item as { msg?: unknown }).msg !== 'string') {
+          return JSON.stringify(body)
+        }
+        const msg = (item as { msg: string }).msg
+        const loc = (item as { loc?: unknown }).loc
+        const field = Array.isArray(loc) && loc.length > 0 ? loc.map((part) => String(part)).join('.') : ''
+        messages.push(field ? `${field}: ${msg}` : msg)
+      }
+      return messages.join('; ')
+    }
     return JSON.stringify(body)
   } catch {
     return response.statusText || 'request failed'

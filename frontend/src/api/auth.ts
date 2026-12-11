@@ -16,6 +16,10 @@ export async function fetchMe(): Promise<MeResponse> {
   return apiFetch<MeResponse>('/auth/me')
 }
 
+export async function updateMe(input: { slack_user_id?: string | null }): Promise<MeResponse> {
+  return apiFetch<MeResponse>('/auth/me', { method: 'PATCH', body: input })
+}
+
 export async function logout(): Promise<void> {
   try {
     await apiFetch('/auth/logout', { method: 'POST' })

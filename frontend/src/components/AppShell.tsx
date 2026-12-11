@@ -4,6 +4,7 @@ import { useAuth } from '../auth/AuthContext'
 import { useIncidentSocket } from '../hooks/useIncidentSocket'
 import { ROLE_LABELS } from '../lib/format'
 import { MfaDialog } from './MfaDialog'
+import { ProfileDialog } from './ProfileDialog'
 
 function navClass({ isActive }: { isActive: boolean }): string {
   return `rounded px-3 py-1.5 text-sm font-medium ${
@@ -28,6 +29,12 @@ export function AppShell() {
             <NavLink to="/vips" className={navClass}>
               VIPs
             </NavLink>
+            <NavLink to="/alerts" end className={navClass}>
+              Alerts
+            </NavLink>
+            <NavLink to="/alerts/rules" className={navClass}>
+              Rules
+            </NavLink>
           </nav>
           <div className="ml-auto flex flex-wrap items-center gap-3">
             <span
@@ -39,6 +46,7 @@ export function AppShell() {
               {connected ? 'Live' : 'Reconnecting'}
             </span>
             <MfaDialog />
+            <ProfileDialog />
             <span className="text-sm text-slate-600">{user?.display_name ?? user?.email}</span>
             <span className="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-500">
               {role ? ROLE_LABELS[role] : ''}

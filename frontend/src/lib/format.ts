@@ -1,4 +1,11 @@
-import type { IncidentEventType, IncidentOutcome, IncidentStatus, Severity, UserRole } from '../api/types'
+import type {
+  AlertRule,
+  IncidentEventType,
+  IncidentOutcome,
+  IncidentStatus,
+  Severity,
+  UserRole,
+} from '../api/types'
 
 export const SEVERITY_STYLES: Record<Severity, string> = {
   critical: 'bg-red-600 text-white',
@@ -66,6 +73,21 @@ export function canReopenIncidents(role: UserRole | null): boolean {
 
 export function canManageVips(role: UserRole | null): boolean {
   return role === 'lead' || role === 'admin'
+}
+
+export function canManageAlertRule(
+  rule: AlertRule,
+  role: UserRole | null,
+  userId: string | null,
+  scopedVipIds: readonly string[] = [],
+): boolean {
+  if (role === 'admin') {
+    return true
+  }
+  if (rule.scope === 'user') {
+    return Boolean(userId) && rule.scope_id === userId
+  }
+  return role === 'lead' && rule.scope_id !== null && scopedVipIds.includes(rule.scope_id)
 }
 
 const ALLOWED_TRANSITIONS: Record<IncidentStatus, IncidentStatus[]> = {
