@@ -11,8 +11,10 @@ medium's OCR text is stored as a schema-free ``media/{sha}.ocr`` segment in
 the media bucket before that transaction; inside it the worker locks the
 item row, re-reads all of the item's media rows in ``first_seen_at``, ``id``
 order (the media table has no ``created_at`` column), and rebuilds
-``items.ocr_text`` from every segment, so redelivery recomputes an identical
-aggregate. Video rows extract ephemeral ffmpeg keyframes: each frame is
+``items.ocr_text`` from every segment, appending the current job's segment
+when its sha has no row for this item (a repost dedup hit), so redelivery
+recomputes an identical aggregate. Video rows extract ephemeral ffmpeg
+keyframes: each frame is
 hashed, embedded, OCR'd, and matched in memory through a detached media
 value (no frame rows exist), frame OCR is appended into the video's segment,
 and a video job with extracted frames publishes ``media.analyzed`` like an
@@ -289,31 +291,45 @@ class MediaService:
         return phash_value, dhash_value, embedding, ocr_text, ocr_failed
 
     def _write_ocr_segment(self, content_sha256: str, text: str) -> None:
-        try:
-            self._storage.put_bytes(
-                self._storage.media_bucket,
-                _ocr_segment_key(content_sha256),
-                text.encode("utf-8"),
-                content_type="text/plain; charset=utf-8",
-            )
-        except Exception as error:
-            self.log.info("ocr_segment_failed", content_sha256=content_sha256, error=str(error))
+        self._storage.put_bytes(
+            self._storage.media_bucket,
+            _ocr_segment_key(content_sha256),
+            text.encode("utf-8"),
+            content_type="text/plain; charset=utf-8",
+        )
 
     def _read_ocr_segment(self, content_sha256: str) -> str | None:
         try:
             raw = self._storage.get_bytes(self._storage.media_bucket, _ocr_segment_key(content_sha256))
-        except Exception:
+        except MissingObjectError:
             return None
         if not raw:
             return None
         text = raw.decode("utf-8", errors="ignore")
         return text if text else None
 
-    def _rebuild_ocr_aggregate(self, session: Session, item: Item) -> None:
+    def _rebuild_ocr_aggregate(
+        self,
+        session: Session,
+        item: Item,
+        *,
+        current_sha256: str | None = None,
+        current_text: str | None = None,
+    ) -> None:
         rows = session.execute(
             select(Media).where(Media.item_id == item.id).order_by(Media.first_seen_at, Media.id)
         ).scalars()
-        segments = [text for row in rows if (text := self._read_ocr_segment(row.content_sha256))]
+        segments: list[str] = []
+        represented: set[str] = set()
+        for row in rows:
+            represented.add(row.content_sha256)
+            text = self._read_ocr_segment(row.content_sha256)
+            if text:
+                segments.append(text)
+        if current_sha256 is not None and current_sha256 not in represented:
+            text = current_text or self._read_ocr_segment(current_sha256)
+            if text:
+                segments.append(text)
         item.ocr_text = "\n".join(segments)[: self._settings.media_ocr_max_chars] or None
         session.flush()
 
@@ -356,6 +372,7 @@ class MediaService:
             phash_value,
             dhash_value,
             embedding,
+            ocr_text,
         )
 
     @staticmethod
@@ -431,17 +448,19 @@ class MediaService:
         segment = "\n".join(result.ocr_text for result in frame_results if result.ocr_text)
         if segment:
             await asyncio.to_thread(self._write_ocr_segment, content_sha256, segment)
-        return await asyncio.to_thread(self._match_video_frames, job, content_sha256, frame_results)
+        return await asyncio.to_thread(self._match_video_frames, job, content_sha256, frame_results, segment)
 
     def _match_video_frames(
-        self, job: MediaJob, content_sha256: str, frame_results: list[_FrameFingerprint]
+        self, job: MediaJob, content_sha256: str, frame_results: list[_FrameFingerprint], segment: str
     ) -> MediaAnalyzedEvent | None:
         with self._transaction() as session:
             row = self._media_by_sha(session, content_sha256, for_update=True)
             if row is None or job.item_id is None:
                 return None
             anchor_item = self._locked_anchor_item(session, job.item_id)
-            self._rebuild_ocr_aggregate(session, anchor_item)
+            self._rebuild_ocr_aggregate(
+                session, anchor_item, current_sha256=content_sha256, current_text=segment or None
+            )
             vip_links: list[MediaVipLink] = []
             repurposed: list[RepurposedMediaRef] = []
             for frame_result in frame_results:
@@ -487,6 +506,7 @@ class MediaService:
         phash_value: str,
         dhash_value: str,
         embedding: list[float],
+        ocr_text: str | None,
     ) -> MediaAnalyzedEvent | None:
         with self._transaction() as session:
             row = self._media_by_sha(session, content_sha256, for_update=True)
@@ -500,7 +520,7 @@ class MediaService:
                 row.embedding = list(embedding)
             session.flush()
             anchor_item = self._locked_anchor_item(session, job.item_id)
-            self._rebuild_ocr_aggregate(session, anchor_item)
+            self._rebuild_ocr_aggregate(session, anchor_item, current_sha256=content_sha256, current_text=ocr_text)
             result = apply_media_matches(
                 session,
                 media=row,

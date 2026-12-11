@@ -79,6 +79,17 @@ def test_get_bytes_closes_response() -> None:
     response.release_conn.assert_called_once()
 
 
+def test_get_bytes_missing_object_raises_missing_object_error() -> None:
+    from minio.error import S3Error
+
+    client = Mock(spec=Minio)
+    client.get_object.side_effect = S3Error(cast(Any, None), "NoSuchKey", "missing", "r", "h", "aegis-media", "media/x")
+    storage = make_storage(client)
+
+    with pytest.raises(MissingObjectError):
+        storage.get_bytes("aegis-media", "media/x")
+
+
 def test_stream_bytes_yields_chunks_and_closes_response() -> None:
     client = Mock(spec=Minio)
     response = Mock()

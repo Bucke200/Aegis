@@ -57,7 +57,7 @@ class DeleteFailedError(RuntimeError):
 
 
 class MissingObjectError(RuntimeError):
-    """Raised when stat reports NoSuchKey for an object."""
+    """Raised when storage reports NoSuchKey for an object."""
 
 
 class ObjectStorage:
@@ -159,9 +159,18 @@ class ObjectStorage:
         return size
 
     def get_bytes(self, bucket: str, object_key: str) -> bytes:
-        """Download an object's full contents."""
+        """Download an object's full contents.
 
-        response = self.client.get_object(bucket, object_key)
+        Raises MissingObjectError when MinIO reports code ``NoSuchKey``;
+        other S3 errors propagate unchanged.
+        """
+
+        try:
+            response = self.client.get_object(bucket, object_key)
+        except S3Error as error:
+            if error.code == "NoSuchKey":
+                raise MissingObjectError(f"object not found: {bucket}/{object_key}") from error
+            raise
         try:
             return bytes(response.read())
         finally:

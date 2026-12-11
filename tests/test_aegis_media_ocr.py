@@ -21,11 +21,21 @@ from aegis.common.config import Settings
 from aegis.common.events import MediaAnalyzedEvent, MediaJob, MediaJobKind
 from aegis.common.images import hash_image
 from aegis.common.models.collected import Account, Item, ItemVip, Media
-from aegis.common.models.enums import DiscoveredVia, ItemType, MatchSource, MediaType, ReferenceMediaKind, Source
+from aegis.common.models.enums import (
+    DiscoveredVia,
+    InputVariant,
+    ItemType,
+    MatchSource,
+    MediaType,
+    ReferenceMediaKind,
+    Source,
+)
 from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP, ReferenceMedia
 from aegis.common.safe_fetch import FetchResult
-from aegis.common.storage import StoredObject, media_object_key, sha256_hex
+from aegis.common.storage import MissingObjectError, StoredObject, media_object_key, sha256_hex
+from aegis.detectors.intent import IntentClassifier
+from aegis.pipeline.analysis import AnalysisWorker
 from aegis.pipeline.keyframes import FrameExtractionError
 from aegis.pipeline.media import MediaService
 
@@ -70,15 +80,24 @@ class _FakeStorage:
         self.media_bucket = "aegis-media"
         self.objects: dict[tuple[str, str], bytes] = {}
         self._lock = threading.Lock()
+        self.failing_put_ocr = False
+        self.failing_get_keys: set[str] = set()
 
     def put_bytes(self, bucket: str, object_key: str, data: bytes, **kwargs: Any) -> StoredObject:
+        if self.failing_put_ocr and object_key.endswith(".ocr"):
+            raise RuntimeError("storage write boom")
         with self._lock:
             self.objects[(bucket, object_key)] = bytes(data)
         return StoredObject(bucket=bucket, object_key=object_key, sha256=sha256_hex(data), size=len(data))
 
     def get_bytes(self, bucket: str, object_key: str) -> bytes:
+        if object_key in self.failing_get_keys:
+            raise RuntimeError("storage read boom")
         with self._lock:
-            return self.objects[(bucket, object_key)]
+            stored = self.objects.get((bucket, object_key))
+        if stored is None:
+            raise MissingObjectError(f"object not found: {bucket}/{object_key}")
+        return stored
 
     def stat_size(self, bucket: str, object_key: str) -> int:
         with self._lock:
@@ -111,9 +130,51 @@ class _FakeOcrEngine:
         return self.texts.get(sha, f"ocr-{sha[:8]}")
 
 
+class _EmptyOcrEngine:
+    def recognize(self, data: bytes) -> str:
+        return ""
+
+
 class _FailingOcrEngine:
     def recognize(self, data: bytes) -> str:
         raise RuntimeError("ocr boom")
+
+
+class _FakeToxicityScorer:
+    model_version = "fake-toxicity-ocr"
+
+    def score(self, text: str) -> float:
+        return 0.0
+
+
+class _FakeLlmClient:
+    model_version = "fake-llm-ocr"
+
+    def __init__(self, responses: list[Any]) -> None:
+        self.responses = list(responses)
+        self.calls = 0
+
+    async def complete_json(self, system: str, user: str) -> dict[str, Any]:
+        self.calls += 1
+        return self.responses.pop(0)
+
+
+_GOOD_STAGE2: dict[str, Any] = {
+    "intent": "violent_threat",
+    "intent_probs": {
+        "none": 0.01,
+        "criticism": 0.02,
+        "harassment": 0.10,
+        "violent_threat": 0.80,
+        "incitement": 0.05,
+        "doxxing": 0.02,
+    },
+    "solicitation": "none",
+    "target_vip": "Asha Example",
+    "specificity": {"location": "office", "time": "tomorrow", "method": None},
+    "rationale": "Explicit threat with time and place",
+    "spans": [{"text": "shoot asha example"}],
+}
 
 
 class _FakeFrameExtractor:
@@ -210,8 +271,8 @@ def _service(
         settings=settings or Settings(_env_file=None),
         session_factory=lambda: Session(pg_engine),
         embedder=embedder or _FakeEmbedder(),
-        ocr_engine=ocr_engine,
-        frame_extractor=frame_extractor,
+        ocr_engine=ocr_engine if ocr_engine is not None else _EmptyOcrEngine(),
+        frame_extractor=frame_extractor if frame_extractor is not None else _FakeFrameExtractor([]),
         publish_media_analyzed=publish,
     )
 
@@ -470,6 +531,7 @@ async def test_video_frames_match_ocr_and_event(db_session: Session, pg_engine: 
         ).scalar_one()
         video_row = db_session.execute(select(Media).where(Media.content_sha256 == video_sha)).scalar_one()
         assert detection.details["source_media_id"] == str(video_row.id)
+        assert detection.details["media_id"] == str(video_row.id)
         assert detection.details["frame_index"] == 0
         assert video_row.phash is None
         assert video_row.dhash is None
@@ -560,5 +622,147 @@ async def test_video_extractor_failure_and_empty_publish_nothing(db_session: Ses
         rows = db_session.execute(select(Media).where(Media.item_id == item.id)).scalars().all()
         assert len(rows) == 2
         assert all(row.phash is None for row in rows)
+    finally:
+        _cleanup(db_session, sink)
+
+
+@DB_REQUIRED
+async def test_ocr_segment_write_failure_propagates_without_aggregate_update(
+    db_session: Session, pg_engine: Engine
+) -> None:
+    sink: dict[str, Any] = {}
+    published: list[MediaAnalyzedEvent] = []
+    try:
+        item = _create_item(db_session, sink)
+        body = _png_bytes(20)
+        storage = _FakeStorage()
+        storage.failing_put_ocr = True
+        service = _service(
+            pg_engine,
+            bodies={"https://cdn.example.invalid/writefail.png": body},
+            storage=storage,
+            ocr_engine=_FakeOcrEngine({sha256_hex(body): "segment text"}),
+            published=published,
+        )
+        with pytest.raises(RuntimeError, match="storage write boom"):
+            await service.handle(_job_payload(item.id, "https://cdn.example.invalid/writefail.png", MediaType.IMAGE))
+
+        assert published == []
+        assert _item_ocr_text(db_session, item.id) is None
+        assert (storage.media_bucket, f"media/{sha256_hex(body)}.ocr") not in storage.objects
+        db_session.rollback()
+        db_session.expire_all()
+        row = db_session.execute(select(Media).where(Media.content_sha256 == sha256_hex(body))).scalar_one()
+        assert row.phash is None
+    finally:
+        _cleanup(db_session, sink)
+
+
+@DB_REQUIRED
+async def test_ocr_segment_read_failure_preserves_existing_aggregate(db_session: Session, pg_engine: Engine) -> None:
+    sink: dict[str, Any] = {}
+    published: list[MediaAnalyzedEvent] = []
+    try:
+        item = _create_item(db_session, sink)
+        first, second = _png_bytes(21), _png_bytes(22)
+        storage = _FakeStorage()
+        service = _service(
+            pg_engine,
+            bodies={
+                "https://cdn.example.invalid/read1.png": first,
+                "https://cdn.example.invalid/read2.png": second,
+            },
+            storage=storage,
+            ocr_engine=_FakeOcrEngine({sha256_hex(first): "first segment", sha256_hex(second): "second segment"}),
+            published=published,
+        )
+        await service.handle(_job_payload(item.id, "https://cdn.example.invalid/read1.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, item.id) == "first segment"
+
+        storage.failing_get_keys.add(f"media/{sha256_hex(first)}.ocr")
+        with pytest.raises(RuntimeError, match="storage read boom"):
+            await service.handle(_job_payload(item.id, "https://cdn.example.invalid/read2.png", MediaType.IMAGE))
+
+        assert len(published) == 1
+        assert _item_ocr_text(db_session, item.id) == "first segment"
+    finally:
+        _cleanup(db_session, sink)
+
+
+@DB_REQUIRED
+async def test_reposted_image_ocr_contributes_to_repost_item(db_session: Session, pg_engine: Engine) -> None:
+    sink: dict[str, Any] = {"vip_ids": []}
+    published: list[MediaAnalyzedEvent] = []
+    text = "I will shoot asha example with a gun tomorrow"
+    try:
+        vip = VIP(name=f"Asha Example {uuid.uuid4().hex[:8]}")
+        db_session.add(vip)
+        db_session.flush()
+        sink["vip_ids"].append(vip.id)
+        first_item = _create_item(db_session, sink)
+        repost_item = _create_item(db_session, sink)
+        db_session.add(
+            ItemVip(
+                item_id=repost_item.id,
+                vip_id=vip.id,
+                match_confidence=1.0,
+                match_source=MatchSource.ALIAS,
+                matched_value="asha example",
+            )
+        )
+        db_session.commit()
+
+        body = _png_bytes(23)
+        storage = _FakeStorage()
+        service = _service(
+            pg_engine,
+            bodies={"https://cdn.example.invalid/shared.png": body},
+            storage=storage,
+            ocr_engine=_FakeOcrEngine({sha256_hex(body): text}),
+            published=published,
+        )
+        await service.handle(_job_payload(first_item.id, "https://cdn.example.invalid/shared.png", MediaType.IMAGE))
+        assert published[-1].ocr_text == text
+        assert _item_ocr_text(db_session, first_item.id) == text
+
+        await service.handle(_job_payload(repost_item.id, "https://cdn.example.invalid/shared.png", MediaType.IMAGE))
+        assert published[-1].item_id == repost_item.id
+        assert published[-1].ocr_text == text
+        assert _item_ocr_text(db_session, repost_item.id) == text
+        db_session.rollback()
+        db_session.expire_all()
+        rows = db_session.execute(select(Media).where(Media.content_sha256 == sha256_hex(body))).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].item_id == first_item.id
+        repost_rows = db_session.execute(
+            select(func.count()).select_from(Media).where(Media.item_id == repost_item.id)
+        ).scalar_one()
+        assert repost_rows == 0
+
+        await service.handle(_job_payload(repost_item.id, "https://cdn.example.invalid/shared.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, repost_item.id) == text
+        await service.handle(_job_payload(first_item.id, "https://cdn.example.invalid/shared.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, first_item.id) == text
+
+        client = _FakeLlmClient([_GOOD_STAGE2])
+        worker = AnalysisWorker(
+            toxicity_scorer=_FakeToxicityScorer(),  # type: ignore[arg-type]
+            classifier=IntentClassifier(client),  # type: ignore[arg-type]
+        )
+        outcome = await worker.handle_media_analyzed(published[1].model_dump(mode="json", by_alias=True))
+        assert outcome.created is True
+        assert client.calls == 1
+        db_session.rollback()
+        db_session.expire_all()
+        detectors = set(
+            db_session.execute(
+                select(Detection.detector).where(
+                    Detection.item_id == repost_item.id,
+                    Detection.input_variant == InputVariant.OCR_TEXT,
+                )
+            ).scalars()
+        )
+        assert "text_lexicon" in detectors
+        assert "text_intent_llm" in detectors
     finally:
         _cleanup(db_session, sink)
