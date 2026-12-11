@@ -10,8 +10,10 @@ the caller applies scope redaction and masking before handing text over.
 from __future__ import annotations
 
 import re
+import tempfile
+import time
 import zipfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
@@ -48,6 +50,27 @@ _KIND_CONTENT_TYPES: dict[str, str] = {
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+EXPORT_TEMP_PREFIX = "aegis-evidence-"
+EXPORT_TEMP_SUFFIX = ".zip"
+EXPORT_TEMP_MAX_AGE_SECONDS = 60 * 60
+
+
+def sweep_stale_export_files(
+    directory: str | Path | None = None, *, max_age_seconds: int = EXPORT_TEMP_MAX_AGE_SECONDS
+) -> int:
+    """Remove spooled export ZIPs older than the retention window and return the count removed."""
+
+    spool = Path(directory) if directory is not None else Path(tempfile.gettempdir())
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    for candidate in spool.glob(f"{EXPORT_TEMP_PREFIX}*{EXPORT_TEMP_SUFFIX}"):
+        try:
+            if candidate.is_file() and candidate.stat().st_mtime < cutoff:
+                candidate.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def extension_for_kind(kind: EvidenceKind | str) -> str:
@@ -139,8 +162,24 @@ def verify_md_text(incident_id: str, latest_manifest_sha256: str | None) -> str:
         "manifest chain walked cleanly. A non-zero exit prints one line per "
         "failure naming the entry and the reason: `tampered` for a content or "
         "hash mismatch, `missing` for an absent entry (which reads as absence, "
-        "for example after retention pruning, not as forgery), and "
-        "`chain_broken` when a manifest does not point at its predecessor.\n\n"
+        "for example after retention pruning, not as forgery), `chain_broken` "
+        "when a manifest does not point at its predecessor, and `invalid` when "
+        "the archive is structurally unreadable, exceeds a size or entry cap, "
+        "or records an out-of-range manifest version.\n\n"
+        "## What verification proves\n\n"
+        "Verification proves the internal consistency of this archive: the "
+        "manifest chain links correctly and every hash recorded in "
+        "`export.json` and in the latest manifest matches the contents of "
+        "this ZIP. It does not by itself prove authenticity. `export.json` "
+        "is unsigned and can be rewritten consistently together with the "
+        "entries it describes, so compare the latest manifest SHA-256 "
+        "out-of-band against the value held by the API/DB before trusting "
+        "this export; the value inside `export.json` is only the archive's "
+        "own claim.\n\n"
+        "`summary.pdf` and `VERIFY.md` are derived/process files: the "
+        "verifier presence-checks them but does not hash-cover their "
+        "contents, so their text is a convenience rendering of the hashed "
+        "data, not evidence in itself.\n\n"
         "## Manual hash checks\n\n"
         "SHA-256 of a single file:\n\n"
         "    sha256sum artifacts/<kind>/<sha256>.<ext>\n"
@@ -284,18 +323,32 @@ def _zip_info(entry: str) -> zipfile.ZipInfo:
     return info
 
 
+def _entry_chunks(data: bytes | Iterable[bytes]) -> Iterator[bytes]:
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        yield bytes(data)
+        return
+    yield from data
+
+
+def _write_entry(archive: zipfile.ZipFile, entry: str, data: bytes | Iterable[bytes]) -> None:
+    with archive.open(_zip_info(entry), "w") as stream:
+        for chunk in _entry_chunks(data):
+            stream.write(chunk)
+
+
 def write_export_zip(
     destination: str | Path,
     *,
     summary_pdf: bytes,
-    artifact_blobs: Iterable[tuple[str, bytes]],
-    manifest_blobs: Iterable[tuple[str, bytes]],
+    artifact_blobs: Iterable[tuple[str, bytes | Iterable[bytes]]],
+    manifest_blobs: Iterable[tuple[str, bytes | Iterable[bytes]]],
     metadata: Mapping[str, Any],
 ) -> Path:
     """Write the export ZIP to ``destination`` and return the path."""
 
     import json as _json
 
+    sweep_stale_export_files()
     path = Path(destination)
     manifests_meta = metadata.get("manifests") or []
     latest_sha = None
@@ -308,9 +361,9 @@ def write_export_zip(
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(_zip_info("summary.pdf"), summary_pdf)
         for entry, blob in artifact_blobs:
-            archive.writestr(_zip_info(entry), blob)
+            _write_entry(archive, entry, blob)
         for entry, blob in manifest_blobs:
-            archive.writestr(_zip_info(entry), blob)
+            _write_entry(archive, entry, blob)
         metadata_bytes = _json.dumps(metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
         archive.writestr(_zip_info("export.json"), metadata_bytes)
         archive.writestr(_zip_info("VERIFY.md"), verify_md_text(incident_id, latest_sha))

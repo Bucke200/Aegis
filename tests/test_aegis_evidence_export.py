@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import time
 import zipfile
 import zlib
 from collections.abc import Iterator
@@ -25,6 +26,7 @@ from aegis.common.models.enums import CustodyAction, CustodyTargetType, Severity
 from aegis.common.models.incidents import Incident
 from aegis.common.models.ops import CustodyLog, EvidenceArtifact, EvidenceManifest
 from aegis.common.storage import ObjectStorage, get_object_storage
+from aegis.evidence.export import sweep_stale_export_files, verify_md_text, write_export_zip
 from aegis.evidence.verify import verify_export
 
 
@@ -42,6 +44,70 @@ def _pdf_text(pdf: bytes) -> str:
             body = literal.group(1).replace(rb"\(", b"(").replace(rb"\)", b")").replace(rb"\\", b"\\")
             parts.append(body.decode("latin-1", errors="ignore"))
     return "".join(parts)
+
+
+def test_verify_md_states_threat_model() -> None:
+    text = verify_md_text("incident-1", "a" * 64)
+    assert "internal consistency" in text
+    assert "out-of-band" in text
+    assert "presence-checks them but does not hash-cover" in text
+    assert "`invalid`" in text
+
+
+def test_write_export_zip_streams_blob_chunks(tmp_path: Path) -> None:
+    destination = tmp_path / "chunked.zip"
+    consumed: list[bytes] = []
+
+    def artifact_chunks() -> Iterator[bytes]:
+        for chunk in (b"ab", b"cd", b"ef"):
+            consumed.append(chunk)
+            yield chunk
+
+    def manifest_chunks() -> Iterator[bytes]:
+        yield b'{"version":1}'
+
+    try:
+        write_export_zip(
+            destination,
+            summary_pdf=b"%PDF-fake",
+            artifact_blobs=[("artifacts/raw/abc.json", artifact_chunks())],
+            manifest_blobs=[("manifests/v1.json", manifest_chunks())],
+            metadata={
+                "incident_id": "incident-1",
+                "manifests": [{"version": 1, "manifest_sha256": "a" * 64}],
+                "artifacts": [],
+            },
+        )
+        with zipfile.ZipFile(destination) as archive:
+            assert archive.read("artifacts/raw/abc.json") == b"abcdef"
+            assert archive.read("manifests/v1.json") == b'{"version":1}'
+            verify_text = archive.read("VERIFY.md").decode()
+        assert consumed == [b"ab", b"cd", b"ef"]
+        assert "internal consistency" in verify_text
+        assert "out-of-band" in verify_text
+    finally:
+        destination.unlink(missing_ok=True)
+
+
+def test_sweep_stale_export_files_removes_only_aged_spool_files(tmp_path: Path) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    aged = spool / "aegis-evidence-old.zip"
+    fresh = spool / "aegis-evidence-fresh.zip"
+    unrelated = spool / "unrelated-old.zip"
+    for candidate in (aged, fresh, unrelated):
+        candidate.write_bytes(b"zip")
+    old_time = time.time() - 7200
+    os.utime(aged, (old_time, old_time))
+    os.utime(unrelated, (old_time, old_time))
+    try:
+        assert sweep_stale_export_files(spool) == 1
+        assert not aged.exists()
+        assert fresh.exists()
+        assert unrelated.exists()
+    finally:
+        for candidate in (aged, fresh, unrelated):
+            candidate.unlink(missing_ok=True)
 
 
 @pytest.fixture
@@ -123,7 +189,12 @@ def test_export_zip_inventory_custody_and_verify_round_trip(
         assert [row["manifest_sha256"] for row in metadata["manifests"]] == [
             row.manifest_sha256 for row in manifest_rows
         ]
-        assert archive.read("VERIFY.md").decode().startswith("# Verify this evidence export")
+        verify_text = archive.read("VERIFY.md").decode()
+        assert verify_text.startswith("# Verify this evidence export")
+        assert "internal consistency" in verify_text
+        assert "out-of-band" in verify_text
+        assert "presence-checks them but does not hash-cover" in verify_text
+        assert "`invalid`" in verify_text
 
         pdf = archive.read("summary.pdf")
         assert len(pdf) > 0
