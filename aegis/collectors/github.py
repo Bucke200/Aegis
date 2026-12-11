@@ -8,18 +8,26 @@ is a bare query. Enabled ``collector_targets`` rows of kind ``"query"``
 (D-10 extra GitHub queries) are added verbatim. Duplicate queries collapse
 to their first occurrence, and each query is a cursor key. Only the first
 search page (100 results) is fetched per query run; the per-query interval
-plus bounded recent-SHA dedup is the freshness mechanism, so saturated
+plus bounded recent-platform-id dedup is the freshness mechanism, so saturated
 queries simply re-surface the same first page until the interval elapses.
 
 Search requests run against a collector-owned token bucket sized to the
 code-search budget (9/minute); blob fetches draw on the much larger core
 budget and never acquire the search bucket, but their rate-limit responses
-are still classified the same way. Items are published through
-``CollectorContext.publish_and_save`` so a query's cursor moves only after
-the broker confirms each item, and ``last_run_at`` is set only after every
-hit of the query has been handled. Blobs that exceed the size cap, are not
-base64, fail to decode, or are binary are skipped (and their SHA recorded
-as handled) without failing the poll.
+are still classified the same way. The bucket is fed only from 403/429
+rate-limit responses: successful (2xx) responses also carry
+``x-ratelimit-*`` headers, and feeding those would treat the reset time as
+a hard cooldown despite tokens remaining. Items are published through
+``CollectorContext.publish_and_save`` so a query's recorded platform ids
+move only after the broker confirms each item. A failed query still saves
+``last_run_at`` (interval gating is search-budget pacing, not success), so
+it retries at the next interval instead of hot-looping; auth, rate-limit,
+and publish failures skip that save so their existing pacing (runner stop,
+bucket reset, broker retry) is unchanged. Per hit, a blob that is gone or
+unprocessable (404/410/422), empty, oversize, non-base64, binary, or not
+UTF-8 is permanently skipped and its platform id recorded, while a
+transient blob failure (5xx or transport) is skipped without recording so
+the next poll refetches it; other hits and queries still proceed.
 """
 
 from __future__ import annotations
@@ -36,6 +44,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+import pybreaker
 from sqlalchemy import select
 
 from aegis.collectors.base import (
@@ -61,7 +70,7 @@ GITHUB_API_BASE_URL = "https://api.github.com"
 _GITHUB_API_VERSION = "2022-11-28"
 _SEARCH_ACCEPT = "application/vnd.github.text-match+json"
 _PER_PAGE = 100
-_MAX_RECENT_SHAS = 500
+_MAX_RECENT_PLATFORM_IDS = 500
 _SEARCH_BUCKET_CAPACITY = 9
 _SEARCH_BUCKET_REFILL_PER_SECOND = 9 / 60
 
@@ -94,6 +103,18 @@ class _HitIdentity:
     sha: str
     html_url: str
     login: str
+
+
+@dataclass(frozen=True)
+class _BlobOutcome:
+    text: str | None
+    record: bool
+
+
+@dataclass(frozen=True)
+class _BlobFetch:
+    payload: Any
+    permanent_status: int | None = None
 
 
 def _text(value: object) -> str | None:
@@ -148,16 +169,16 @@ def build_queries(vips: Sequence[VipQueryInput], targets: Sequence[CollectorTarg
     return queries
 
 
-def _state_shas(state: dict[str, Any]) -> list[str]:
-    raw = state.get("recent_shas")
+def _state_platform_ids(state: dict[str, Any]) -> list[str]:
+    raw = state.get("recent_platform_ids")
     if not isinstance(raw, list):
         return []
-    return [item for item in raw if isinstance(item, str) and item][-_MAX_RECENT_SHAS:]
+    return [item for item in raw if isinstance(item, str) and item][-_MAX_RECENT_PLATFORM_IDS:]
 
 
-def _append_sha(shas: list[str], sha: str) -> list[str]:
-    updated = [*shas, sha]
-    return updated[-_MAX_RECENT_SHAS:]
+def _append_platform_id(platform_ids: list[str], platform_id: str) -> list[str]:
+    updated = [*platform_ids, platform_id]
+    return updated[-_MAX_RECENT_PLATFORM_IDS:]
 
 
 def _parse_last_run(value: object) -> datetime | None:
@@ -222,6 +243,10 @@ def _hit_identity(hit: dict[str, Any]) -> _HitIdentity | None:
     return _HitIdentity(owner=owner, repo=repo, path=path, sha=sha, html_url=html_url, login=login)
 
 
+def _platform_item_id(identity: _HitIdentity) -> str:
+    return f"{identity.owner}/{identity.repo}:{identity.path}@{identity.sha}"
+
+
 def _default_client_factory(settings: Settings) -> httpx.AsyncClient:
     GithubCollector.require_configured(settings)
     token = settings.github_token.get_secret_value().strip() if settings.github_token is not None else ""
@@ -282,12 +307,33 @@ class GithubCollector(Collector):
         self.require_configured(context.settings)
         queries = build_queries(self._load_vip_inputs(), context.targets)
         if not queries:
-            return 0
+            raise RuntimeError("no github queries configured")
         published = 0
+        attempted = 0
+        succeeded = 0
+        failures = 0
+        last_error: Exception | None = None
         client = self._client_factory(context.settings)
         async with client:
             for query in queries:
-                published += await self._poll_query(client, context, query)
+                try:
+                    query_published, query_attempted = await self._poll_query(client, context, query)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    attempted += 1
+                    failures += 1
+                    last_error = error
+                    self.log.error("github_query_failed", query=query, error=str(error))
+                    continue
+                published += query_published
+                if query_attempted:
+                    attempted += 1
+                    succeeded += 1
+        if attempted and not succeeded and last_error is not None:
+            if isinstance(last_error, (CollectorAuthError, CollectorRateLimitError, pybreaker.CircuitBreakerError)):
+                raise last_error
+            raise RuntimeError(f"all github queries failed ({failures}/{attempted}): {last_error}") from last_error
         return published
 
     def _load_vip_inputs(self) -> list[VipQueryInput]:
@@ -330,45 +376,59 @@ class GithubCollector(Collector):
                 for vip_row in vip_rows
             ]
 
-    async def _poll_query(self, client: httpx.AsyncClient, context: CollectorContext, query: str) -> int:
+    async def _poll_query(self, client: httpx.AsyncClient, context: CollectorContext, query: str) -> tuple[int, bool]:
         state = context.load_cursor(query)
         if not self._is_due(state, context.settings):
-            return 0
-        hits = await self._search(client, context, query)
-        recent = _state_shas(state)
+            return 0, False
+        recent = _state_platform_ids(state)
         seen = set(recent)
 
-        def record_sha(sha: str) -> None:
+        def record_platform_id(platform_id: str) -> None:
             nonlocal recent
-            if sha not in seen:
-                seen.add(sha)
-                recent = _append_sha(recent, sha)
-            state["recent_shas"] = list(recent)
+            if platform_id not in seen:
+                seen.add(platform_id)
+                recent = _append_platform_id(recent, platform_id)
+            state["recent_platform_ids"] = list(recent)
 
         published = 0
-        for hit in hits:
-            sha = _text(hit.get("sha"))
-            if sha is None:
-                self.log.warning("github_hit_skipped", query=query, reason="missing sha")
-                continue
-            if sha in seen:
-                continue
-            identity = _hit_identity(hit)
-            if identity is None:
-                self.log.warning("github_hit_skipped", query=query, sha=sha, reason="malformed hit")
-                record_sha(sha)
-                continue
-            text = await self._fetch_blob_text(client, context, identity, query)
-            record_sha(sha)
-            if text is None:
-                continue
-            item = self._to_item(identity, hit=hit, text=text, query=query)
-            await context.publish_and_save(item, state, target=query)
-            published += 1
-        state["recent_shas"] = list(recent)
-        state["last_run_at"] = self._clock().isoformat()
-        context.save_cursor(state, target=query)
-        return published
+        save_at_end = True
+        try:
+            hits = await self._search(client, context, query)
+            for hit in hits:
+                identity = _hit_identity(hit)
+                if identity is None:
+                    self.log.warning(
+                        "github_hit_skipped", query=query, sha=_text(hit.get("sha")), reason="malformed hit"
+                    )
+                    continue
+                platform_id = _platform_item_id(identity)
+                if platform_id in seen:
+                    continue
+                outcome = await self._fetch_blob_text(client, context, identity, query)
+                if outcome.text is None:
+                    if outcome.record:
+                        record_platform_id(platform_id)
+                    continue
+                item = self._to_item(identity, hit=hit, text=outcome.text, query=query)
+                record_platform_id(platform_id)
+                try:
+                    await context.publish_and_save(item, state, target=query)
+                except Exception:
+                    save_at_end = False
+                    raise
+                published += 1
+        except asyncio.CancelledError:
+            save_at_end = False
+            raise
+        except (CollectorAuthError, CollectorRateLimitError):
+            save_at_end = False
+            raise
+        finally:
+            if save_at_end:
+                state["recent_platform_ids"] = list(recent)
+                state["last_run_at"] = self._clock().isoformat()
+                context.save_cursor(state, target=query)
+        return published, True
 
     def _is_due(self, state: dict[str, Any], settings: Settings) -> bool:
         last_run_at = _parse_last_run(state.get("last_run_at"))
@@ -399,57 +459,88 @@ class GithubCollector(Collector):
         context: CollectorContext,
         identity: _HitIdentity,
         query: str,
-    ) -> str | None:
+    ) -> _BlobOutcome:
         path = (
             f"/repos/{quote(identity.owner, safe='')}/{quote(identity.repo, safe='')}"
             f"/git/blobs/{quote(identity.sha, safe='')}"
         )
 
-        async def call() -> Any:
+        async def call() -> _BlobFetch:
             response = await client.get(path)
+            if response.status_code in (404, 410, 422):
+                return _BlobFetch(payload=None, permanent_status=response.status_code)
             self._check_response(response, action="blob fetch", feed_bucket=False)
-            return response.json()
+            return _BlobFetch(payload=response.json())
 
-        payload = await context.call_dependency("github", call)
+        try:
+            fetched = await context.call_dependency("github", call)
+        except (CollectorAuthError, CollectorRateLimitError, asyncio.CancelledError):
+            raise
+        except Exception as error:
+            self.log.warning(
+                "github_blob_skipped",
+                query=query,
+                sha=identity.sha,
+                reason="transient blob fetch failure",
+                error=str(error),
+            )
+            return _BlobOutcome(text=None, record=False)
+        if fetched.permanent_status is not None:
+            self.log.warning(
+                "github_blob_skipped",
+                query=query,
+                sha=identity.sha,
+                reason=f"blob fetch failed with status {fetched.permanent_status}",
+            )
+            return _BlobOutcome(text=None, record=True)
+        payload = fetched.payload
         settings = context.settings
         if not isinstance(payload, dict):
             self.log.warning("github_blob_skipped", query=query, sha=identity.sha, reason="malformed blob payload")
-            return None
+            return _BlobOutcome(text=None, record=True)
         size = _as_int(payload.get("size"))
         if size is not None and size > settings.github_max_file_bytes:
             self.log.warning("github_blob_skipped", query=query, sha=identity.sha, reason="blob too large")
-            return None
+            return _BlobOutcome(text=None, record=True)
         encoding = _text(payload.get("encoding"))
         if encoding != "base64":
             self.log.warning("github_blob_skipped", query=query, sha=identity.sha, reason="blob encoding is not base64")
-            return None
+            return _BlobOutcome(text=None, record=True)
         content = payload.get("content")
         if not isinstance(content, str):
             self.log.warning("github_blob_skipped", query=query, sha=identity.sha, reason="blob content missing")
-            return None
+            return _BlobOutcome(text=None, record=True)
         try:
             decoded = base64.b64decode("".join(content.split()), validate=True)
         except (binascii.Error, ValueError):
             self.log.warning("github_blob_skipped", query=query, sha=identity.sha, reason="blob is not valid base64")
-            return None
+            return _BlobOutcome(text=None, record=True)
         if len(decoded) > settings.github_max_file_bytes:
             self.log.warning("github_blob_skipped", query=query, sha=identity.sha, reason="blob too large")
-            return None
+            return _BlobOutcome(text=None, record=True)
         if b"\x00" in decoded:
             self.log.warning("github_blob_skipped", query=query, sha=identity.sha, reason="blob is binary")
-            return None
+            return _BlobOutcome(text=None, record=True)
         try:
             text = decoded.decode("utf-8")
         except UnicodeDecodeError:
             self.log.warning("github_blob_skipped", query=query, sha=identity.sha, reason="blob is not utf-8 text")
-            return None
-        return text[: settings.github_max_text_chars]
+            return _BlobOutcome(text=None, record=True)
+        if not text:
+            self.log.warning("github_blob_skipped", query=query, sha=identity.sha, reason="blob is empty")
+            return _BlobOutcome(text=None, record=True)
+        return _BlobOutcome(text=text[: settings.github_max_text_chars], record=True)
 
     def _check_response(self, response: httpx.Response, *, action: str, feed_bucket: bool) -> None:
+        """Classify a response, feeding the search bucket only on rate limits.
+
+        Successful responses are never fed to the bucket: they carry
+        ``x-ratelimit-*`` headers whose reset time the bucket would treat as
+        a hard cooldown even while tokens remain.
+        """
+
         status = response.status_code
-        if status == 200:
-            if feed_bucket:
-                self._bucket.update_from_headers(response.headers)
+        if 200 <= status < 300:
             return
         if status == 401:
             raise CollectorAuthError("github authentication failed")
@@ -466,7 +557,7 @@ class GithubCollector(Collector):
     def _to_item(self, identity: _HitIdentity, *, hit: dict[str, Any], text: str, query: str) -> ItemV1:
         return ItemV1(
             source=Source.GITHUB,
-            platform_item_id=f"{identity.owner}/{identity.repo}:{identity.path}@{identity.sha}",
+            platform_item_id=_platform_item_id(identity),
             item_type=ItemType.CODE_FILE,
             url=identity.html_url,
             posted_at=None,

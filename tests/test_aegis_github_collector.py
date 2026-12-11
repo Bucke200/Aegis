@@ -286,6 +286,26 @@ def _blob_route(router: Any, hit: dict[str, Any], payload: dict[str, Any]) -> An
     )
 
 
+def _blob_status_route(router: Any, hit: dict[str, Any], **kwargs: Any) -> Any:
+    owner = hit["repository"]["full_name"].split("/", 1)[0]
+    repo = hit["repository"]["full_name"].split("/", 1)[1]
+    return router.get(f"https://api.github.com/repos/{owner}/{repo}/git/blobs/{hit['sha']}").mock(**kwargs)
+
+
+class LogRecorder:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, Any]]] = []
+
+    def warning(self, event: str, **kwargs: Any) -> None:
+        self.events.append((event, kwargs))
+
+    def error(self, event: str, **kwargs: Any) -> None:
+        self.events.append((event, kwargs))
+
+    def info(self, event: str, **kwargs: Any) -> None:
+        self.events.append((event, kwargs))
+
+
 def test_github_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     for variable in (
         "AEGIS_GITHUB_TOKEN",
@@ -412,7 +432,10 @@ async def test_happy_path_maps_search_hits_through_blob_fetch() -> None:
     assert second.raw == hit_two
 
     state = context.load_cursor("sample query")
-    assert state["recent_shas"] == ["aaa111", "bbb222"]
+    assert state["recent_platform_ids"] == [
+        "Sample-Owner/sample-repo:src/leak.txt@aaa111",
+        "Sample-Owner/sample-repo:docs/notes.md@bbb222",
+    ]
     assert state["last_run_at"] == FIXED_NOW.isoformat()
 
 
@@ -443,7 +466,12 @@ async def test_binary_oversize_and_bad_base64_blobs_are_skipped_and_poll_succeed
 
     items = _payloads(producer)
     assert [item.platform_item_id for item in items] == ["Sample-Owner/sample-repo:ok.txt@good01"]
-    assert context.load_cursor("sample query")["recent_shas"] == ["bin001", "big001", "bad001", "good01"]
+    assert context.load_cursor("sample query")["recent_platform_ids"] == [
+        "Sample-Owner/sample-repo:blob.bin@bin001",
+        "Sample-Owner/sample-repo:big.txt@big001",
+        "Sample-Owner/sample-repo:bad.txt@bad001",
+        "Sample-Owner/sample-repo:ok.txt@good01",
+    ]
     assert context.load_cursor("sample query")["last_run_at"] == FIXED_NOW.isoformat()
 
 
@@ -487,10 +515,12 @@ async def test_cursor_advances_only_after_confirmed_publish() -> None:
 
         producer.fail = False
         assert await collector.poll(context) == 1
-    assert context.load_cursor("sample query")["recent_shas"] == ["aaa111"]
+    assert context.load_cursor("sample query")["recent_platform_ids"] == [
+        "Sample-Owner/sample-repo:src/leak.txt@aaa111"
+    ]
 
 
-async def test_sha_dedup_second_poll_publishes_nothing_and_skips_blobs() -> None:
+async def test_platform_id_dedup_second_poll_publishes_nothing_and_skips_blobs() -> None:
     store: dict[tuple[str, str], Any] = {}
     producer = FakeProducer()
     clock = FakeClock()
@@ -512,7 +542,10 @@ async def test_sha_dedup_second_poll_publishes_nothing_and_skips_blobs() -> None
     assert len(blob_one.calls) == 1
     assert len(blob_two.calls) == 1
     state = context.load_cursor("sample query")
-    assert state["recent_shas"] == ["aaa111", "bbb222"]
+    assert state["recent_platform_ids"] == [
+        "Sample-Owner/sample-repo:one.txt@aaa111",
+        "Sample-Owner/sample-repo:two.txt@bbb222",
+    ]
     assert state["last_run_at"] == (FIXED_NOW + timedelta(hours=7)).isoformat()
 
 
@@ -522,7 +555,7 @@ async def test_interval_gating_makes_no_http_calls_when_not_due() -> None:
     clock = FakeClock()
     context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
     context.save_cursor(
-        {"last_run_at": FIXED_NOW.isoformat(), "recent_shas": ["old001"]},
+        {"last_run_at": FIXED_NOW.isoformat(), "recent_platform_ids": ["Sample-Owner/sample-repo:old.txt@old001"]},
         target="sample query",
     )
     collector = _collector(store, clock)
@@ -532,7 +565,7 @@ async def test_interval_gating_makes_no_http_calls_when_not_due() -> None:
 
     assert producer.messages == []
     state = context.load_cursor("sample query")
-    assert state["recent_shas"] == ["old001"]
+    assert state["recent_platform_ids"] == ["Sample-Owner/sample-repo:old.txt@old001"]
     assert state["last_run_at"] == FIXED_NOW.isoformat()
 
 
@@ -614,9 +647,15 @@ async def test_rate_limit_errors_degrade_health_without_opening_breaker() -> Non
                 httpx.Response(403, headers={"retry-after": "60"}, json={"message": "limited"}),
             ],
         )
-        for _ in range(3):
+        for attempt in range(3):
             with pytest.raises(CollectorRateLimitError):
                 await collector.run_once(context)
+            if attempt == 0:
+                row = store[("source_health", "github")]
+                assert row.status is SourceHealthStatus.DEGRADED
+                assert row.last_error is not None
+                expected_reset = (FIXED_NOW + timedelta(seconds=60)).isoformat()
+                assert f"rate limited; reset at {expected_reset}" in row.last_error
 
     assert store[("source_health", "github")].status is SourceHealthStatus.DEGRADED
     assert context.breaker("github").current_state == "closed"
@@ -654,11 +693,289 @@ async def test_generic_500_is_breaker_counted() -> None:
         with pytest.raises(RuntimeError, match="status 500"):
             await collector.run_once(context)
         assert context.breaker("github").current_state == "closed"
+        clock.advance(7 * 3600)
         with pytest.raises(pybreaker.CircuitBreakerError):
             await collector.run_once(context)
 
     assert context.breaker("github").current_state == "open"
     assert store[("source_health", "github")].status is SourceHealthStatus.DEGRADED
+
+
+async def test_200_search_with_rate_limit_headers_does_not_feed_bucket() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    hit_one = _hit(sha="aaa111", path="one.txt")
+    hit_two = _hit(sha="bbb222", path="two.txt")
+    headers = {
+        "x-ratelimit-limit": "30",
+        "x-ratelimit-remaining": "8",
+        "x-ratelimit-reset": str(int(FIXED_NOW.timestamp()) + 3600),
+    }
+    context = _context(
+        store,
+        producer=producer,
+        clock=clock,
+        targets=[_target("first query"), _target("second query")],
+    )
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(
+            router,
+            "first query",
+            [hit_one],
+            response=httpx.Response(
+                200, headers=headers, json={"total_count": 1, "incomplete_results": False, "items": [hit_one]}
+            ),
+        )
+        _search_route(
+            router,
+            "second query",
+            [hit_two],
+            response=httpx.Response(
+                200, headers=headers, json={"total_count": 1, "incomplete_results": False, "items": [hit_two]}
+            ),
+        )
+        _blob_route(router, hit_one, _blob_payload(b"one\n", sha="aaa111"))
+        _blob_route(router, hit_two, _blob_payload(b"two\n", sha="bbb222"))
+        assert await collector.poll(context) == 2
+
+    assert clock.sleeps == []
+    assert len(_payloads(producer)) == 2
+
+
+async def test_same_sha_different_paths_both_publish() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    hit_one = _hit(sha="same001", path="one.txt", owner="Sample-Owner", repo="sample-repo")
+    hit_two = _hit(sha="same001", path="two.txt", owner="Other-Owner", repo="other-repo", login="OtherOwner")
+    context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [hit_one, hit_two])
+        _blob_route(router, hit_one, _blob_payload(b"same content\n", sha="same001"))
+        _blob_route(router, hit_two, _blob_payload(b"same content\n", sha="same001"))
+        assert await collector.poll(context) == 2
+
+    assert [item.platform_item_id for item in _payloads(producer)] == [
+        "Sample-Owner/sample-repo:one.txt@same001",
+        "Other-Owner/other-repo:two.txt@same001",
+    ]
+    assert context.load_cursor("sample query")["recent_platform_ids"] == [
+        "Sample-Owner/sample-repo:one.txt@same001",
+        "Other-Owner/other-repo:two.txt@same001",
+    ]
+
+
+async def test_recent_platform_ids_cap_evicts_oldest() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    seeded = [f"Sample-Owner/sample-repo:file{index}.txt@sha{index}" for index in range(500)]
+    hit = _hit(sha="new001", path="new.txt")
+    context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
+    context.save_cursor({"recent_platform_ids": seeded}, target="sample query")
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [hit])
+        _blob_route(router, hit, _blob_payload(b"new\n", sha="new001"))
+        assert await collector.poll(context) == 1
+
+    recent = context.load_cursor("sample query")["recent_platform_ids"]
+    assert len(recent) == 500
+    assert seeded[0] not in recent
+    assert recent == [*seeded[1:], "Sample-Owner/sample-repo:new.txt@new001"]
+
+
+@pytest.mark.parametrize("status", [404, 422])
+async def test_blob_permanent_status_is_skipped_and_recorded(status: int) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    gone = _hit(sha=f"gone{status}", path="gone.txt")
+    good = _hit(sha="good01", path="ok.txt")
+    context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [gone, good])
+        gone_route = _blob_status_route(router, gone, return_value=httpx.Response(status, json={"message": "nope"}))
+        _blob_route(router, good, _blob_payload(b"ok\n", sha="good01"))
+        assert await collector.poll(context) == 1
+        clock.advance(7 * 3600)
+        assert await collector.poll(context) == 0
+
+    assert len(gone_route.calls) == 1
+    assert [item.platform_item_id for item in _payloads(producer)] == ["Sample-Owner/sample-repo:ok.txt@good01"]
+    assert context.load_cursor("sample query")["recent_platform_ids"] == [
+        f"Sample-Owner/sample-repo:gone.txt@gone{status}",
+        "Sample-Owner/sample-repo:ok.txt@good01",
+    ]
+
+
+async def test_blob_500_is_skipped_without_recording_and_refetched_next_poll() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    flaky = _hit(sha="flaky1", path="flaky.txt")
+    good = _hit(sha="good01", path="ok.txt")
+    context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [flaky, good])
+        flaky_route = _blob_status_route(
+            router,
+            flaky,
+            side_effect=[
+                httpx.Response(500, json={"message": "boom"}),
+                httpx.Response(200, json=_blob_payload(b"recovered\n", sha="flaky1")),
+            ],
+        )
+        good_route = _blob_route(router, good, _blob_payload(b"ok\n", sha="good01"))
+        assert await collector.poll(context) == 1
+        assert context.load_cursor("sample query")["recent_platform_ids"] == ["Sample-Owner/sample-repo:ok.txt@good01"]
+        clock.advance(7 * 3600)
+        assert await collector.poll(context) == 1
+
+    assert len(flaky_route.calls) == 2
+    assert len(good_route.calls) == 1
+    assert [item.platform_item_id for item in _payloads(producer)] == [
+        "Sample-Owner/sample-repo:ok.txt@good01",
+        "Sample-Owner/sample-repo:flaky.txt@flaky1",
+    ]
+    assert context.load_cursor("sample query")["recent_platform_ids"] == [
+        "Sample-Owner/sample-repo:ok.txt@good01",
+        "Sample-Owner/sample-repo:flaky.txt@flaky1",
+    ]
+
+
+async def test_empty_blob_is_skipped_and_recorded_without_refetch() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    hit = _hit(sha="empty1", path="empty.txt")
+    context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [hit])
+        blob_route = _blob_route(router, hit, _blob_payload(b"", sha="empty1"))
+        assert await collector.poll(context) == 0
+        clock.advance(7 * 3600)
+        assert await collector.poll(context) == 0
+
+    assert len(blob_route.calls) == 1
+    assert producer.messages == []
+    assert context.load_cursor("sample query")["recent_platform_ids"] == ["Sample-Owner/sample-repo:empty.txt@empty1"]
+
+
+async def test_invalid_utf8_blob_is_skipped_and_recorded_without_refetch() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    hit = _hit(sha="badutf", path="bad.txt")
+    context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [hit])
+        blob_route = _blob_route(router, hit, _blob_payload(b"\xff\xfe invalid \x80", sha="badutf"))
+        assert await collector.poll(context) == 0
+        clock.advance(7 * 3600)
+        assert await collector.poll(context) == 0
+
+    assert len(blob_route.calls) == 1
+    assert producer.messages == []
+    assert context.load_cursor("sample query")["recent_platform_ids"] == ["Sample-Owner/sample-repo:bad.txt@badutf"]
+
+
+async def test_query_422_is_isolated_and_other_query_publishes() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    good = _hit(sha="good01", path="ok.txt")
+    context = _context(
+        store,
+        producer=producer,
+        clock=clock,
+        targets=[_target("bad query"), _target("good query")],
+    )
+    collector = _collector(store, clock)
+    recorder = LogRecorder()
+    collector.log = recorder  # type: ignore[assignment]
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "bad query", [], response=httpx.Response(422, json={"message": "validation failed"}))
+        _search_route(router, "good query", [good])
+        _blob_route(router, good, _blob_payload(b"ok\n", sha="good01"))
+        assert await collector.poll(context) == 1
+
+    assert [item.platform_item_id for item in _payloads(producer)] == ["Sample-Owner/sample-repo:ok.txt@good01"]
+    assert any(
+        event == "github_query_failed" and kwargs.get("query") == "bad query" for event, kwargs in recorder.events
+    )
+    bad_state = context.load_cursor("bad query")
+    assert bad_state["last_run_at"] == FIXED_NOW.isoformat()
+    assert bad_state["recent_platform_ids"] == []
+    assert context.load_cursor("good query")["recent_platform_ids"] == ["Sample-Owner/sample-repo:ok.txt@good01"]
+    assert context.breaker("github").current_state == "closed"
+
+
+async def test_all_queries_500_raises_generic_and_records_health_failure() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    clock = FakeClock()
+    context = _context(
+        store,
+        producer=FakeProducer(),
+        clock=clock,
+        targets=[_target("first query"), _target("second query")],
+    )
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        first_route = _search_route(router, "first query", [], response=httpx.Response(500, json={"message": "boom"}))
+        second_route = _search_route(router, "second query", [], response=httpx.Response(500, json={"message": "boom"}))
+        with pytest.raises(RuntimeError, match="status 500"):
+            await collector.run_once(context)
+
+    assert len(first_route.calls) == 1
+    assert len(second_route.calls) == 1
+    row = store[("source_health", "github")]
+    assert row.consecutive_failures == 1
+    assert row.last_error is not None
+    assert "all github queries failed" in row.last_error
+    assert "status 500" in row.last_error
+    assert context.breaker("github").current_state == "closed"
+    assert context.load_cursor("first query")["last_run_at"] == FIXED_NOW.isoformat()
+    assert context.load_cursor("second query")["last_run_at"] == FIXED_NOW.isoformat()
+
+
+async def test_zero_queries_raises_outside_breaker_and_makes_no_http_calls() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    clock = FakeClock()
+    factory_calls: list[Settings] = []
+
+    def factory(settings: Settings) -> httpx.AsyncClient:
+        factory_calls.append(settings)
+        return httpx.AsyncClient(base_url="https://api.github.com")
+
+    collector = _collector(store, clock, client_factory=factory)
+    context = _context(store, producer=FakeProducer(), clock=clock, targets=[])
+
+    with respx.mock(assert_all_called=False), pytest.raises(RuntimeError, match="no github queries configured"):
+        await collector.run_once(context)
+
+    assert factory_calls == []
+    row = store[("source_health", "github")]
+    assert row.consecutive_failures == 1
+    assert row.last_error is not None
+    assert "no github queries configured" in row.last_error
+    assert context.breaker("github").current_state == "closed"
 
 
 @pytest.mark.parametrize("token", [None, SecretStr(""), SecretStr("   ")])
@@ -782,7 +1099,7 @@ def test_cursor_json_round_trip_against_real_postgres(pg_engine: Any) -> None:
             row = session.get(ConnectorCursor, Source.GITHUB)
             assert row is not None
             state = row.cursor["cursor query"]
-            assert state["recent_shas"] == ["db0001"]
+            assert state["recent_platform_ids"] == ["Sample-Owner/sample-repo:db.txt@db0001"]
             assert state["last_run_at"] == FIXED_NOW.isoformat()
             health = session.get(SourceHealth, Source.GITHUB)
             assert health is not None
