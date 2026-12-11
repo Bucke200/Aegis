@@ -9,7 +9,9 @@ never counted as circuit-breaker failures. A private or missing channel
 is recorded as disabled in the per-target cursor state and skipped for
 the life of this collector instance; a restart retries it with one
 resolution call, which keeps the admin-owned ``collector_targets`` table
-untouched. Media are recorded as references only, with the message
+untouched. When no target succeeds and at least one is disabled, the poll
+fails without advancing ``last_success_at`` so health degrades instead of
+reporting a healthy no-op. Media are recorded as references only, with the message
 permalink as the URL: Telegram media cannot be downloaded by URL and
 must be fetched through MTProto by the media worker (WP-20). The
 normalizer records text edits as versions but has no deletion recording,
@@ -331,10 +333,20 @@ class TelegramCollector(Collector):
 
         client = await self._ensure_client(context.settings)
         published = 0
+        succeeded = 0
+        disabled = 0
         for target in context.targets:
             if target.target in self._disabled_targets:
+                disabled += 1
                 continue
-            published += await self._poll_target(client, context, target.target)
+            target_published, target_succeeded = await self._poll_target(client, context, target.target)
+            published += target_published
+            if target_succeeded:
+                succeeded += 1
+            else:
+                disabled += 1
+        if succeeded == 0 and disabled > 0:
+            raise RuntimeError("all telegram targets disabled")
         return published
 
     async def _poll_target(
@@ -342,19 +354,21 @@ class TelegramCollector(Collector):
         client: TelegramClientLike,
         context: CollectorContext,
         target_name: str,
-    ) -> int:
+    ) -> tuple[int, bool]:
         loaded = context.load_cursor(target_name)
         state: dict[str, object] = dict(loaded)
         resolved = await context.call_dependency("telegram", lambda: self._resolve(client, target_name))
         entity, gone_error = resolved
         if entity is None:
             error = gone_error if gone_error is not None else RuntimeError("telegram target is unavailable")
+            reason = sanitize_health_error(error)
             state["disabled"] = True
-            state["disabled_reason"] = sanitize_health_error(error)
+            state["disabled_reason"] = reason
             state["disabled_at"] = self._clock().isoformat()
-            context.save_cursor(state, target=target_name)
+            context.save_cursor(state, target=target_name, touch_success=False)
             self._disabled_targets.add(target_name)
-            return 0
+            self.log.warning("telegram_target_disabled", target=target_name, reason=reason)
+            return 0, False
 
         state.pop("disabled", None)
         state.pop("disabled_reason", None)
@@ -408,7 +422,7 @@ class TelegramCollector(Collector):
 
         if not saved:
             context.save_cursor(state, target=target_name)
-        return published
+        return published, True
 
     async def _ensure_client(self, settings: Settings) -> TelegramClientLike:
         if self._client is not None:

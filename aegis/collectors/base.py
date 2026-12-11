@@ -362,8 +362,18 @@ class CollectorContext:
         state = cursor.get(target)
         return copy.deepcopy(state) if isinstance(state, dict) else {}
 
-    def save_cursor(self, state: dict[str, Any], *, target: str | None = None) -> None:
-        """Commit cursor state after a confirmed publish; call only after it."""
+    def save_cursor(
+        self,
+        state: dict[str, Any],
+        *,
+        target: str | None = None,
+        touch_success: bool = True,
+    ) -> None:
+        """Commit cursor state after a confirmed publish; call only after it.
+
+        ``touch_success=False`` persists state that is not a success (for
+        example a disabled target) without advancing ``last_success_at``.
+        """
 
         now = self._clock()
         with self._session_scope_factory() as session:
@@ -382,7 +392,8 @@ class CollectorContext:
             else:
                 cursor[target] = copy.deepcopy(dict(state))
             row.cursor = cursor
-            row.last_success_at = now
+            if touch_success:
+                row.last_success_at = now
             row.stale_after_seconds = stale_after_for(self.settings, self.source)
             session.flush()
 

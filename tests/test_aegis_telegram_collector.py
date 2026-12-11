@@ -538,7 +538,8 @@ async def test_private_channel_disabled_in_cursor_and_retried_after_restart(make
     context.targets = [_target("gone")]
     collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
 
-    assert await collector.poll(context) == 0
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await collector.poll(context)
     state = context.load_cursor("gone")
     assert state["disabled"] is True
     assert state["disabled_at"] == FIXED_NOW.isoformat()
@@ -546,14 +547,17 @@ async def test_private_channel_disabled_in_cursor_and_retried_after_restart(make
         ("ChannelPrivateError:", "UsernameNotOccupiedError:", "ChannelInvalidError:", "ValueError:")
     )
     assert "http" not in state["disabled_reason"].casefold()
+    assert store[("connector_cursors", "telegram")].last_success_at is None
     assert context.breaker("telegram").current_state == "closed"
     assert client.get_entity_calls == ["gone"]
 
-    assert await collector.poll(context) == 0
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await collector.poll(context)
     assert client.get_entity_calls == ["gone"]
 
     restarted = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
-    assert await restarted.poll(context) == 0
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await restarted.poll(context)
     assert client.get_entity_calls == ["gone", "gone"]
 
 
@@ -565,7 +569,8 @@ async def test_missing_username_wrapped_value_error_disabled_in_cursor() -> None
     context.targets = [_target("gone")]
     collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
 
-    assert await collector.poll(context) == 0
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await collector.poll(context)
     state = context.load_cursor("gone")
     assert state["disabled"] is True
     assert state["disabled_reason"].startswith("ValueError:")
@@ -573,8 +578,64 @@ async def test_missing_username_wrapped_value_error_disabled_in_cursor() -> None
     assert context.breaker("telegram").current_state == "closed"
     assert client.get_entity_calls == ["gone"]
 
-    assert await collector.poll(context) == 0
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await collector.poll(context)
     assert client.get_entity_calls == ["gone"]
+
+
+async def test_all_targets_disabled_degrades_health_without_touching_success(
+    caplog: pytest.LogCaptureFixture,
+    stdlib_structlog: None,
+) -> None:
+    past = datetime(2026, 9, 1, tzinfo=UTC)
+    store: dict[tuple[str, str], Any] = {
+        ("connector_cursors", "telegram"): ConnectorCursor(
+            source=Source.TELEGRAM,
+            cursor={},
+            stale_after_seconds=900,
+            last_success_at=past,
+        )
+    }
+    client = FakeClient({})
+    context = _context(store, producer=FakeProducer())
+    context.targets = [_target("gone")]
+    collector = _collector(client)
+
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+            await collector.run_once(context)
+
+    health = store[("source_health", "telegram")]
+    assert health.status is SourceHealthStatus.DEGRADED
+    assert health.consecutive_failures == 3
+    assert "all telegram targets disabled" in health.last_error
+    row = store[("connector_cursors", "telegram")]
+    assert row.last_success_at == past
+    assert row.cursor["gone"]["disabled"] is True
+    assert client.get_entity_calls == ["gone"]
+    warnings = [record for record in caplog.records if "telegram_target_disabled" in record.getMessage()]
+    assert len(warnings) == 1
+
+
+async def test_mixed_ok_and_missing_targets_stay_healthy() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    entity = FakeEntity(id=55, username="okchan", title="OK Chan")
+    client = FakeClient({"okchan": entity}, {entity.id: [FakeMessage(id=1, message="hi")]})
+    context = _context(store, producer=producer)
+    context.targets = [_target("gone"), _target("okchan")]
+    collector = _collector(client)
+
+    assert await collector.run_once(context) == 1
+    assert store[("source_health", "telegram")].status is SourceHealthStatus.HEALTHY
+    assert context.load_cursor("gone")["disabled"] is True
+    assert context.load_cursor("okchan")["min_id"] == 1
+    assert store[("connector_cursors", "telegram")].last_success_at is not None
+    assert client.get_entity_calls == ["gone", "okchan"]
+
+    assert await collector.run_once(context) == 0
+    assert store[("source_health", "telegram")].status is SourceHealthStatus.HEALTHY
+    assert client.get_entity_calls == ["gone", "okchan", "okchan"]
 
 
 async def test_unrelated_value_error_from_get_entity_propagates() -> None:
