@@ -188,8 +188,20 @@ async def test_media_job_flows_to_minio_row_via_queue(db_session: Session, pg_en
 async def test_real_clamav_rejects_eicar(db_session: Session, pg_engine: Engine) -> None:
     settings = _integration_settings()
     storage = await _reachable_storage_and_clamav(settings)
+    # Real ClamAV detects EICAR only as the canonical 68-byte test file (or
+    # extracted from a container); EICAR embedded in a PNG is deliberately
+    # not detected (Cisco-Talos/clamav#1277), so prove the canonical file is
+    # FOUND here and that the worker stores no row for it. The canonical
+    # file is not an allowlisted image, so the worker rejects it at sniffing
+    # before storage; the FOUND->skip worker path is covered by the fake
+    # clamd unit tests.
+    assert len(EICAR_BYTES) == 68
+    scan = await ClamAvClient(settings).scan(EICAR_BYTES)
+    assert scan.infected is True
+    assert scan.virus_name is not None
+    assert "Eicar" in scan.virus_name
     item = _create_item(db_session)
-    body = PNG_BYTES + EICAR_BYTES
+    body = EICAR_BYTES
     sha = sha256_hex(body)
     prestored_key = media_object_key(sha)
     # The infected pre-stored object remains in aegis-media unreferenced by any

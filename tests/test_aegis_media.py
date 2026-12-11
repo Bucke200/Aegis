@@ -368,6 +368,20 @@ async def test_clamav_client_found_eicar() -> None:
         assert "Eicar" in result.virus_name
 
 
+def test_clamav_parse_real_reply_bytes() -> None:
+    clean = ClamAvClient._parse_response(b"stream: OK\x00")
+    assert clean.outcome is ClamScanOutcome.CLEAN
+    assert clean.infected is False
+    found = ClamAvClient._parse_response(b"stream: Eicar-Test-Signature FOUND\x00")
+    assert found.infected is True
+    assert found.virus_name == "Eicar-Test-Signature"
+    main_db = ClamAvClient._parse_response(b"stream: Win.Test.EICAR_HDB-1 FOUND\x00")
+    assert main_db.infected is True
+    assert main_db.virus_name == "Win.Test.EICAR_HDB-1"
+    with pytest.raises(ClamUnavailableError):
+        ClamAvClient._parse_response(b"INSTREAM size limit exceeded. ERROR\x00")
+
+
 async def test_clamav_client_garbage_response_is_unavailable() -> None:
     async with fake_clamd(garbage=True) as server:
         with pytest.raises(ClamUnavailableError):
