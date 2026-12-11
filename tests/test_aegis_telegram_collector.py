@@ -23,20 +23,28 @@ from pydantic import SecretStr
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 from telethon.errors import (
+    ApiIdInvalidError,
     AuthKeyError,
+    ChannelInvalidError,
     ChannelPrivateError,
     FloodWaitError,
     SessionPasswordNeededError,
     UnauthorizedError,
     UsernameNotOccupiedError,
 )
-from telethon.tl.types import MessageEntityHashtag, MessageEntityMention
+from telethon.tl.types import (
+    MessageEntityHashtag,
+    MessageEntityMention,
+    MessageMediaEmpty,
+    MessageMediaWebPage,
+    WebPageEmpty,
+)
 
 from aegis.api.admin import main as admin_main
 from aegis.collectors.base import CollectorAuthError, CollectorContext, CollectorRateLimitError
 from aegis.collectors.runner import get_collector, run_collector
 from aegis.collectors.runner import main as runner_main
-from aegis.collectors.telegram import TelegramCollector
+from aegis.collectors.telegram import TelegramCollector, _default_client_factory
 from aegis.common.config import Settings, get_settings
 from aegis.common.models.collected import (
     Account,
@@ -263,6 +271,8 @@ class FakeClient:
 
     async def get_entity(self, entity: str) -> Any:
         self.get_entity_calls.append(entity)
+        if entity not in self.entities:
+            raise ValueError(f'No user has "{entity}" as username') from UsernameNotOccupiedError(request=None)
         resolved = self.entities[entity]
         if isinstance(resolved, Exception):
             raise resolved
@@ -311,6 +321,10 @@ def _collector(client: FakeClient, *, sleeps: FakeSleep | None = None) -> Telegr
         sleep=sleeps if sleeps is not None else FakeSleep(),
         clock=lambda: FIXED_NOW,
     )
+
+
+def _utf16_len(value: str) -> int:
+    return len(value.encode("utf-16-le")) // 2
 
 
 def _payloads(producer: FakeProducer) -> list[Any]:
@@ -512,6 +526,8 @@ async def test_missing_credentials_raise_auth_without_client_construction() -> N
     [
         lambda: ChannelPrivateError(request=None),
         lambda: UsernameNotOccupiedError(request=None),
+        lambda: ChannelInvalidError(request=None),
+        lambda: ValueError('Cannot find any entity corresponding to "gone"'),
     ],
 )
 async def test_private_channel_disabled_in_cursor_and_retried_after_restart(make_error: Any) -> None:
@@ -526,7 +542,9 @@ async def test_private_channel_disabled_in_cursor_and_retried_after_restart(make
     state = context.load_cursor("gone")
     assert state["disabled"] is True
     assert state["disabled_at"] == FIXED_NOW.isoformat()
-    assert state["disabled_reason"].startswith(("ChannelPrivateError:", "UsernameNotOccupiedError:"))
+    assert state["disabled_reason"].startswith(
+        ("ChannelPrivateError:", "UsernameNotOccupiedError:", "ChannelInvalidError:", "ValueError:")
+    )
     assert "http" not in state["disabled_reason"].casefold()
     assert context.breaker("telegram").current_state == "closed"
     assert client.get_entity_calls == ["gone"]
@@ -537,6 +555,135 @@ async def test_private_channel_disabled_in_cursor_and_retried_after_restart(make
     restarted = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
     assert await restarted.poll(context) == 0
     assert client.get_entity_calls == ["gone", "gone"]
+
+
+async def test_missing_username_wrapped_value_error_disabled_in_cursor() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    client = FakeClient({})
+    factory = CountingFactory(client)
+    context = _context(store, producer=FakeProducer())
+    context.targets = [_target("gone")]
+    collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
+
+    assert await collector.poll(context) == 0
+    state = context.load_cursor("gone")
+    assert state["disabled"] is True
+    assert state["disabled_reason"].startswith("ValueError:")
+    assert 'No user has "gone" as username' in state["disabled_reason"]
+    assert context.breaker("telegram").current_state == "closed"
+    assert client.get_entity_calls == ["gone"]
+
+    assert await collector.poll(context) == 0
+    assert client.get_entity_calls == ["gone"]
+
+
+async def test_unrelated_value_error_from_get_entity_propagates() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    client = FakeClient({"chan": ValueError("some other failure")})
+    context = _context(store, producer=FakeProducer())
+    context.targets = [_target("chan")]
+    collector = _collector(client)
+
+    with pytest.raises(ValueError, match="some other failure"):
+        await collector.poll(context)
+    assert context.load_cursor("chan").get("disabled") is not True
+
+    with pytest.raises(ValueError, match="some other failure"):
+        await collector.poll(context)
+    assert client.get_entity_calls == ["chan", "chan"]
+
+
+@pytest.mark.parametrize("prefix", ["\U0001f600 hello ", "café ☕ hello "])
+async def test_entity_relations_use_utf16_offsets(prefix: str) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    entity = FakeEntity(id=123, username="chan", title="Chan")
+    text = f"{prefix}@user and #tag"
+    message = FakeMessage(
+        id=1,
+        message=text,
+        entities=[
+            MessageEntityMention(offset=_utf16_len(prefix), length=_utf16_len("@user")),
+            MessageEntityHashtag(offset=_utf16_len(f"{prefix}@user and "), length=_utf16_len("#tag")),
+        ],
+    )
+    client = FakeClient({"chan": entity}, {entity.id: [message]})
+    context = _context(store, producer=producer)
+    context.targets = [_target("chan")]
+
+    assert await _collector(client).poll(context) == 1
+    item = _payloads(producer)[0]
+    assert item.content.text == text
+    assert item.relations.mentions == ["@user"]
+    assert item.relations.hashtags == ["#tag"]
+
+
+async def test_webpage_and_empty_media_are_skipped() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    entity = FakeEntity(id=321, username="chan", title="Chan")
+    messages = [
+        FakeMessage(
+            id=1,
+            message="see @bob",
+            entities=[MessageEntityMention(offset=4, length=4)],
+            media=MessageMediaWebPage(webpage=WebPageEmpty(id=1)),
+        ),
+        FakeMessage(id=2, message="empty media text", media=MessageMediaEmpty()),
+    ]
+    client = FakeClient({"chan": entity}, {entity.id: messages})
+    context = _context(store, producer=producer)
+    context.targets = [_target("chan")]
+
+    assert await _collector(client).poll(context) == 2
+    items = _payloads(producer)
+    assert [item.media for item in items] == [[], []]
+    assert items[0].content.text == "see @bob"
+    assert items[0].relations.mentions == ["@bob"]
+    assert items[1].content.text == "empty media text"
+
+
+async def test_factory_value_error_is_auth_failure() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    calls: list[Settings] = []
+
+    def factory(settings: Settings) -> FakeClient:
+        calls.append(settings)
+        raise ValueError("Not a valid string")
+
+    collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
+    context = _context(store, producer=FakeProducer())
+    context.targets = [_target()]
+
+    with pytest.raises(CollectorAuthError):
+        await collector.run_once(context)
+    assert len(calls) == 1
+    assert store[("source_health", "telegram")].status is SourceHealthStatus.AUTH_FAILED
+
+
+def test_default_client_factory_rejects_malformed_session() -> None:
+    with pytest.raises(CollectorAuthError):
+        _default_client_factory(_settings(telegram_session="bad!!not valid"))
+
+
+@pytest.mark.parametrize(
+    "make_client",
+    [
+        lambda: FakeClient({}, connect_error=ApiIdInvalidError(request=None)),
+        lambda: FakeClient({"chan": ApiIdInvalidError(request=None)}),
+    ],
+)
+async def test_api_id_invalid_is_auth_failure(make_client: Any) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    client = make_client()
+    context = _context(store, producer=FakeProducer())
+    context.targets = [_target("chan")]
+    collector = _collector(client)
+
+    with pytest.raises(CollectorAuthError):
+        await collector.run_once(context)
+    assert store[("source_health", "telegram")].status is SourceHealthStatus.AUTH_FAILED
+    assert context.breaker("telegram").current_state == "closed"
 
 
 async def test_recheck_cadence_republishes_only_edited_messages() -> None:

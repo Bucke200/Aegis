@@ -26,7 +26,9 @@ from typing import Any, Protocol, cast
 
 from telethon import TelegramClient
 from telethon.errors import (
+    ApiIdInvalidError,
     AuthKeyError,
+    ChannelInvalidError,
     ChannelPrivateError,
     FloodWaitError,
     SessionPasswordNeededError,
@@ -35,6 +37,7 @@ from telethon.errors import (
     UsernameNotOccupiedError,
 )
 from telethon.sessions import StringSession
+from telethon.utils import add_surrogate, del_surrogate
 
 from aegis.collectors.base import (
     Collector,
@@ -121,8 +124,12 @@ def _default_client_factory(settings: Settings) -> TelegramClientLike:
     TelegramCollector.require_configured(settings)
     if settings.telegram_api_id is None or settings.telegram_api_hash is None:
         raise CollectorAuthError("telegram credentials are not configured")
+    try:
+        session = StringSession(settings.telegram_session)
+    except ValueError as error:
+        raise CollectorAuthError(str(error)) from error
     client = TelegramClient(
-        StringSession(settings.telegram_session),
+        session,
         settings.telegram_api_id,
         settings.telegram_api_hash.get_secret_value(),
     )
@@ -196,7 +203,10 @@ def _plain_value(value: object) -> object:
     return str(value)
 
 
-def _media_type(media: object) -> MediaType:
+def _media_type(media: object) -> MediaType | None:
+    typename = type(media).__name__.casefold()
+    if typename in {"messagemediawebpage", "messagemediaempty"}:
+        return None
     if getattr(media, "photo", None) is not None:
         return MediaType.IMAGE
     document = getattr(media, "document", None)
@@ -207,7 +217,6 @@ def _media_type(media: object) -> MediaType:
         if mime_type is not None and mime_type.startswith("video/"):
             return MediaType.VIDEO
         return MediaType.FILE
-    typename = type(media).__name__.casefold()
     if "photo" in typename:
         return MediaType.IMAGE
     if "video" in typename:
@@ -229,10 +238,13 @@ def _media_attachments(
     for item in items:
         if item is None:
             continue
+        media_type = _media_type(item)
+        if media_type is None:
+            continue
         attachments.append(
             MediaAttachment(
                 url=url,
-                type=_media_type(item),
+                type=media_type,
                 platform_media_id=f"{channel_id}:{message_id}:{len(attachments)}",
             )
         )
@@ -247,6 +259,7 @@ def _entity_relations(
     hashtags: list[str] = []
     if not entities:
         return mentions, hashtags
+    surrogate_text = add_surrogate(text)
     for entity in entities:
         typename = type(entity).__name__.casefold()
         kind_attr = _as_str(getattr(entity, "kind", None))
@@ -260,15 +273,21 @@ def _entity_relations(
             continue
         offset = _as_int(getattr(entity, "offset", None))
         length = _as_int(getattr(entity, "length", None))
-        if offset is None or length is None or offset < 0 or length <= 0 or offset + length > len(text):
+        if offset is None or length is None or offset < 0 or length <= 0 or offset + length > len(surrogate_text):
             continue
-        sliced = text[offset : offset + length]
+        sliced = del_surrogate(surrogate_text[offset : offset + length])
         if not sliced:
             continue
         target = hashtags if kind == "hashtag" else mentions
         if sliced not in target:
             target.append(sliced)
     return mentions, hashtags
+
+
+def _is_not_found_value_error(error: ValueError) -> bool:
+    return isinstance(error.__cause__, UsernameNotOccupiedError) or str(error).startswith(
+        "Cannot find any entity corresponding to"
+    )
 
 
 def _state_int(state: dict[str, object], key: str) -> int:
@@ -395,11 +414,14 @@ class TelegramCollector(Collector):
         if self._client is not None:
             return self._client
         self.require_configured(settings)
-        client = self._client_factory(settings)
         async with self._translated_errors():
+            try:
+                client = self._client_factory(settings)
+            except ValueError as error:
+                raise CollectorAuthError(str(error)) from error
             await client.connect()
-        self._client = client
-        return client
+            self._client = client
+            return client
 
     async def _resolve(
         self,
@@ -410,8 +432,17 @@ class TelegramCollector(Collector):
             async with self._translated_errors():
                 entity = await client.get_entity(target_name)
             return entity, None
-        except (ChannelPrivateError, UsernameNotOccupiedError, UsernameInvalidError) as error:
+        except (
+            ChannelInvalidError,
+            ChannelPrivateError,
+            UsernameNotOccupiedError,
+            UsernameInvalidError,
+        ) as error:
             return None, error
+        except ValueError as error:
+            if _is_not_found_value_error(error):
+                return None, error
+            raise
 
     @asynccontextmanager
     async def _translated_errors(self) -> AsyncIterator[None]:
@@ -425,7 +456,7 @@ class TelegramCollector(Collector):
                 f"telegram flood wait of {seconds} seconds",
                 retry_after=wait,
             ) from error
-        except (AuthKeyError, UnauthorizedError, SessionPasswordNeededError) as error:
+        except (ApiIdInvalidError, AuthKeyError, UnauthorizedError, SessionPasswordNeededError) as error:
             raise CollectorAuthError(str(error)) from error
 
     def _to_item(self, message: MessageLike, *, entity: EntityLike, target_name: str) -> ItemV1 | None:
