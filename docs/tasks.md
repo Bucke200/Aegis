@@ -247,7 +247,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
 ## Phase 2: Broaden detection
 
 - [ ] 13. Impersonation detection (depends on 14.1 for the media worker and 14.2 for the shared pHash and OpenCLIP embedding code; build both before 13.2)
-- [ ] 13.1 Implement handle and name normalization and similarity
+- [x] 13.1 Implement handle and name normalization and similarity
   - Apply NFKC, a UTS #39 confusables skeleton, lowercasing, separator stripping, a leetspeak map, and filler-token stripping
   - Compute Jaro-Winkler and normalized Levenshtein similarity
   - Tests: a synthetic homoglyph and look-alike set (e.g., Cyrillic/Latin swaps, `_official` suffixes)
