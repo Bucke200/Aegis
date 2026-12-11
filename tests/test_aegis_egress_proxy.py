@@ -42,7 +42,8 @@ def _acl_values(name: str) -> list[str]:
 
 def test_squid_blocked_destinations_equal_d08_exactly() -> None:
     blocked = {str(ipaddress.ip_network(value, strict=False)) for value in _acl_values("blocked_dst")}
-    assert blocked == EXPECTED_BLOCKED
+    expected = {str(ipaddress.ip_network(value, strict=False)) for value in EXPECTED_BLOCKED}
+    assert blocked == expected
 
     metadata_v4 = ipaddress.ip_address("169.254.169.254")
     metadata_v6 = ipaddress.ip_address("fd00:ec2::254")
