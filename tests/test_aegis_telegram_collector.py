@@ -16,7 +16,7 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -481,7 +481,7 @@ async def test_flood_wait_during_resolve_degrades_without_opening_breaker() -> N
     for _ in range(3):
         with pytest.raises(CollectorRateLimitError) as excinfo:
             await collector.run_once(context)
-        assert excinfo.value.retry_after == 8.0
+        assert excinfo.value.retry_after == 0.0
     assert sleeps.calls == [8.0, 8.0, 8.0]
     assert store[("source_health", "telegram")].status is SourceHealthStatus.DEGRADED
     assert context.breaker("telegram").current_state == "closed"
@@ -501,8 +501,44 @@ async def test_flood_wait_during_iteration_is_translated() -> None:
 
     with pytest.raises(CollectorRateLimitError) as excinfo:
         await _collector(client, sleeps=sleeps).poll(context)
-    assert excinfo.value.retry_after == 4.0
+    assert excinfo.value.retry_after == 0.0
     assert sleeps.calls == [4.0]
+
+
+async def test_flood_wait_reset_time_counts_the_elapsed_wait_once() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    now = [FIXED_NOW]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += timedelta(seconds=seconds)
+
+    client = FakeClient({"chan": FloodWaitError(request=None, capture=60)})
+    context = CollectorContext(
+        Source.TELEGRAM,
+        producer=FakeProducer(),
+        session_scope_factory=_fake_scope(store),
+        settings=_settings(),
+        clock=lambda: now[0],
+    )
+    context.targets = [_target("chan")]
+    collector = TelegramCollector(
+        client_factory=lambda settings: client,
+        sleep=fake_sleep,
+        clock=lambda: now[0],
+    )
+
+    with pytest.raises(CollectorRateLimitError) as excinfo:
+        await collector.run_once(context)
+
+    assert sleeps == [61.0]
+    assert excinfo.value.retry_after == 0.0
+    row = store[("source_health", "telegram")]
+    assert row.status is SourceHealthStatus.DEGRADED
+    expected_reset = (FIXED_NOW + timedelta(seconds=61)).isoformat()
+    assert row.last_error is not None
+    assert f"rate limited; reset at {expected_reset}" in row.last_error
 
 
 @pytest.mark.parametrize(

@@ -3,7 +3,9 @@
 Items are published through ``CollectorContext.publish_and_save`` so a
 cursor only moves after the broker confirms the item. Flood waits are
 slept through exactly once and then re-raised as
-``CollectorRateLimitError``, and auth failures as ``CollectorAuthError``,
+``CollectorRateLimitError`` with ``retry_after=0.0`` — the wait has
+already elapsed, so adding it again in ``run_once`` would record a reset
+time one whole wait too late — and auth failures as ``CollectorAuthError``,
 inside the dependency call where applicable, so raw Telethon errors are
 never counted as circuit-breaker failures. A private or missing channel
 is recorded as disabled in the per-target cursor state and skipped for
@@ -520,7 +522,7 @@ class TelegramCollector(Collector):
             await self._sleep(wait)
             raise CollectorRateLimitError(
                 f"telegram flood wait of {seconds} seconds",
-                retry_after=wait,
+                retry_after=0.0,
             ) from error
         except (ApiIdInvalidError, AuthKeyError, UnauthorizedError, SessionPasswordNeededError) as error:
             raise CollectorAuthError(str(error)) from error

@@ -13,7 +13,7 @@ the collectors (and dev, for tests) groups. Calls are serialised per
 breaker with an ``asyncio.Lock`` because pybreaker's threading lock does
 not exclude concurrent same-thread asyncio tasks; a queued call re-checks
 the breaker state when it acquires the lock, so half-open admits a single
-trial at a time. Auth and rate-limit errors are excluded from breaker
+trial at a time. Auth, rate-limit, and permanent errors are excluded from breaker
 failure counting and propagate unchanged. After a breaker's reset timeout
 elapses the adapter transitions it to half-open itself: pybreaker 1.4.1's
 open-state ``call_async`` would otherwise invoke the function
@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import math
 import re
 import time
 from abc import ABC, abstractmethod
@@ -53,6 +54,7 @@ SessionScopeFactory = Callable[[], AbstractContextManager[Session]]
 T = TypeVar("T")
 
 _URL_PATTERN = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
+_MAX_RETRY_AFTER_SECONDS = 86400.0
 
 
 class CollectorAuthError(Exception):
@@ -65,6 +67,16 @@ class CollectorRateLimitError(Exception):
     def __init__(self, message: str = "", *, retry_after: float | None = None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class CollectorPermanentError(Exception):
+    """A deterministic failure that retrying the same request will not fix.
+
+    Excluded from circuit-breaker counting alongside auth and rate-limit
+    errors, so a permanently invalid request (for example a GitHub search
+    query rejected with 422) cannot open a breaker shared with valid
+    requests and starve them on half-open trials.
+    """
 
 
 def sanitize_health_error(error: Exception | str) -> str:
@@ -479,7 +491,7 @@ class CollectorContext:
             existing = pybreaker.CircuitBreaker(
                 fail_max=self.settings.collector_degraded_failure_threshold,
                 reset_timeout=60,
-                exclude=[CollectorAuthError, CollectorRateLimitError],
+                exclude=[CollectorAuthError, CollectorRateLimitError, CollectorPermanentError],
                 name=name,
             )
             self._breakers[name] = existing
@@ -533,7 +545,12 @@ class Collector(ABC):
         """Poll every enabled target once, returning the items published."""
 
     async def run_once(self, context: CollectorContext) -> int:
-        """Run one poll, reporting health and cursor success or failure."""
+        """Run one poll, reporting health and cursor success or failure.
+
+        A rate-limit ``retry_after`` that is missing, negative, or
+        non-finite records the reset time as now, and any finite value is
+        capped, so the recorded reset can never overflow ``timedelta``.
+        """
 
         context.reset_poll_state()
         try:
@@ -546,11 +563,11 @@ class Collector(ABC):
             now = clock_fn() if clock_fn is not None else datetime.now(UTC)
             if now.tzinfo is None:
                 now = now.replace(tzinfo=UTC)
-            if error.retry_after is not None:
-                reset_at = (now + timedelta(seconds=error.retry_after)).isoformat()
-                message = f"rate limited; reset at {reset_at}"
-            else:
-                message = "rate limited; reset time unknown"
+            retry_after = error.retry_after
+            if retry_after is None or not math.isfinite(retry_after) or retry_after < 0:
+                retry_after = 0.0
+            reset_at = (now + timedelta(seconds=min(retry_after, _MAX_RETRY_AFTER_SECONDS))).isoformat()
+            message = f"rate limited; reset at {reset_at}"
             context.health.record_degraded(message)
             raise
         except Exception as error:

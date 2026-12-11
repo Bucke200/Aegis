@@ -26,6 +26,7 @@ from aegis.collectors.base import (
     Collector,
     CollectorAuthError,
     CollectorContext,
+    CollectorPermanentError,
     CollectorRateLimitError,
     HealthReporter,
     TokenBucket,
@@ -540,6 +541,43 @@ async def test_breaker_auth_errors_do_not_open() -> None:
     assert context.breaker("fake-dep").current_state == "closed"
 
 
+async def test_breaker_permanent_errors_do_not_open() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    context = _context(store, threshold=2)
+    calls = 0
+
+    async def invalid() -> None:
+        nonlocal calls
+        calls += 1
+        raise CollectorPermanentError("invalid query")
+
+    for _ in range(4):
+        with pytest.raises(CollectorPermanentError):
+            await context.call_dependency("fake-dep", invalid)
+    assert calls == 4
+    assert context.breaker("fake-dep").current_state == "closed"
+
+
+def test_record_degraded_preserves_auth_failed() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    reporter = HealthReporter(
+        Source.TELEGRAM,
+        session_scope_factory=_fake_scope(store),
+    )
+    reporter.record_auth_failure("bad credentials")
+    row = store[("source_health", "telegram")]
+    assert row.status is SourceHealthStatus.AUTH_FAILED
+    failures_before = row.consecutive_failures
+
+    status = reporter.record_degraded("rate limited; reset at 2026-10-01T03:05:05+00:00")
+
+    assert status is SourceHealthStatus.AUTH_FAILED
+    assert row.status is SourceHealthStatus.AUTH_FAILED
+    assert row.consecutive_failures == failures_before
+    assert row.last_error is not None
+    assert "reset at 2026-10-01T03:05:05+00:00" in row.last_error
+
+
 async def _open_breaker(context: CollectorContext, name: str, calls: list[int]) -> None:
     async def failing() -> None:
         calls.append(1)
@@ -716,6 +754,36 @@ async def test_run_once_rate_limit_marks_degraded_immediately_with_reset_time() 
     assert row.status is SourceHealthStatus.DEGRADED
     assert row.consecutive_failures == 1
     expected_reset = (fixed_now + timedelta(seconds=120)).isoformat()
+    assert row.last_error is not None
+    assert f"rate limited; reset at {expected_reset}" in row.last_error
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected_advance_seconds"),
+    [
+        (float("inf"), 0.0),
+        (float("nan"), 0.0),
+        (-5.0, 0.0),
+        (1e18, 86400.0),
+    ],
+)
+async def test_run_once_rate_limit_retry_after_is_guarded(retry_after: float, expected_advance_seconds: float) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    fixed_now = datetime(2026, 10, 1, 3, 4, 5, tzinfo=UTC)
+    context = _context(store, clock=lambda: fixed_now)
+
+    class RateLimitedCollector(Collector):
+        source = Source.TELEGRAM
+
+        async def poll(self, ctx: CollectorContext) -> int:
+            raise CollectorRateLimitError("slow down", retry_after=retry_after)
+
+    with pytest.raises(CollectorRateLimitError):
+        await RateLimitedCollector().run_once(context)
+
+    row = store[("source_health", "telegram")]
+    assert row.status is SourceHealthStatus.DEGRADED
+    expected_reset = (fixed_now + timedelta(seconds=expected_advance_seconds)).isoformat()
     assert row.last_error is not None
     assert f"rate limited; reset at {expected_reset}" in row.last_error
 
