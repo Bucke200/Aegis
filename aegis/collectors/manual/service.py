@@ -31,15 +31,18 @@ from aegis.collectors.manual.urls import (
 )
 from aegis.common.config import Settings, get_settings
 from aegis.common.db import session_scope
+from aegis.common.events import MediaJob
 from aegis.common.logging import get_logger
 from aegis.common.messaging import Producer, broker_channel
 from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import DiscoveredVia, Source, SubmissionKind, SubmissionStatus
+from aegis.common.models.reference import VIP
 from aegis.common.models.submissions import Submission
 from aegis.common.safe_fetch import BlockedDestinationError, FetchError, SafeFetcher
 from aegis.common.schemas import Author, Collection, Content, ItemV1, load_item
 from aegis.common.text import MAX_EXTRACTED_TEXT_CHARS, strip_control_chars
-from aegis.common.topology import ITEMS_RAW
+from aegis.common.topology import ITEMS_RAW, MEDIA_ANALYZE
+from aegis.detectors.impersonation.prescreen import run_prescreen
 
 SessionScopeFactory = Callable[[], AbstractContextManager[Session]]
 
@@ -189,7 +192,7 @@ class ManualSubmissionService:
             if extraction is None:
                 self._update(submission_id, status=SubmissionStatus.FAILED, error=PROFILE_HANDLE_ERROR)
                 raise MissingProfileHandleError(PROFILE_HANDLE_ERROR)
-            self._publish_profile(snapshot, extraction, snapshot.extractor or "analyst_text")
+            await self._publish_profile(snapshot, extraction, snapshot.extractor or "analyst_text")
             return SubmissionStatus.PUBLISHED
         published = await self._build_and_publish(
             snapshot,
@@ -216,7 +219,7 @@ class ManualSubmissionService:
                         error=GENERIC_ERROR,
                     )
                     return SubmissionStatus.FAILED
-                self._publish_profile(snapshot, profile_extraction, "analyst_text")
+                await self._publish_profile(snapshot, profile_extraction, "analyst_text")
                 return SubmissionStatus.PUBLISHED
             published = await self._build_and_publish(
                 snapshot,
@@ -357,7 +360,7 @@ class ManualSubmissionService:
                 extraction.author_platform_account_id or extraction.handle or profile_handle(snapshot.normalized_url)
             )
             if handle:
-                self._publish_profile(snapshot, extraction, extractor.name)
+                await self._publish_profile(snapshot, extraction, extractor.name)
                 return SubmissionStatus.PUBLISHED
         self._update(
             snapshot.submission_id,
@@ -507,7 +510,7 @@ class ManualSubmissionService:
         )
         return True
 
-    def _publish_profile(self, snapshot: _Snapshot, extraction: Extraction, extractor_name: str) -> None:
+    async def _publish_profile(self, snapshot: _Snapshot, extraction: Extraction, extractor_name: str) -> None:
         host = host_of(snapshot.normalized_url)
         raw_handle = _sanitized(
             extraction.handle or extraction.author_platform_account_id or profile_handle(snapshot.normalized_url)
@@ -531,6 +534,7 @@ class ManualSubmissionService:
                 "handle": handle,
                 "display_name": display_name,
                 "bio": bio,
+                "avatar_url": _sanitized(extraction.avatar_url),
                 "followers": extraction.followers,
                 "following": extraction.following,
                 "verified": extraction.verified,
@@ -544,6 +548,7 @@ class ManualSubmissionService:
             handle=handle,
             display_name=display_name,
             bio=bio,
+            avatar_url=_sanitized(extraction.avatar_url),
             created_at_platform=extraction.posted_at,
             followers=extraction.followers,
             following=extraction.following,
@@ -559,6 +564,8 @@ class ManualSubmissionService:
             conflict_set["display_name"] = insert_stmt.excluded.display_name
         if bio:
             conflict_set["bio"] = insert_stmt.excluded.bio
+        if extraction.avatar_url:
+            conflict_set["avatar_url"] = insert_stmt.excluded.avatar_url
         if extraction.followers is not None:
             conflict_set["followers"] = insert_stmt.excluded.followers
         if extraction.following is not None:
@@ -580,6 +587,7 @@ class ManualSubmissionService:
             Account.verified,
             Account.self_labels,
             Account.created_at_platform,
+            Account.avatar_url,
         )
         with self._session_scope_factory() as session:
             (
@@ -592,12 +600,14 @@ class ManualSubmissionService:
                 returned_verified,
                 returned_self_labels,
                 _returned_created_at,
+                returned_avatar_url,
             ) = session.execute(stmt).one()
             merged_hash = _profile_hash(
                 {
                     "handle": returned_handle,
                     "display_name": returned_display_name,
                     "bio": returned_bio,
+                    "avatar_url": returned_avatar_url,
                     "followers": returned_followers,
                     "following": returned_following,
                     "verified": returned_verified,
@@ -613,6 +623,26 @@ class ManualSubmissionService:
                 row.account_id = account_id
                 row.updated_at = self._clock()
             session.flush()
+            account_row = session.get(Account, account_id)
+            account_profile_jobs: list[MediaJob] = []
+            if account_row is not None:
+                account_row.profile_hash = merged_hash
+                vip_ids = list(session.execute(select(VIP.id).where(VIP.monitoring_active.is_(True))).scalars())
+                account_profile_jobs = run_prescreen(session, account_row, vip_ids)
+        for job in account_profile_jobs:
+            body = job.model_dump_json(by_alias=True).encode()
+            try:
+                if self._producer is not None:
+                    await self._producer.publish_raw(MEDIA_ANALYZE, body)
+                else:
+                    async with broker_channel() as channel:
+                        await Producer(channel).publish_raw(MEDIA_ANALYZE, body)
+            except Exception as exc:
+                self.log.warning(
+                    "account_profile_publish_failed",
+                    account_id=str(job.account_id),
+                    error_type=type(exc).__name__,
+                )
 
     @staticmethod
     def _author_identity(

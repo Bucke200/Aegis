@@ -66,6 +66,7 @@ def _profile_hash(item: ItemV1) -> str:
             "handle": author.handle,
             "display_name": author.display_name,
             "bio": author.bio,
+            "avatar_url": author.avatar_url,
             "followers": author.followers,
             "following": author.following,
             "verified": author.verified,
@@ -168,6 +169,7 @@ class Normalizer:
                 handle=author.handle,
                 display_name=author.display_name,
                 bio=author.bio,
+                avatar_url=author.avatar_url,
                 created_at_platform=author.created_at,
                 followers=author.followers,
                 following=author.following,
@@ -195,6 +197,7 @@ class Normalizer:
             account.handle = author.handle
             account.display_name = author.display_name
             account.bio = author.bio
+            account.avatar_url = author.avatar_url
             account.created_at_platform = author.created_at
             account.followers = author.followers
             account.following = author.following

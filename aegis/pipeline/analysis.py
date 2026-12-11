@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -48,6 +48,7 @@ from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP
 from aegis.common.storage import sha256_hex
 from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
+from aegis.detectors.impersonation.prescreen import clear_prescreen_cache, run_prescreen
 from aegis.detectors.intent import INTENT_DETECTOR, IntentClassifier, OpenAICompatibleClient, run_stage2
 from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
 from aegis.detectors.persistence import upsert_detection
@@ -126,6 +127,7 @@ class AnalysisContext:
     engagement_total: int
     rescore: bool
     stage1_passes: bool
+    account_profile_jobs: list[MediaJob] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -206,6 +208,9 @@ def prepare_analysis(
         upsert_detection(session, draft, scope=DetectionScope.ITEM, item_id=item.id)
 
     account = session.get(Account, item.account_id) if item.account_id else None
+    account_profile_jobs: list[MediaJob] = []
+    if account is not None:
+        account_profile_jobs = run_prescreen(session, account, [link.vip_id for link in links])
     return AnalysisContext(
         item_id=item.id,
         text=item.text or "",
@@ -215,6 +220,7 @@ def prepare_analysis(
         engagement_total=_engagement_total(item.engagement),
         rescore=bool(payload.get("rescore")),
         stage1_passes=stage1.passes,
+        account_profile_jobs=account_profile_jobs,
     )
 
 
@@ -356,9 +362,17 @@ class AnalysisWorker:
         for job in jobs:
             await self.publish_media_job(job)
 
+    async def _publish_account_profile_jobs(self, jobs: list[MediaJob]) -> None:
+        if self.publish_media_job is None:
+            return
+        for job in jobs:
+            await self.publish_media_job(job)
+
     async def handle(self, payload: dict[str, Any]) -> AnalysisOutcome:
         await self._fork_media(payload)
         context = await asyncio.to_thread(self._prepare, payload)
+        if context is not None:
+            await self._publish_account_profile_jobs(context.account_profile_jobs)
         if context is None:
             return AnalysisOutcome(
                 item_id=uuid.UUID(str(payload["item_id"])),
@@ -453,6 +467,7 @@ class AnalysisWorker:
                 raise
             try:
                 snapshot = await asyncio.to_thread(self._prepare_media_ocr, event.item_id)
+                await self._publish_account_profile_jobs(snapshot.context.account_profile_jobs)
                 stage2_detection: DetectionDraft | None = None
                 degraded = False
                 degraded_variant: InputVariant | None = None
@@ -548,6 +563,9 @@ class AnalysisWorker:
             item = _load_item(session, item_id)
             links = _vip_links(session, item.id)
             account = session.get(Account, item.account_id) if item.account_id else None
+            account_profile_jobs: list[MediaJob] = []
+            if account is not None and links:
+                account_profile_jobs = run_prescreen(session, account, [link.vip_id for link in links])
             context = AnalysisContext(
                 item_id=item.id,
                 text=item.text or "",
@@ -557,6 +575,7 @@ class AnalysisWorker:
                 engagement_total=_engagement_total(item.engagement),
                 rescore=True,
                 stage1_passes=False,
+                account_profile_jobs=account_profile_jobs,
             )
             ocr_text = item.ocr_text or ""
             if not ocr_text.strip() or not links:
@@ -646,6 +665,7 @@ def invalidate_cache_from_payload(cache: VipConfigCache, payload: dict[str, Any]
         log.warning("config_changed_unparsed", error=str(error))
     finally:
         cache.invalidate()
+        clear_prescreen_cache()
 
 
 async def handle_config_recompute(payload: dict[str, Any]) -> None:

@@ -1,0 +1,305 @@
+"""Synchronous cheap pre-screen for impersonation scoring (phase one).
+
+Handle, display-name, and metadata components carry at most 0.65 of the
+total weight, so a pre-screen alone can never cross the default 0.70
+threshold. Rows at or above the pre-screen threshold (or with an alias
+token in the handle/display name) become ``pending_embeddings`` and the
+caller publishes an ``account_profile`` media job after its transaction
+commits; other rows are ``screened_out``. An existing row for the same
+profile hash and VIP config version short-circuits with no work, which
+keeps the analysis hot path to one indexed lookup per linked VIP.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from sqlalchemy import and_, select
+from sqlalchemy.orm import Session
+
+from aegis.common.config import get_settings
+from aegis.common.events import MediaJob, MediaJobKind
+from aegis.common.models.collected import Account, AccountVipScore
+from aegis.common.models.enums import MediaType, ScoreState, Source
+from aegis.common.models.reference import VIP, OfficialAccount, VipAlias
+from aegis.detectors.impersonation.normalize import normalize_display_name, normalize_handle
+from aegis.detectors.impersonation.similarity import display_name_similarity, handle_similarity
+
+HANDLE_WEIGHT = 0.30
+DISPLAY_NAME_WEIGHT = 0.20
+METADATA_WEIGHT = 0.15
+AVATAR_WEIGHT = 0.25
+BIO_WEIGHT = 0.10
+PRESCREEN_CAP = HANDLE_WEIGHT + DISPLAY_NAME_WEIGHT + METADATA_WEIGHT
+
+YOUNG_ACCOUNT_DAYS = 90
+HIGH_FOLLOWING_MINIMUM = 50
+HIGH_FOLLOWING_RATIO = 3
+
+
+@dataclass(frozen=True)
+class VipPrescreenContext:
+    """The VIP reference data the pre-screen compares an account against."""
+
+    vip_id: uuid.UUID
+    vip_name: str
+    aliases: tuple[str, ...]
+    official_handles: tuple[str, ...]
+    official_keys: frozenset[tuple[Source, str]]
+    verified_official_sources: frozenset[Source]
+    alias_tokens: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PrescreenResult:
+    handle_similarity: float
+    display_name_similarity: float
+    metadata: float
+    metadata_signals: dict[str, bool]
+    alias_token: bool
+    prescreen_score: float
+    components: dict[str, object]
+
+
+def load_vip_context(session: Session, vip: VIP) -> VipPrescreenContext:
+    aliases = tuple(session.execute(select(VipAlias.alias).where(VipAlias.vip_id == vip.id)).scalars())
+    officials = list(session.execute(select(OfficialAccount).where(OfficialAccount.vip_id == vip.id)).scalars())
+    return VipPrescreenContext(
+        vip_id=vip.id,
+        vip_name=vip.name,
+        aliases=aliases,
+        official_handles=tuple(official.handle for official in officials if official.handle),
+        official_keys=frozenset((official.source, official.platform_account_id) for official in officials),
+        verified_official_sources=frozenset(
+            official.source for official in officials if official.verified_at is not None
+        ),
+        alias_tokens=tuple(normalize_handle(alias) for alias in aliases),
+    )
+
+
+def is_official_account(account: Account, context: VipPrescreenContext) -> bool:
+    return (account.source, account.platform_account_id) in context.official_keys
+
+
+def alias_token_match(handle: str | None, display_name: str | None, aliases: Iterable[str]) -> bool:
+    normalized_handle = normalize_handle(handle or "")
+    normalized_display = normalize_display_name(display_name or "")
+    for alias in aliases:
+        token = normalize_handle(alias)
+        if token and (token in normalized_handle or token in normalized_display):
+            return True
+    return False
+
+
+def metadata_signals(
+    *,
+    now: datetime,
+    created_at_platform: datetime | None,
+    followers: int | None,
+    following: int | None,
+    verified: bool | None,
+    source: Source,
+    verified_official_sources: frozenset[Source],
+) -> dict[str, bool]:
+    young = created_at_platform is not None and (now - created_at_platform).days < YOUNG_ACCOUNT_DAYS
+    follow_ratio = (
+        following is not None
+        and followers is not None
+        and following >= HIGH_FOLLOWING_MINIMUM
+        and following >= HIGH_FOLLOWING_RATIO * max(followers, 0)
+    )
+    unverified = verified is False and source in verified_official_sources
+    return {"young_account": bool(young), "follow_ratio": bool(follow_ratio), "unverified": bool(unverified)}
+
+
+def prescreen_components(
+    *,
+    handle: str | None,
+    display_name: str | None,
+    created_at_platform: datetime | None,
+    followers: int | None,
+    following: int | None,
+    verified: bool | None,
+    source: Source,
+    context: VipPrescreenContext,
+    now: datetime | None = None,
+) -> PrescreenResult:
+    """Compute the cheap components for one account against one VIP."""
+
+    resolved_now = now if now is not None else datetime.now(UTC)
+    handle_score = handle_similarity(handle or "", context.official_handles)
+    display_candidates = (context.vip_name, *context.aliases)
+    display_score = display_name_similarity(display_name or "", display_candidates)
+    signals = metadata_signals(
+        now=resolved_now,
+        created_at_platform=created_at_platform,
+        followers=followers,
+        following=following,
+        verified=verified,
+        source=source,
+        verified_official_sources=context.verified_official_sources,
+    )
+    metadata = round(sum(1 for fired in signals.values() if fired) / 3, 4)
+    if context.alias_tokens:
+        normalized_handle = normalize_handle(handle or "")
+        normalized_display = normalize_display_name(display_name or "")
+        alias_token = any(
+            token and (token in normalized_handle or token in normalized_display) for token in context.alias_tokens
+        )
+    else:
+        alias_token = alias_token_match(handle, display_name, context.aliases)
+    score = round(HANDLE_WEIGHT * handle_score + DISPLAY_NAME_WEIGHT * display_score + METADATA_WEIGHT * metadata, 4)
+    components: dict[str, object] = {
+        "handle": round(handle_score, 4),
+        "display_name": round(display_score, 4),
+        "metadata": metadata,
+        "metadata_signals": signals,
+        "alias_token": alias_token,
+    }
+    return PrescreenResult(
+        handle_similarity=round(handle_score, 4),
+        display_name_similarity=round(display_score, 4),
+        metadata=metadata,
+        metadata_signals=signals,
+        alias_token=alias_token,
+        prescreen_score=score,
+        components=components,
+    )
+
+
+_SCREEN_CACHE: dict[tuple[uuid.UUID, uuid.UUID], tuple[str | None, int, float]] = {}
+_SCREEN_CACHE_LOCK = threading.Lock()
+
+
+def clear_prescreen_cache() -> None:
+    with _SCREEN_CACHE_LOCK:
+        _SCREEN_CACHE.clear()
+
+
+def _screen_cache_hit(account_id: uuid.UUID, vip_id: uuid.UUID, profile_hash: str | None, config_version: int) -> bool:
+    with _SCREEN_CACHE_LOCK:
+        entry = _SCREEN_CACHE.get((account_id, vip_id))
+        if entry is None:
+            return False
+        cached_hash, cached_version, expires_at = entry
+        return cached_hash == profile_hash and cached_version == config_version and time.monotonic() < expires_at
+
+
+def _screen_cache_store(
+    account_id: uuid.UUID, vip_id: uuid.UUID, profile_hash: str | None, config_version: int
+) -> None:
+    ttl = get_settings().vip_config_cache_ttl_seconds
+    with _SCREEN_CACHE_LOCK:
+        _SCREEN_CACHE[(account_id, vip_id)] = (profile_hash, config_version, time.monotonic() + ttl)
+
+
+def account_profile_job(account: Account) -> MediaJob:
+    return MediaJob(
+        kind=MediaJobKind.ACCOUNT_PROFILE,
+        account_id=account.id,
+        url=account.avatar_url or "",
+        media_type=MediaType.IMAGE,
+    )
+
+
+def run_prescreen(
+    session: Session,
+    account: Account,
+    vip_ids: Iterable[uuid.UUID],
+    *,
+    now: datetime | None = None,
+    threshold: float | None = None,
+) -> list[MediaJob]:
+    """Screen ``account`` against each VIP, upserting ``account_vip_scores``.
+
+    Returns the ``account_profile`` jobs the caller must publish after the
+    surrounding transaction commits. VIPs with monitoring paused and rows
+    already computed for the current profile hash and VIP config version
+    are skipped with no work.
+    """
+
+    resolved_threshold = get_settings().impersonation_prescreen_threshold if threshold is None else threshold
+    resolved_now = now if now is not None else datetime.now(UTC)
+    vip_id_list = list(vip_ids)
+    jobs: list[MediaJob] = []
+    if not vip_id_list:
+        return jobs
+    candidates: list[VIP] = []
+    for vip_id in vip_id_list:
+        vip = session.get(VIP, vip_id)
+        if vip is None or not vip.monitoring_active:
+            continue
+        if _screen_cache_hit(account.id, vip.id, account.profile_hash, vip.config_version):
+            continue
+        candidates.append(vip)
+    if not candidates:
+        return jobs
+    existing_rows = session.execute(
+        select(
+            VIP.id,
+            AccountVipScore.profile_hash,
+            AccountVipScore.vip_config_version,
+        )
+        .select_from(VIP)
+        .outerjoin(
+            AccountVipScore,
+            and_(AccountVipScore.account_id == account.id, AccountVipScore.vip_id == VIP.id),
+        )
+        .where(VIP.id.in_([vip.id for vip in candidates]))
+    ).all()
+    row_by_vip = {row_id: (row_hash, row_version) for row_id, row_hash, row_version in existing_rows}
+    for vip in candidates:
+        row_profile_hash, row_config_version = row_by_vip.get(vip.id, (None, None))
+        if (
+            row_config_version is not None
+            and row_profile_hash == account.profile_hash
+            and row_config_version == vip.config_version
+        ):
+            _screen_cache_store(account.id, vip.id, account.profile_hash, vip.config_version)
+            continue
+        existing = session.get(AccountVipScore, (account.id, vip.id))
+        context = load_vip_context(session, vip)
+        if existing is None:
+            existing = AccountVipScore(account_id=account.id, vip_id=vip.id, state=ScoreState.SCREENED_OUT)
+            session.add(existing)
+        if is_official_account(account, context):
+            existing.state = ScoreState.SCREENED_OUT
+            existing.prescreen_score = None
+            existing.score = None
+            existing.components = {"official_exclusion": True}
+            existing.profile_hash = account.profile_hash
+            existing.vip_config_version = vip.config_version
+            existing.pending_since = None
+            existing.scored_at = None
+            _screen_cache_store(account.id, vip.id, account.profile_hash, vip.config_version)
+            continue
+        result = prescreen_components(
+            handle=account.handle,
+            display_name=account.display_name,
+            created_at_platform=account.created_at_platform,
+            followers=account.followers,
+            following=account.following,
+            verified=account.verified,
+            source=account.source,
+            context=context,
+            now=resolved_now,
+        )
+        pending = result.prescreen_score >= resolved_threshold or result.alias_token
+        existing.state = ScoreState.PENDING_EMBEDDINGS if pending else ScoreState.SCREENED_OUT
+        existing.prescreen_score = result.prescreen_score
+        existing.score = None
+        existing.components = dict(result.components)
+        existing.profile_hash = account.profile_hash
+        existing.vip_config_version = vip.config_version
+        existing.pending_since = resolved_now if pending else None
+        existing.scored_at = None
+        _screen_cache_store(account.id, vip.id, account.profile_hash, vip.config_version)
+        if pending:
+            jobs.append(account_profile_job(account))
+    session.flush()
+    return jobs
