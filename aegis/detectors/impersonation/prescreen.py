@@ -214,6 +214,7 @@ def run_prescreen(
     *,
     now: datetime | None = None,
     threshold: float | None = None,
+    vip_states: dict[uuid.UUID, tuple[int, bool]] | None = None,
 ) -> list[MediaJob]:
     """Screen ``account`` against each VIP, upserting ``account_vip_scores``.
 
@@ -231,6 +232,17 @@ def run_prescreen(
         return jobs
     candidates: list[VIP] = []
     for vip_id in vip_id_list:
+        if vip_states is not None and vip_id in vip_states:
+            state_config_version, state_monitoring = vip_states[vip_id]
+            if not state_monitoring:
+                continue
+            if _screen_cache_hit(account.id, vip_id, account.profile_hash, state_config_version):
+                continue
+            vip = session.get(VIP, vip_id)
+            if vip is None:
+                continue
+            candidates.append(vip)
+            continue
         vip = session.get(VIP, vip_id)
         if vip is None or not vip.monitoring_active:
             continue

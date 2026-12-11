@@ -200,6 +200,8 @@ def _vip_links(session: Session, item_id: uuid.UUID) -> list[VipLink]:
                 sensitivity=vip.sensitivity.value,
                 match_confidence=row.match_confidence,
                 name=vip.name,
+                config_version=vip.config_version,
+                monitoring_active=vip.monitoring_active,
             )
         )
     return links
@@ -231,7 +233,14 @@ def prepare_analysis(
     account = session.get(Account, item.account_id) if item.account_id else None
     account_profile_jobs: list[MediaJob] = []
     if account is not None:
-        account_profile_jobs = run_prescreen(session, account, [link.vip_id for link in links])
+        vip_states = {
+            link.vip_id: (link.config_version, link.monitoring_active)
+            for link in links
+            if link.config_version is not None
+        }
+        account_profile_jobs = run_prescreen(
+            session, account, [link.vip_id for link in links], vip_states=vip_states or None
+        )
     vip_domains: dict[uuid.UUID, frozenset[str]] = {}
     if links:
         domain_rows = session.execute(
@@ -719,7 +728,14 @@ class AnalysisWorker:
             account = session.get(Account, item.account_id) if item.account_id else None
             account_profile_jobs: list[MediaJob] = []
             if account is not None and links:
-                account_profile_jobs = run_prescreen(session, account, [link.vip_id for link in links])
+                vip_states = {
+                    link.vip_id: (link.config_version, link.monitoring_active)
+                    for link in links
+                    if link.config_version is not None
+                }
+                account_profile_jobs = run_prescreen(
+                    session, account, [link.vip_id for link in links], vip_states=vip_states or None
+                )
             context = AnalysisContext(
                 item_id=item.id,
                 text=item.text or "",

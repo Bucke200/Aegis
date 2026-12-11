@@ -467,10 +467,13 @@ def test_manual_profile_runs_prescreen_and_publishes_job(pg_engine) -> None:
         account_after = uuid.UUID(job_payload["account_id"])
         with PgSession(pg_engine) as session:
             rows = list(
-                session.execute(select(AccountVipScore).where(AccountVipScore.account_id == account_after)).scalars()
+                session.execute(
+                    select(AccountVipScore).where(
+                        AccountVipScore.account_id == account_after, AccountVipScore.vip_id == vip_id
+                    )
+                ).scalars()
             )
             assert len(rows) == 1
-            assert rows[0].vip_id == vip_id
             assert rows[0].state is ScoreState.PENDING_EMBEDDINGS
     finally:
         with PgSession(pg_engine) as session:

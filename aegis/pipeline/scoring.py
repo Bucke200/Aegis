@@ -76,6 +76,8 @@ class VipLink:
     sensitivity: str = "normal"
     match_confidence: float = 1.0
     name: str | None = None
+    config_version: int | None = None
+    monitoring_active: bool = True
 
 
 @dataclass(frozen=True)
