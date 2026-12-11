@@ -214,12 +214,30 @@ incident through the same pipeline. The API equivalent is
   `AEGIS_LLM_PROVIDER`, `AEGIS_LLM_MODEL`, `AEGIS_LLM_API_KEY` and
   `AEGIS_LLM_BASE_URL` for the analysis subprocess unless
   `AEGIS_LLM_PROVIDER` is already set) and needs no Ollama.
-- Chromium sandbox: local Docker Desktop/WSL runs keep the sandbox on
-  (the default, `AEGIS_CAPTURE_CHROMIUM_SANDBOX=true`). Only the CI
-  test overlay and the nightly slice job set it to `false`, because
+- Chromium sandbox proof gap: the production default is ON (the
+  `capture_chromium_sandbox` setting defaults to `true`,
+  `.env.example` sets `AEGIS_CAPTURE_CHROMIUM_SANDBOX=true`, and
+  production capture startup refuses to run with it disabled). No CI
+  run has executed Chromium with the sandbox on: the container test
+  overlay and the nightly slice job both set it to `false`, because
   GitHub-hosted runners cannot create unprivileged user namespaces
-  (AppArmor) and sandboxed Chromium cannot launch there; production
-  capture startup refuses to run with the sandbox disabled.
+  (AppArmor) and sandboxed Chromium dies there ("No usable sandbox").
+  The WP-08 host-Chromium sandbox-on test passed on a Windows host,
+  but that is unit/host-level proof, not container proof. A container
+  sandbox-on launch on Docker Desktop/WSL2 therefore remains UNPROVEN
+  and is a follow-up for the owner/dev machine — try exactly:
+
+  ```bash
+  # Base Compose only (no docker-compose.test.yml overlay), with
+  # AEGIS_CAPTURE_CHROMIUM_SANDBOX unset or true in the shell and .env:
+  docker compose --profile capture up -d capture
+  docker compose logs -f capture   # watch for zygote / "No usable sandbox" errors
+  ```
+
+  If that fails on your Docker Desktop/WSL2 setup, the fallback is the
+  existing setting (`AEGIS_CAPTURE_CHROMIUM_SANDBOX=false`, as the test
+  overlay and nightly job already use for CI); production startup
+  still refuses it in production.
 
 ## 9. Tear down
 
