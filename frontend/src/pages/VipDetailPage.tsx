@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useParams } from 'react-router-dom'
 
+import { fetchRules } from '../api/alerts'
 import { ApiError } from '../api/client'
 import {
   createAlias,
@@ -655,6 +656,42 @@ function FingerprintSection({ vipId, canManage }: { vipId: string; canManage: bo
   )
 }
 
+function AlertRulesSection({ vipId, canAdd }: { vipId: string; canAdd: boolean }) {
+  const query = useQuery({ queryKey: ['alert-rules'], queryFn: fetchRules })
+  const rules = (query.data ?? []).filter((rule) => rule.scope === 'vip' && rule.scope_id === vipId)
+
+  return (
+    <Panel title="Alert rules">
+      <ul className="space-y-2">
+        {query.isLoading ? <li className="text-sm text-slate-500">Loading alert rules…</li> : null}
+        {query.isError ? <li className="text-sm text-red-600">Could not load alert rules.</li> : null}
+        {!query.isLoading && !query.isError && rules.length === 0 ? (
+          <li className="text-sm text-slate-500">No alert rules for this VIP.</li>
+        ) : null}
+        {rules.map((rule) => (
+          <Row key={rule.id}>
+            <Link to={`/alerts/rules?rule_id=${rule.id}`} className="text-blue-700 hover:underline">
+              {rule.name || 'Unnamed'}
+              <span className="ml-2 text-xs text-slate-500">
+                min {rule.min_severity} · {rule.channels.length > 0 ? rule.channels.join(', ') : 'no channels'} ·{' '}
+                {rule.enabled ? 'enabled' : 'disabled'}
+              </span>
+            </Link>
+          </Row>
+        ))}
+      </ul>
+      {canAdd ? (
+        <Link
+          to={`/alerts/rules?vip=${vipId}`}
+          className="mt-3 inline-block rounded bg-slate-800 px-3 py-1.5 text-sm text-white"
+        >
+          Add rule
+        </Link>
+      ) : null}
+    </Panel>
+  )
+}
+
 export function VipDetailPage() {
   const { vipId = '' } = useParams()
   const { role } = useAuth()
@@ -705,6 +742,7 @@ export function VipDetailPage() {
         <OfficialAccountSection vipId={vip.id} canManage={canManage} />
         <ReferenceMediaSection vipId={vip.id} canManage={canManage} />
         <FingerprintSection vipId={vip.id} canManage={canManage} />
+        <AlertRulesSection vipId={vip.id} canAdd={canManage} />
       </div>
     </div>
   )
