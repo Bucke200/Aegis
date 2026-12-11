@@ -4,11 +4,20 @@ Downloads (or reads pre-stored ``s3://`` objects) fail closed: per-type size
 caps, magic-byte MIME sniffing, and a ClamAV scan must all pass before any
 clean bytes are stored in the media bucket and a ``media`` row is committed.
 The consumer acks only after the handler returns, so the row commit precedes
-the ack. Image rows are then fingerprinted and matched in a follow-up
+the ack. Image rows are fingerprinted, matched, and OCR'd in a follow-up
 transaction, and the worker publishes one ``media.analyzed`` event per
-finishing image job (per-job rather than per-item, flagged in WP-21); video
-and file rows log ``fingerprint_deferred`` and publish nothing. Fingerprinting
-deviates from the design's ``imagehash`` naming: it uses
+finishing image job (per-job rather than per-item, flagged in WP-21). Each
+medium's OCR text is stored as a schema-free ``media/{sha}.ocr`` segment in
+the media bucket before that transaction; inside it the worker locks the
+item row, re-reads all of the item's media rows in ``first_seen_at``, ``id``
+order (the media table has no ``created_at`` column), and rebuilds
+``items.ocr_text`` from every segment, so redelivery recomputes an identical
+aggregate. Video rows extract ephemeral ffmpeg keyframes: each frame is
+hashed, embedded, OCR'd, and matched in memory through a detached media
+value (no frame rows exist), frame OCR is appended into the video's segment,
+and a video job with extracted frames publishes ``media.analyzed`` like an
+image; a video with no extracted frames logs and publishes nothing.
+Fingerprinting deviates from the design's ``imagehash`` naming: it uses
 ``aegis.common.images`` (Pillow), because task 5.2 reference rows already store
 pHash/dHash values in that module's 64-bit hex format, so the same format must
 be used on both sides of a match (flagged in WP-21).
@@ -33,10 +42,21 @@ from sqlalchemy.orm import Session
 
 from aegis.common.config import Settings, get_settings
 from aegis.common.db import get_session_factory
-from aegis.common.events import MediaAnalyzedEvent, MediaJob, MediaJobKind, parse_media_job
+from aegis.common.events import (
+    MediaAnalyzedEvent,
+    MediaJob,
+    MediaJobKind,
+    MediaVipLink,
+    RepurposedMediaRef,
+    parse_media_job,
+)
 from aegis.common.images import InvalidImageError, hash_image
 from aegis.common.logging import configure_logging, get_logger
-from aegis.common.media_types import ALLOWED_IMAGE_CONTENT_TYPES, ALLOWED_MEDIA_CONTENT_TYPES
+from aegis.common.media_types import (
+    ALLOWED_IMAGE_CONTENT_TYPES,
+    ALLOWED_MEDIA_CONTENT_TYPES,
+    ALLOWED_VIDEO_CONTENT_TYPES,
+)
 from aegis.common.messaging import (
     MessageContext,
     PermanentMessageError,
@@ -52,7 +72,9 @@ from aegis.common.storage import MissingObjectError, ObjectStorage, media_object
 from aegis.common.topology import MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
 from aegis.pipeline.clamav import ClamAvClient, ClamScanResult
 from aegis.pipeline.embedding import MediaEmbedder, get_media_embedder
-from aegis.pipeline.matching import apply_media_matches
+from aegis.pipeline.keyframes import FfmpegFrameExtractor, FrameExtractor
+from aegis.pipeline.matching import apply_frame_media_matches, apply_media_matches
+from aegis.pipeline.ocr import OcrEngine, get_ocr_engine
 
 
 class MediaFetcher(Protocol):
@@ -115,6 +137,21 @@ class _Obtained:
     source_url: str | None
 
 
+def _ocr_segment_key(content_sha256: str) -> str:
+    """Build the per-media OCR segment key: ``media/{sha256}.ocr``."""
+
+    return f"{media_object_key(content_sha256)}.ocr"
+
+
+@dataclass(frozen=True, slots=True)
+class _FrameFingerprint:
+    index: int
+    phash: str
+    dhash: str
+    embedding: list[float]
+    ocr_text: str | None
+
+
 class MediaService:
     """Handles ``media.analyze`` jobs: safe download, scan, dedup, storage."""
 
@@ -127,6 +164,8 @@ class MediaService:
         settings: Settings | None = None,
         session_factory: Callable[[], Session] | None = None,
         embedder: MediaEmbedder | None = None,
+        ocr_engine: OcrEngine | None = None,
+        frame_extractor: FrameExtractor | None = None,
         publish_media_analyzed: Callable[[MediaAnalyzedEvent], Awaitable[None]] | None = None,
     ) -> None:
         self._fetcher = fetcher
@@ -135,6 +174,8 @@ class MediaService:
         self._settings = settings if settings is not None else get_settings()
         self._session_factory = session_factory or get_session_factory()
         self._embedder = embedder
+        self._ocr_engine = ocr_engine
+        self._frame_extractor = frame_extractor
         self._publish_media_analyzed = publish_media_analyzed
         self.log = get_logger(__name__)
 
@@ -196,25 +237,101 @@ class MediaService:
             obtained.prestored_key,
             obtained.source_url,
         )
-        event = await self._fingerprint_after_persist(job, content, sniffed, content_sha256)
+        event = await self._analyze_after_persist(job, content, sniffed, content_sha256)
         if event is not None and self._publish_media_analyzed is not None:
             await self._publish_media_analyzed(event)
 
-    async def _fingerprint_after_persist(
+    async def _analyze_after_persist(
         self, job: MediaJob, content: bytes, mime_type: str, content_sha256: str
     ) -> MediaAnalyzedEvent | None:
-        if mime_type not in ALLOWED_IMAGE_CONTENT_TYPES:
-            self.log.info(
-                "fingerprint_deferred",
-                item_id=str(job.item_id),
-                mime_type=mime_type,
-                declared_type=job.media_type.value,
-                platform_media_id=job.platform_media_id,
-            )
+        if mime_type in ALLOWED_IMAGE_CONTENT_TYPES:
+            return await self._analyze_image(job, content, mime_type, content_sha256)
+        if mime_type in ALLOWED_VIDEO_CONTENT_TYPES:
+            return await self._analyze_video(job, content, mime_type, content_sha256)
+        self.log.info(
+            "fingerprint_deferred",
+            item_id=str(job.item_id),
+            mime_type=mime_type,
+            declared_type=job.media_type.value,
+            platform_media_id=job.platform_media_id,
+        )
+        return None
+
+    def _resolve_ocr_engine(self) -> OcrEngine | None:
+        if not self._settings.media_ocr_enabled:
             return None
-        embedder = self._embedder or get_media_embedder(self._settings)
+        return self._ocr_engine or get_ocr_engine(self._settings)
+
+    def _resolve_frame_extractor(self) -> FrameExtractor:
+        if self._frame_extractor is not None:
+            return self._frame_extractor
+        return FfmpegFrameExtractor(
+            scene_threshold=self._settings.media_keyframe_scene_threshold,
+            min_gap_seconds=self._settings.media_keyframe_min_gap_seconds,
+            max_frames=self._settings.media_keyframe_max_frames,
+            timeout_seconds=self._settings.media_keyframe_timeout_seconds,
+        )
+
+    @staticmethod
+    def _recognize(ocr_engine: OcrEngine | None, content: bytes) -> tuple[str | None, bool]:
+        if ocr_engine is None:
+            return None, False
         try:
-            phash_value, dhash_value, embedding = await asyncio.to_thread(self._hash_and_embed, content, embedder)
+            return ocr_engine.recognize(content) or None, False
+        except Exception:
+            return None, True
+
+    def _hash_embed_ocr(
+        self, content: bytes, embedder: MediaEmbedder, ocr_engine: OcrEngine | None
+    ) -> tuple[str, str, list[float], str | None, bool]:
+        phash_value, dhash_value, embedding = self._hash_and_embed(content, embedder)
+        ocr_text, ocr_failed = self._recognize(ocr_engine, content)
+        return phash_value, dhash_value, embedding, ocr_text, ocr_failed
+
+    def _write_ocr_segment(self, content_sha256: str, text: str) -> None:
+        try:
+            self._storage.put_bytes(
+                self._storage.media_bucket,
+                _ocr_segment_key(content_sha256),
+                text.encode("utf-8"),
+                content_type="text/plain; charset=utf-8",
+            )
+        except Exception as error:
+            self.log.info("ocr_segment_failed", content_sha256=content_sha256, error=str(error))
+
+    def _read_ocr_segment(self, content_sha256: str) -> str | None:
+        try:
+            raw = self._storage.get_bytes(self._storage.media_bucket, _ocr_segment_key(content_sha256))
+        except Exception:
+            return None
+        if not raw:
+            return None
+        text = raw.decode("utf-8", errors="ignore")
+        return text if text else None
+
+    def _rebuild_ocr_aggregate(self, session: Session, item: Item) -> None:
+        rows = session.execute(
+            select(Media).where(Media.item_id == item.id).order_by(Media.first_seen_at, Media.id)
+        ).scalars()
+        segments = [text for row in rows if (text := self._read_ocr_segment(row.content_sha256))]
+        item.ocr_text = "\n".join(segments)[: self._settings.media_ocr_max_chars] or None
+        session.flush()
+
+    def _locked_anchor_item(self, session: Session, item_id: uuid.UUID) -> Item:
+        anchor_item = session.execute(select(Item).where(Item.id == item_id).with_for_update()).scalar_one_or_none()
+        if anchor_item is None:
+            raise PermanentMessageError(f"item {item_id} not found")
+        return anchor_item
+
+    async def _analyze_image(
+        self, job: MediaJob, content: bytes, mime_type: str, content_sha256: str
+    ) -> MediaAnalyzedEvent | None:
+        embedder = self._embedder or get_media_embedder(self._settings)
+        ocr_engine = self._resolve_ocr_engine()
+        try:
+            phash_value, dhash_value, embedding, ocr_text, ocr_failed = await asyncio.to_thread(
+                self._hash_embed_ocr, content, embedder, ocr_engine
+            )
         except InvalidImageError:
             self.log.info(
                 "fingerprint_invalid_image",
@@ -223,6 +340,15 @@ class MediaService:
                 platform_media_id=job.platform_media_id,
             )
             return None
+        if ocr_failed:
+            self.log.info(
+                "ocr_failed",
+                item_id=str(job.item_id),
+                mime_type=mime_type,
+                platform_media_id=job.platform_media_id,
+            )
+        if ocr_text:
+            await asyncio.to_thread(self._write_ocr_segment, content_sha256, ocr_text)
         return await asyncio.to_thread(
             self._fingerprint_and_match,
             job,
@@ -236,6 +362,123 @@ class MediaService:
     def _hash_and_embed(content: bytes, embedder: MediaEmbedder) -> tuple[str, str, list[float]]:
         phash_value, dhash_value = hash_image(content)
         return phash_value, dhash_value, list(embedder.embed(content))
+
+    def _process_frames(
+        self, frames: list[bytes], embedder: MediaEmbedder, ocr_engine: OcrEngine | None
+    ) -> tuple[list[_FrameFingerprint], bool]:
+        results: list[_FrameFingerprint] = []
+        any_ocr_failed = False
+        for index, frame in enumerate(frames):
+            try:
+                phash_value, dhash_value, embedding = self._hash_and_embed(frame, embedder)
+            except InvalidImageError:
+                continue
+            ocr_text, ocr_failed = self._recognize(ocr_engine, frame)
+            any_ocr_failed = any_ocr_failed or ocr_failed
+            results.append(
+                _FrameFingerprint(
+                    index=index,
+                    phash=phash_value,
+                    dhash=dhash_value,
+                    embedding=embedding,
+                    ocr_text=ocr_text,
+                )
+            )
+        return results, any_ocr_failed
+
+    async def _analyze_video(
+        self, job: MediaJob, content: bytes, mime_type: str, content_sha256: str
+    ) -> MediaAnalyzedEvent | None:
+        extractor = self._resolve_frame_extractor()
+        try:
+            frames = await asyncio.to_thread(extractor.extract, content)
+        except Exception as error:
+            self.log.info(
+                "keyframes_failed",
+                item_id=str(job.item_id),
+                mime_type=mime_type,
+                platform_media_id=job.platform_media_id,
+                error=str(error),
+            )
+            return None
+        frames = frames[: max(0, self._settings.media_keyframe_max_frames)]
+        if not frames:
+            self.log.info(
+                "keyframes_no_frames",
+                item_id=str(job.item_id),
+                mime_type=mime_type,
+                platform_media_id=job.platform_media_id,
+            )
+            return None
+        embedder = self._embedder or get_media_embedder(self._settings)
+        ocr_engine = self._resolve_ocr_engine()
+        frame_results, any_ocr_failed = await asyncio.to_thread(self._process_frames, frames, embedder, ocr_engine)
+        if any_ocr_failed:
+            self.log.info(
+                "ocr_failed",
+                item_id=str(job.item_id),
+                mime_type=mime_type,
+                platform_media_id=job.platform_media_id,
+            )
+        if not frame_results:
+            self.log.info(
+                "keyframes_no_frames",
+                item_id=str(job.item_id),
+                mime_type=mime_type,
+                platform_media_id=job.platform_media_id,
+            )
+            return None
+        segment = "\n".join(result.ocr_text for result in frame_results if result.ocr_text)
+        if segment:
+            await asyncio.to_thread(self._write_ocr_segment, content_sha256, segment)
+        return await asyncio.to_thread(self._match_video_frames, job, content_sha256, frame_results)
+
+    def _match_video_frames(
+        self, job: MediaJob, content_sha256: str, frame_results: list[_FrameFingerprint]
+    ) -> MediaAnalyzedEvent | None:
+        with self._transaction() as session:
+            row = self._media_by_sha(session, content_sha256, for_update=True)
+            if row is None or job.item_id is None:
+                return None
+            anchor_item = self._locked_anchor_item(session, job.item_id)
+            self._rebuild_ocr_aggregate(session, anchor_item)
+            vip_links: list[MediaVipLink] = []
+            repurposed: list[RepurposedMediaRef] = []
+            for frame_result in frame_results:
+                detached = Media(
+                    id=uuid.uuid4(),
+                    phash=frame_result.phash,
+                    dhash=frame_result.dhash,
+                    embedding=list(frame_result.embedding),
+                )
+                result = apply_frame_media_matches(
+                    session,
+                    media=detached,
+                    item=anchor_item,
+                    min_gap_hours=self._settings.repurposed_min_gap_hours,
+                    source_media_id=row.id,
+                    frame_index=frame_result.index,
+                )
+                vip_links.extend(result.vip_links)
+                repurposed.extend(result.repurposed)
+            best_links: dict[uuid.UUID, MediaVipLink] = {}
+            for link in vip_links:
+                current = best_links.get(link.vip_id)
+                if current is None or link.match_confidence > current.match_confidence:
+                    best_links[link.vip_id] = link
+            seen_repurposed: set[tuple[uuid.UUID | None, uuid.UUID | None]] = set()
+            unique_repurposed: list[RepurposedMediaRef] = []
+            for ref in repurposed:
+                key = (ref.earliest_media_id, ref.earliest_item_id)
+                if key not in seen_repurposed:
+                    seen_repurposed.add(key)
+                    unique_repurposed.append(ref)
+            return MediaAnalyzedEvent(
+                item_id=anchor_item.id,
+                vip_links=[best_links[vip_id] for vip_id in sorted(best_links, key=str)],
+                repurposed=unique_repurposed,
+                ocr_text=anchor_item.ocr_text,
+            )
 
     def _fingerprint_and_match(
         self,
@@ -256,16 +499,20 @@ class MediaService:
             if row.embedding is None:
                 row.embedding = list(embedding)
             session.flush()
-            anchor_item = session.get(Item, job.item_id)
-            if anchor_item is None:
-                raise PermanentMessageError(f"item {job.item_id} not found")
+            anchor_item = self._locked_anchor_item(session, job.item_id)
+            self._rebuild_ocr_aggregate(session, anchor_item)
             result = apply_media_matches(
                 session,
                 media=row,
                 item=anchor_item,
                 min_gap_hours=self._settings.repurposed_min_gap_hours,
             )
-            return MediaAnalyzedEvent(item_id=anchor_item.id, vip_links=result.vip_links, repurposed=result.repurposed)
+            return MediaAnalyzedEvent(
+                item_id=anchor_item.id,
+                vip_links=result.vip_links,
+                repurposed=result.repurposed,
+                ocr_text=anchor_item.ocr_text,
+            )
 
     def _cap_for(self, media_type: MediaType) -> int:
         if media_type is MediaType.IMAGE:
@@ -428,6 +675,13 @@ async def run_media_worker(service: MediaService | None = None) -> None:
             scanner=ClamAvClient(settings),
             settings=settings,
             embedder=get_media_embedder(settings),
+            ocr_engine=get_ocr_engine(settings) if settings.media_ocr_enabled else None,
+            frame_extractor=FfmpegFrameExtractor(
+                scene_threshold=settings.media_keyframe_scene_threshold,
+                min_gap_seconds=settings.media_keyframe_min_gap_seconds,
+                max_frames=settings.media_keyframe_max_frames,
+                timeout_seconds=settings.media_keyframe_timeout_seconds,
+            ),
         )
     async with broker_channel() as channel:
         await declare_topology(channel)
