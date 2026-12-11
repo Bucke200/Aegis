@@ -257,6 +257,7 @@ def test_vip_create_defaults() -> None:
     payload = schemas.VipCreate(name="Vip")
     assert payload.sensitivity == Sensitivity.NORMAL
     assert payload.monitoring_active is True
+    assert payload.impersonation_threshold == 0.70
 
 
 def test_vip_create_requires_a_name() -> None:
@@ -375,6 +376,43 @@ def test_vip_lifecycle_writes_audit_rows(client: TestClient, pg_engine) -> None:
     listed = client.get("/vips")
     assert listed.status_code == 200
     assert any(row["id"] == vip_id for row in listed.json())
+
+
+@DB_REQUIRED
+def test_vip_impersonation_threshold_patch_persists_and_enqueues_changed_field(client: TestClient, pg_engine) -> None:
+    from aegis.common.models.ops import Outbox
+    from aegis.common.outbox import CONFIG_CHANGED
+
+    created = client.post("/vips", json={"name": "Vip Threshold"})
+    assert created.status_code == 201
+    assert created.json()["impersonation_threshold"] == 0.70
+    vip_id = created.json()["id"]
+
+    patched = client.patch(f"/vips/{vip_id}", json={"impersonation_threshold": 0.55})
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["impersonation_threshold"] == 0.55
+
+    fetched = client.get(f"/vips/{vip_id}")
+    assert fetched.status_code == 200
+    assert fetched.json()["impersonation_threshold"] == 0.55
+
+    with Session(pg_engine) as session:
+        rows = list(
+            session.execute(
+                select(Outbox)
+                .where(Outbox.event_type == CONFIG_CHANGED)
+                .where(Outbox.payload["vip_id"].astext == vip_id)
+            ).scalars()
+        )
+        rows.sort(key=lambda row: row.payload["config_version"])
+    assert rows
+    assert rows[-1].payload["change"] == "vip.updated"
+    assert rows[-1].payload["changed_fields"] == ["impersonation_threshold"]
+
+    assert client.post("/vips", json={"name": "Bad Threshold", "impersonation_threshold": -0.1}).status_code == 422
+    assert client.post("/vips", json={"name": "Bad Threshold", "impersonation_threshold": 1.01}).status_code == 422
+    assert client.patch(f"/vips/{vip_id}", json={"impersonation_threshold": -0.1}).status_code == 422
+    assert client.patch(f"/vips/{vip_id}", json={"impersonation_threshold": 1.01}).status_code == 422
 
 
 @DB_REQUIRED

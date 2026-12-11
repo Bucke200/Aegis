@@ -253,7 +253,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Tests: a synthetic homoglyph and look-alike set (e.g., Cyrillic/Latin swaps, `_official` suffixes)
   - _Requirements: 6.2_
 
-- [x] 13.2 Build the two-phase profile scorer (WP-25: prescreen→embedding→final scoring, config recompute + sweepers, inert solicitation; golden-set baseline is the prescreen adapter's first private CI run)
+- [ ] 13.2 Build the two-phase profile scorer
   - Generate candidates (authors of VIP-linked items, plus accounts known only from their profile whose handle or display name contains an alias token)
   - Pre-screen in the analysis worker (handle, display name, metadata); record state in `account_vip_scores`; enqueue an `account_profile` job on `media.analyze` when the pre-screen is ≥ 0.35 or an alias token matches
   - Handle `account_profile` jobs in the media worker (avatar pHash and OpenCLIP embedding, multilingual bio embedding), for suspect and official accounts alike; publish `account.embedded`
