@@ -584,9 +584,9 @@ async def test_private_channel_disabled_in_cursor_and_retried_after_restart(make
         await collector.poll(context)
     assert client.get_entity_calls == ["gone"]
 
-    restarted = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
+    new_collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
     with pytest.raises(RuntimeError, match="all telegram targets disabled"):
-        await restarted.poll(context)
+        await new_collector.poll(context)
     assert client.get_entity_calls == ["gone", "gone"]
 
 
@@ -730,17 +730,81 @@ async def test_all_disabled_counts_toward_breaker_and_freezes_resolve() -> None:
     assert client.get_entity_calls == ["gone"]
     assert context.breaker("telegram").current_state == "open"
 
-    with pytest.raises(pybreaker.CircuitBreakerError):
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
         await collector.run_once(context)
     assert client.get_entity_calls == ["gone"]
+    assert context.breaker("telegram").current_state == "open"
+    health = store[("source_health", "telegram")]
+    assert health.status is SourceHealthStatus.DEGRADED
+    assert health.consecutive_failures == 3
+    assert "all telegram targets disabled" in health.last_error
+    assert "gone" in health.last_error
+    assert 'No user has "gone" as username' in health.last_error
 
-    restarted = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
+
+async def test_inprocess_second_collector_shares_open_breaker() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    client = FakeClient({})
+    factory = CountingFactory(client)
+    context = _context(
+        store,
+        producer=FakeProducer(),
+        settings=_settings(collector_degraded_failure_threshold=2),
+    )
+    context.targets = [_target("gone")]
+    collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+            await collector.run_once(context)
+    assert context.breaker("telegram").current_state == "open"
+    assert client.get_entity_calls == ["gone"]
+
+    second_collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
     with pytest.raises(pybreaker.CircuitBreakerError):
-        await restarted.run_once(context)
+        await second_collector.run_once(context)
     assert client.get_entity_calls == ["gone"]
     health = store[("source_health", "telegram")]
     assert health.status is SourceHealthStatus.DEGRADED
-    assert health.consecutive_failures == 4
+    assert health.consecutive_failures == 3
+
+
+async def test_fresh_context_restart_resolves_once_and_counts_toward_fresh_breaker() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    client = FakeClient({})
+    factory = CountingFactory(client)
+    settings = _settings(collector_degraded_failure_threshold=2)
+    first_context = _context(store, producer=FakeProducer(), settings=settings)
+    first_context.targets = [_target("gone")]
+    first_collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
+
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await first_collector.run_once(first_context)
+    assert client.get_entity_calls == ["gone"]
+    assert first_context.breaker("telegram").current_state == "closed"
+    assert first_context.load_cursor("gone")["disabled"] is True
+
+    fresh_context = _context(store, producer=FakeProducer(), settings=settings)
+    fresh_context.targets = [_target("gone")]
+    assert fresh_context.breaker("telegram").current_state == "closed"
+    fresh_collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
+
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await fresh_collector.run_once(fresh_context)
+    assert client.get_entity_calls == ["gone", "gone"]
+    assert fresh_context.load_cursor("gone")["disabled"] is True
+    assert fresh_context.breaker("telegram").current_state == "closed"
+
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await fresh_collector.run_once(fresh_context)
+    assert client.get_entity_calls == ["gone", "gone"]
+    assert fresh_context.breaker("telegram").current_state == "open"
+    assert first_context.breaker("telegram").current_state == "closed"
+    health = store[("source_health", "telegram")]
+    assert health.status is SourceHealthStatus.DEGRADED
+    assert health.consecutive_failures == 3
+    assert "gone" in health.last_error
+    assert 'No user has "gone" as username' in health.last_error
 
 
 async def test_mixed_ok_and_missing_targets_stay_healthy() -> None:

@@ -13,8 +13,9 @@ untouched. When no target succeeds and at least one is disabled, the poll
 fails without advancing ``last_success_at`` so health degrades instead of
 reporting a healthy no-op; that failure is raised inside ``call_dependency``
 so the circuit breaker counts it per poll and opens after the configured
-failures, after which polls fail with ``CircuitBreakerError`` before any
-resolution attempt. Media are recorded as references only, with the message
+failures, after which no resolution is attempted and the all-disabled
+message (carrying the disabled reason) is still what health records. Media
+are recorded as references only, with the message
 permalink as the URL: Telegram media cannot be downloaded by URL and
 must be fetched through MTProto by the media worker (WP-20). The
 normalizer records text edits as versions but has no deletion recording,
@@ -390,7 +391,7 @@ class TelegramCollector(Collector):
             except pybreaker.CircuitBreakerError as error:
                 if invoked:
                     raise RuntimeError(message) from error
-                raise
+                raise RuntimeError(message) from error
             raise RuntimeError(message)
         return published
 
