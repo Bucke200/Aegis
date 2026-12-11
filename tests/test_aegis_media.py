@@ -14,19 +14,22 @@ import struct
 import sys
 import types
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from PIL import Image
 from sqlalchemy import Engine, delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from aegis.common.config import Settings
 from aegis.common.events import MediaJobKind, parse_media_job
+from aegis.common.images import hash_image
 from aegis.common.media_types import ALLOWED_MEDIA_CONTENT_TYPES
 from aegis.common.messaging import PermanentMessageError
 from aegis.common.models.collected import Account, Item, Media
@@ -38,6 +41,7 @@ from aegis.detectors.toxicity import TransformersToxicityScorer
 from aegis.evidence.capture import ALLOWED_MEDIA_CONTENT_TYPES as CAPTURE_ALLOWED_MEDIA_CONTENT_TYPES
 from aegis.pipeline import fetch_models as fetch_models_module
 from aegis.pipeline.clamav import ClamAvClient, ClamScanOutcome, ClamUnavailableError
+from aegis.pipeline.embedding import OpenClipEmbedder
 from aegis.pipeline.fetch_models import MARKER_NAME, fetch_models, model_specs
 from aegis.pipeline.media import MediaService, _is_content_sha_unique_violation, sniff_content_type
 
@@ -274,6 +278,7 @@ def _service(
     storage: FakeStorage,
     scanner: Any,
     settings: Settings | None = None,
+    embedder: Any = None,
 ) -> MediaService:
     return MediaService(
         fetcher=fetcher,
@@ -281,7 +286,34 @@ def _service(
         scanner=scanner,
         settings=settings or Settings(),
         session_factory=lambda: Session(pg_engine),
+        embedder=embedder,
     )
+
+
+def _png_bytes() -> bytes:
+    image = Image.new("RGB", (64, 64))
+    pixels = image.load()
+    for x in range(64):
+        for y in range(64):
+            pixels[x, y] = ((x * 4) % 256, (y * 4) % 256, 128)
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class FakeEmbedder:
+    def __init__(self, vector: list[float] | None = None) -> None:
+        self.vector = vector if vector is not None else [1.0] + [0.0] * 511
+        self.calls: list[bytes] = []
+
+    def embed(self, data: bytes) -> list[float]:
+        self.calls.append(data)
+        return list(self.vector)
+
+
+class ExplodingEmbedder:
+    def embed(self, data: bytes) -> list[float]:
+        raise AssertionError("embedder must not run for deferred fingerprinting")
 
 
 def _create_item(db_session: Session) -> tuple[Account, Item]:
@@ -1009,3 +1041,111 @@ def test_concurrent_unique_violation_dedupes_to_existing_row() -> None:
     job = parse_media_job(_job(item_id, url=f"s3://aegis-media/{media_object_key(sha)}"))
     service._persist(job, PNG_BYTES, "image/png", sha, media_object_key(sha), None)
     assert [event for event, _ in log.infos] == ["media_dedup_concurrent"]
+
+
+def test_openclip_embedder_is_lazy_and_uses_fetch_models_cache_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeTensor:
+        def unsqueeze(self, dim: int) -> FakeTensor:
+            assert dim == 0
+            return self
+
+    class FakeFeatures:
+        def tolist(self) -> list[list[float]]:
+            return [[3.0, 4.0] + [0.0] * 510]
+
+    class FakeModel:
+        def eval(self) -> None:
+            captured["eval"] = True
+
+        def encode_image(self, tensor: Any) -> FakeFeatures:
+            captured["tensor"] = tensor
+            return FakeFeatures()
+
+    def create_model_and_transforms(*args: Any, **kwargs: Any) -> tuple[Any, Any, Any]:
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return FakeModel(), None, lambda image: FakeTensor()
+
+    open_clip_stub = types.ModuleType("open_clip")
+    open_clip_stub.create_model_and_transforms = create_model_and_transforms  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "open_clip", open_clip_stub)
+
+    torch_stub = types.ModuleType("torch")
+
+    @contextmanager
+    def no_grad() -> Iterator[None]:
+        yield
+
+    torch_stub.no_grad = no_grad  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", torch_stub)
+
+    embedder = OpenClipEmbedder(models_dir=tmp_path)
+    assert embedder.loaded is False
+    assert captured == {}
+
+    vector = embedder.embed(_png_bytes())
+
+    assert embedder.loaded is True
+    assert captured["args"] == ("ViT-B-32",)
+    assert captured["kwargs"] == {
+        "pretrained": "openai",
+        "cache_dir": str(tmp_path / "openclip-vit-b-32"),
+    }
+    assert vector[:2] == pytest.approx([0.6, 0.8])
+    assert len(vector) == 512
+
+
+@DB_REQUIRED
+async def test_image_job_stores_phash_dhash_and_embedding(db_session: Session, pg_engine: Engine) -> None:
+    account, item = _create_item(db_session)
+    body = _png_bytes()
+    storage = FakeStorage()
+    fetcher = FakeFetcher({MEDIA_URL: _fetch_result(body, content_type="image/png")})
+    embedder = FakeEmbedder()
+    try:
+        async with fake_clamd() as server:
+            service = _service(
+                pg_engine, fetcher=fetcher, storage=storage, scanner=_clam_client(server.port), embedder=embedder
+            )
+            await service.handle(_job(item.id))
+        sha = sha256_hex(body)
+        rows = _media_rows(pg_engine, sha)
+        assert len(rows) == 1
+        expected_phash, expected_dhash = hash_image(body)
+        assert rows[0].phash == expected_phash
+        assert rows[0].dhash == expected_dhash
+        assert rows[0].embedding is not None
+        assert list(rows[0].embedding)[:3] == pytest.approx([1.0, 0.0, 0.0])
+        assert len(list(rows[0].embedding)) == 512
+        assert embedder.calls == [body]
+    finally:
+        _cleanup(db_session, item)
+
+
+@DB_REQUIRED
+async def test_video_job_leaves_fingerprint_null(db_session: Session, pg_engine: Engine) -> None:
+    account, item = _create_item(db_session)
+    storage = FakeStorage()
+    fetcher = FakeFetcher({MEDIA_URL: _fetch_result(MP4_BYTES, content_type="video/mp4")})
+    try:
+        async with fake_clamd() as server:
+            service = _service(
+                pg_engine,
+                fetcher=fetcher,
+                storage=storage,
+                scanner=_clam_client(server.port),
+                embedder=ExplodingEmbedder(),
+            )
+            await service.handle(_job(item.id, media_type="video"))
+        rows = _media_rows(pg_engine, sha256_hex(MP4_BYTES))
+        assert len(rows) == 1
+        assert rows[0].mime_type == "video/mp4"
+        assert rows[0].phash is None
+        assert rows[0].dhash is None
+        assert rows[0].embedding is None
+    finally:
+        _cleanup(db_session, item)
