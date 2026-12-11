@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib
 import sys
 from collections.abc import Callable, Sequence
 
-from aegis.collectors.base import Collector, CollectorAuthError, CollectorContext, poll_interval_for
+from aegis.collectors.base import (
+    Collector,
+    CollectorAuthError,
+    CollectorContext,
+    poll_interval_for,
+    sanitize_health_error,
+)
 from aegis.common.config import Settings, get_settings
 from aegis.common.logging import configure_logging, get_logger
 from aegis.common.messaging import Producer, broker_channel
@@ -85,6 +92,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def _run(source_name: str, settings: Settings) -> int:
+    try:
+        importlib.import_module(f"aegis.collectors.{source_name}")
+    except ImportError as error:
+        raise LookupError(
+            f"no collector registered for source {source_name!r}: collector module could not be imported ({error})"
+        ) from error
     collector = get_collector(source_name)
     interval = poll_interval_for(settings, collector.source)
     async with broker_channel() as channel:
@@ -99,6 +112,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(_run(args.source, get_settings()))
     except LookupError as error:
         print(f"error: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"error: {sanitize_health_error(error)}", file=sys.stderr)
         return 1
 
 

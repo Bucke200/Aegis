@@ -693,12 +693,12 @@ async def test_run_once_success_and_auth_failure_health() -> None:
 
 def test_runner_registry_and_unregistered_source() -> None:
     with pytest.raises(LookupError, match="no collector registered"):
-        get_collector("telegram")
+        get_collector("github")
 
 
 def test_runner_main_unregistered_exits_with_clear_error(capsys: pytest.CaptureFixture[str]) -> None:
-    assert runner_main(["--source", "telegram"]) == 1
-    assert "no collector registered for source 'telegram'" in capsys.readouterr().err
+    assert runner_main(["--source", "github"]) == 1
+    assert "no collector registered for source 'github'" in capsys.readouterr().err
 
 
 async def test_runner_skips_poll_when_no_enabled_targets() -> None:
