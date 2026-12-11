@@ -11,6 +11,15 @@ deliveries. The lease comfortably exceeds the maximum channel timeout (30
 seconds). Delivery is at least once: if the process dies after a provider
 accepts a message but before the mark-sent transaction commits, the row is
 redelivered after the lease expires and the recipient may see a duplicate.
+
+Reclaiming a stale ``sending`` row counts as an attempt. A row whose attempts
+reach the configured maximum is marked failed instead of being reclaimed, so a
+delivery that keeps crashing before its send is bounded by the same attempt
+budget as a delivery whose send keeps failing.
+
+The lease is refreshed in a short transaction immediately before each
+individual send, so a slow batch cannot have its remaining rows reclaimed by
+another claimer while this worker is still working through them.
 """
 
 from __future__ import annotations
@@ -19,9 +28,10 @@ import asyncio
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, sessionmaker
 
 from aegis.alerting.channels import Channel, ChannelError
@@ -37,20 +47,38 @@ BATCH_SIZE = 10
 BACKOFF_SECONDS = (30, 60, 120, 240, 480)
 LEASE_SECONDS = 120
 MAX_ERROR_LENGTH = 2000
+STALE_SEND_ERROR = "delivery lease expired before the send completed"
 
 _log = get_logger("alerting.delivery")
 
 SessionFactory = Callable[[], Session]
+Clock = Callable[[], datetime]
 
 
-def claim_due_deliveries(session: Session, *, now: datetime, limit: int = BATCH_SIZE) -> list[AlertDelivery]:
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def claim_due_deliveries(
+    session: Session,
+    *,
+    now: datetime,
+    limit: int = BATCH_SIZE,
+    max_attempts: int | None = None,
+) -> list[AlertDelivery]:
     """Lock due deliveries for this transaction, skipping locked rows.
 
     Due means pending with no future ``next_attempt_at``, or ``sending``
     past its lease. Claimed rows are marked ``sending`` with ``updated_at``
     set to ``now`` so a later claimer can reclaim them after the lease.
+
+    Reclaiming a stale ``sending`` row counts as an attempt: the attempt
+    counter is incremented, and a row whose attempts reach ``max_attempts``
+    is marked failed and left out of the claimed rows, so it is never sent
+    again.
     """
 
+    budget = max_attempts if max_attempts is not None else get_settings().alert_delivery_max_attempts
     cutoff = now - timedelta(seconds=LEASE_SECONDS)
     due_pending = and_(
         AlertDelivery.status == AlertDeliveryStatus.PENDING,
@@ -67,24 +95,69 @@ def claim_due_deliveries(session: Session, *, now: datetime, limit: int = BATCH_
         .limit(limit)
         .with_for_update(skip_locked=True)
     )
-    claimed = list(session.execute(statement).scalars())
-    for delivery in claimed:
-        delivery.status = AlertDeliveryStatus.SENDING
-        delivery.updated_at = now
-    if claimed:
+    claimed: list[AlertDelivery] = []
+    changed = False
+    for delivery in session.execute(statement).scalars():
+        changed = True
+        if delivery.status is AlertDeliveryStatus.SENDING:
+            delivery.attempts += 1
+            delivery.updated_at = now
+            if delivery.attempts >= budget:
+                delivery.status = AlertDeliveryStatus.FAILED
+                delivery.next_attempt_at = None
+                delivery.last_error = STALE_SEND_ERROR
+                continue
+        else:
+            delivery.status = AlertDeliveryStatus.SENDING
+            delivery.updated_at = now
+        claimed.append(delivery)
+    if changed:
         session.flush()
     return claimed
 
 
-def claim_due_batch(session_factory: SessionFactory, *, now: datetime, limit: int = BATCH_SIZE) -> list[uuid.UUID]:
+def claim_due_batch(
+    session_factory: SessionFactory,
+    *,
+    now: datetime,
+    limit: int = BATCH_SIZE,
+    max_attempts: int | None = None,
+) -> list[uuid.UUID]:
     """Claim a batch in its own short transaction and return the delivery ids."""
 
     session = session_factory()
     try:
-        claimed = claim_due_deliveries(session, now=now, limit=limit)
+        claimed = claim_due_deliveries(session, now=now, limit=limit, max_attempts=max_attempts)
         delivery_ids = [delivery.id for delivery in claimed]
         session.commit()
         return delivery_ids
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def refresh_lease(session_factory: SessionFactory, delivery_id: uuid.UUID, *, now: datetime) -> bool:
+    """Extend the send lease of one claimed delivery in a short transaction.
+
+    Returns whether the delivery is still claimed by this worker; a row that
+    another worker has taken over is not sent.
+    """
+
+    session = session_factory()
+    try:
+        result = cast(
+            CursorResult[Any],
+            session.execute(
+                update(AlertDelivery)
+                .where(AlertDelivery.id == delivery_id)
+                .where(AlertDelivery.status == AlertDeliveryStatus.SENDING)
+                .values(updated_at=now)
+            ),
+        )
+        session.commit()
+        return result.rowcount > 0
     except Exception:
         session.rollback()
         raise
@@ -293,19 +366,27 @@ async def deliver_due(
     max_attempts: int,
     dashboard_base_url: str,
     limit: int = BATCH_SIZE,
+    clock: Clock | None = None,
 ) -> int:
     """Claim, send, and record each due delivery in its own transaction.
 
     ``session_or_factory`` may be a session (only its bind is used) or a
-    session factory; each phase opens fresh sessions from it. Return the
-    number of deliveries claimed.
+    session factory; each phase opens fresh sessions from it. ``now`` is the
+    claim time of the batch and ``clock`` supplies the completion time of
+    each send (the wall clock by default); ``sent_at`` and the failure
+    backoff are computed from that completion time. Return the number of
+    deliveries claimed.
     """
 
     session_factory = _session_factory_from(session_or_factory)
-    claimed_ids = claim_due_batch(session_factory, now=now, limit=limit)
+    tick = clock if clock is not None else _utc_now
+    claimed_ids = claim_due_batch(session_factory, now=now, limit=limit, max_attempts=max_attempts)
     for delivery_id in claimed_ids:
         transient: AlertDelivery | None = None
         try:
+            if not refresh_lease(session_factory, delivery_id, now=tick()):
+                _log.warning("alert_delivery_lease_lost", delivery_id=str(delivery_id))
+                continue
             transient, rendered, previous = _prepared_delivery(
                 session_factory, delivery_id, dashboard_base_url=dashboard_base_url
             )
@@ -326,7 +407,7 @@ async def deliver_due(
                     session_factory,
                     delivery_id,
                     f"{type(error).__name__}: {error}",
-                    now=now,
+                    now=tick(),
                     max_attempts=max_attempts,
                 )
             except Exception:
@@ -347,7 +428,7 @@ async def deliver_due(
                 )
             continue
         try:
-            _mark_sent(session_factory, delivery_id, reference, now=now)
+            _mark_sent(session_factory, delivery_id, reference, now=tick())
         except Exception:
             _log.warning(
                 "alert_delivery_mark_sent_failed",

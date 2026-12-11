@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from collections.abc import Mapping
@@ -17,6 +18,7 @@ from aegis.alerting.channels import ChannelError
 from aegis.alerting.delivery import (
     BACKOFF_SECONDS,
     LEASE_SECONDS,
+    STALE_SEND_ERROR,
     claim_due_batch,
     claim_due_deliveries,
     deliver_due,
@@ -118,6 +120,46 @@ class FakeChannel:
         return {"message_id": "<fake-update@example.test>"}
 
 
+class MutableClock:
+    """A clock the test advances to simulate a slow provider."""
+
+    def __init__(self, start: datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: int) -> None:
+        self.now = self.now + timedelta(seconds=seconds)
+
+
+class SlowChannel:
+    """A channel that advances the clock and blocks on one chosen send."""
+
+    def __init__(self, clock: MutableClock, release: asyncio.Event, blocked: asyncio.Event, *, block_on: int) -> None:
+        self.clock = clock
+        self.release = release
+        self.blocked = blocked
+        self.block_on = block_on
+        self.send_calls: list[str] = []
+
+    async def send(self, delivery: AlertDelivery, rendered: Mapping[str, Any]) -> dict[str, Any]:
+        self.send_calls.append(str(delivery.id))
+        self.clock.advance(30)
+        if len(self.send_calls) == self.block_on:
+            self.blocked.set()
+            await self.release.wait()
+        return {"message_id": "<fake@example.test>"}
+
+    async def send_update(
+        self,
+        delivery: AlertDelivery,
+        rendered: Mapping[str, Any],
+        previous_external_ref: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await self.send(delivery, rendered)
+
+
 def _load(engine: Engine, delivery_id: uuid.UUID) -> AlertDelivery:
     with Session(engine) as session:
         row = session.get(AlertDelivery, delivery_id)
@@ -142,6 +184,7 @@ async def test_delivery_success_marks_sent(pg_engine: Engine) -> None:
                 now=BASE_TIME,
                 max_attempts=6,
                 dashboard_base_url="http://localhost:5173",
+                clock=lambda: BASE_TIME,
             )
             session.commit()
         assert claimed == 1
@@ -176,6 +219,7 @@ async def test_delivery_retry_backoff_then_terminal(pg_engine: Engine) -> None:
                     now=moment,
                     max_attempts=3,
                     dashboard_base_url="http://localhost:5173",
+                    clock=lambda: moment,
                 )
                 session.commit()
                 return count
@@ -414,6 +458,7 @@ async def test_mark_sent_crash_redelivers_after_lease(pg_engine: Engine, monkeyp
                 now=BASE_TIME,
                 max_attempts=6,
                 dashboard_base_url="http://localhost:5173",
+                clock=lambda: BASE_TIME,
             )
             session.commit()
         assert claimed == 1
@@ -430,6 +475,7 @@ async def test_mark_sent_crash_redelivers_after_lease(pg_engine: Engine, monkeyp
                 now=BASE_TIME + timedelta(seconds=LEASE_SECONDS - 60),
                 max_attempts=6,
                 dashboard_base_url="http://localhost:5173",
+                clock=lambda: BASE_TIME + timedelta(seconds=LEASE_SECONDS - 60),
             )
             session.commit()
         assert early == 0
@@ -442,13 +488,122 @@ async def test_mark_sent_crash_redelivers_after_lease(pg_engine: Engine, monkeyp
                 now=BASE_TIME + timedelta(seconds=LEASE_SECONDS + 1),
                 max_attempts=6,
                 dashboard_base_url="http://localhost:5173",
+                clock=lambda: BASE_TIME + timedelta(seconds=LEASE_SECONDS + 1),
             )
             session.commit()
         assert recovered == 1
         assert len(fake.send_calls) == 2
         row = _load(pg_engine, delivery_id)
         assert row.status is AlertDeliveryStatus.SENT
+        assert row.attempts == 1
         assert row.external_ref == {"message_id": "<fake@example.test>"}
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+async def test_stale_reclaim_fails_after_max_attempts(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    max_attempts = 3
+    try:
+        with Session(pg_engine) as session:
+            delivery = _make_delivery(fixture, session)
+            session.commit()
+            delivery_id = delivery.id
+
+        for _ in range(max_attempts):
+            with Session(pg_engine) as session:
+                claimed = claim_due_deliveries(session, now=BASE_TIME, max_attempts=max_attempts)
+                claimed_ids = [row.id for row in claimed]
+                session.commit()
+            assert claimed_ids == [delivery_id]
+            with Session(pg_engine) as session:
+                row = session.get(AlertDelivery, delivery_id)
+                assert row is not None
+                row.updated_at = BASE_TIME - timedelta(seconds=LEASE_SECONDS + 1)
+                session.commit()
+
+        fake = FakeChannel()
+        with Session(pg_engine) as session:
+            claimed = await deliver_due(
+                session,
+                channels={AlertChannel.EMAIL: fake},
+                now=BASE_TIME,
+                max_attempts=max_attempts,
+                dashboard_base_url="http://localhost:5173",
+                clock=lambda: BASE_TIME,
+            )
+            session.commit()
+        assert claimed == 0
+        assert fake.send_calls == []
+        row = _load(pg_engine, delivery_id)
+        assert row.status is AlertDeliveryStatus.FAILED
+        assert row.attempts == max_attempts
+        assert row.next_attempt_at is None
+        assert row.last_error == STALE_SEND_ERROR
+
+        with Session(pg_engine) as session:
+            again = await deliver_due(
+                session,
+                channels={AlertChannel.EMAIL: fake},
+                now=BASE_TIME + timedelta(hours=1),
+                max_attempts=max_attempts,
+                dashboard_base_url="http://localhost:5173",
+                clock=lambda: BASE_TIME + timedelta(hours=1),
+            )
+            session.commit()
+        assert again == 0
+        assert fake.send_calls == []
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+async def test_lease_refresh_keeps_slow_batch_unreclaimable(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            delivery_ids = []
+            for _ in range(5):
+                delivery_ids.append(_make_delivery(fixture, session).id)
+            session.commit()
+
+        clock = MutableClock(BASE_TIME)
+        release = asyncio.Event()
+        blocked = asyncio.Event()
+        fake = SlowChannel(clock, release, blocked, block_on=5)
+        factory = lambda: Session(pg_engine)  # noqa: E731
+
+        first = asyncio.create_task(
+            deliver_due(
+                factory,
+                channels={AlertChannel.EMAIL: fake},
+                now=BASE_TIME,
+                max_attempts=6,
+                dashboard_base_url="http://localhost:5173",
+                clock=clock,
+            )
+        )
+        await asyncio.wait_for(blocked.wait(), timeout=15)
+        with Session(pg_engine) as session:
+            second = await deliver_due(
+                session,
+                channels={AlertChannel.EMAIL: fake},
+                now=clock(),
+                max_attempts=6,
+                dashboard_base_url="http://localhost:5173",
+                clock=clock,
+            )
+            session.commit()
+        assert second == 0
+        assert len(fake.send_calls) == 5
+
+        release.set()
+        assert await asyncio.wait_for(first, timeout=15) == 5
+        assert len(fake.send_calls) == 5
+        assert sorted(fake.send_calls) == sorted(str(value) for value in delivery_ids)
+        for delivery_id in delivery_ids:
+            assert _load(pg_engine, delivery_id).status is AlertDeliveryStatus.SENT
     finally:
         fixture.cleanup()
 
