@@ -104,6 +104,7 @@ def _context(
     producer: Any = None,
     threshold: int = 3,
     settings: Settings | None = None,
+    clock: Any = None,
 ) -> CollectorContext:
     resolved = settings or Settings(collector_degraded_failure_threshold=threshold)
     return CollectorContext(
@@ -111,6 +112,7 @@ def _context(
         producer=producer,
         session_scope_factory=_fake_scope(store),
         settings=resolved,
+        clock=clock or (lambda: datetime.now(UTC)),
     )
 
 
@@ -690,6 +692,32 @@ async def test_run_once_success_and_auth_failure_health() -> None:
         await AuthCollector().run_once(context)
     assert row.status is SourceHealthStatus.AUTH_FAILED
     assert store[("connector_cursors", "telegram")].last_success_at is last_success_at
+
+
+async def test_run_once_rate_limit_marks_degraded_immediately_with_reset_time() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    fixed_now = datetime(2026, 10, 1, 3, 4, 5, tzinfo=UTC)
+    context = _context(store, clock=lambda: fixed_now)
+    context.health.record_failure("earlier failure")
+    row = store[("source_health", "telegram")]
+    assert row.status is SourceHealthStatus.HEALTHY
+    assert row.consecutive_failures == 1
+
+    class RateLimitedCollector(Collector):
+        source = Source.TELEGRAM
+
+        async def poll(self, ctx: CollectorContext) -> int:
+            raise CollectorRateLimitError("slow down", retry_after=120.0)
+
+    with pytest.raises(CollectorRateLimitError) as excinfo:
+        await RateLimitedCollector().run_once(context)
+
+    assert excinfo.value.retry_after == 120.0
+    assert row.status is SourceHealthStatus.DEGRADED
+    assert row.consecutive_failures == 1
+    expected_reset = (fixed_now + timedelta(seconds=120)).isoformat()
+    assert row.last_error is not None
+    assert f"rate limited; reset at {expected_reset}" in row.last_error
 
 
 def test_runner_registry_and_unregistered_source() -> None:

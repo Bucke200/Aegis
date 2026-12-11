@@ -278,6 +278,34 @@ class HealthReporter:
 
         return self.record_failure(error, auth=True)
 
+    def record_degraded(self, error: Exception | str) -> SourceHealthStatus:
+        """Mark the source ``degraded`` for a rate limit, leaving failure counters untouched.
+
+        ``consecutive_failures`` is deliberately neither reset nor incremented:
+        a rate limit is an immediate degraded signal (with the reset time in
+        ``last_error``), not a counted failure, so a later ``record_failure``
+        keeps its threshold semantics from whatever count preceded it. An
+        ``auth_failed`` status is preserved, mirroring ``record_failure``.
+        """
+
+        message = sanitize_health_error(error)
+        now = self._clock()
+        with self._session_scope_factory() as session:
+            row = self._get_or_create(session, now)
+            if row.status is not SourceHealthStatus.AUTH_FAILED:
+                row.status = SourceHealthStatus.DEGRADED
+            row.last_error = message
+            row.checked_at = now
+            session.flush()
+            self.log.warning(
+                "collector_rate_limited",
+                source=self.source.value,
+                status=row.status.value,
+                consecutive_failures=row.consecutive_failures,
+                error=message,
+            )
+            return row.status
+
     def _get_or_create(self, session: Session, now: datetime) -> SourceHealth:
         row = session.get(SourceHealth, self.source)
         if row is None:
@@ -512,6 +540,18 @@ class Collector(ABC):
             published = await self.poll(context)
         except CollectorAuthError as error:
             context.health.record_auth_failure(error)
+            raise
+        except CollectorRateLimitError as error:
+            clock_fn: Callable[[], datetime] | None = getattr(context, "_clock", None)
+            now = clock_fn() if clock_fn is not None else datetime.now(UTC)
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=UTC)
+            if error.retry_after is not None:
+                reset_at = (now + timedelta(seconds=error.retry_after)).isoformat()
+                message = f"rate limited; reset at {reset_at}"
+            else:
+                message = "rate limited; reset time unknown"
+            context.health.record_degraded(message)
             raise
         except Exception as error:
             context.health.record_failure(error)
