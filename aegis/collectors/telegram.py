@@ -11,7 +11,10 @@ the life of this collector instance; a restart retries it with one
 resolution call, which keeps the admin-owned ``collector_targets`` table
 untouched. When no target succeeds and at least one is disabled, the poll
 fails without advancing ``last_success_at`` so health degrades instead of
-reporting a healthy no-op. Media are recorded as references only, with the message
+reporting a healthy no-op; that failure is raised inside ``call_dependency``
+so the circuit breaker counts it per poll and opens after the configured
+failures, after which polls fail with ``CircuitBreakerError`` before any
+resolution attempt. Media are recorded as references only, with the message
 permalink as the URL: Telegram media cannot be downloaded by URL and
 must be fetched through MTProto by the media worker (WP-20). The
 normalizer records text edits as versions but has no deletion recording,
@@ -27,6 +30,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast
 
+import pybreaker
 from telethon import TelegramClient
 from telethon.errors import (
     ApiIdInvalidError,
@@ -326,6 +330,7 @@ class TelegramCollector(Collector):
         self._clock = clock
         self._client: TelegramClientLike | None = None
         self._disabled_targets: set[str] = set()
+        self._disabled_reasons: dict[str, str] = {}
         self.log = get_logger(__name__)
 
     @staticmethod
@@ -345,18 +350,45 @@ class TelegramCollector(Collector):
         published = 0
         succeeded = 0
         disabled = 0
+        first_disabled: tuple[str, str] | None = None
         for target in context.targets:
             if target.target in self._disabled_targets:
                 disabled += 1
+                if first_disabled is None:
+                    first_disabled = (
+                        target.target,
+                        self._disabled_reasons.get(target.target, "telegram target is unavailable"),
+                    )
                 continue
-            target_published, target_succeeded = await self._poll_target(client, context, target.target)
+            target_published, target_succeeded, disabled_reason = await self._poll_target(
+                client, context, target.target
+            )
             published += target_published
             if target_succeeded:
                 succeeded += 1
             else:
                 disabled += 1
+                if first_disabled is None:
+                    first_disabled = (target.target, disabled_reason or "telegram target is unavailable")
         if succeeded == 0 and disabled > 0:
-            raise RuntimeError("all telegram targets disabled")
+            example_target, example_reason = (
+                first_disabled if first_disabled is not None else ("telegram", "telegram target is unavailable")
+            )
+            message = f"all telegram targets disabled (e.g. {example_target}: {example_reason})"
+            invoked = False
+
+            async def _raise_all_disabled() -> None:
+                nonlocal invoked
+                invoked = True
+                raise RuntimeError(message)
+
+            try:
+                await context.call_dependency("telegram", _raise_all_disabled)
+            except pybreaker.CircuitBreakerError as error:
+                if invoked:
+                    raise RuntimeError(message) from error
+                raise
+            raise RuntimeError(message)
         return published
 
     async def _poll_target(
@@ -364,7 +396,7 @@ class TelegramCollector(Collector):
         client: TelegramClientLike,
         context: CollectorContext,
         target_name: str,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int, bool, str | None]:
         loaded = context.load_cursor(target_name)
         state: dict[str, object] = dict(loaded)
         resolved = await context.call_dependency("telegram", lambda: self._resolve(client, target_name))
@@ -377,8 +409,9 @@ class TelegramCollector(Collector):
             state["disabled_at"] = self._clock().isoformat()
             context.save_cursor(state, target=target_name, touch_success=False)
             self._disabled_targets.add(target_name)
+            self._disabled_reasons[target_name] = reason
             self.log.warning("telegram_target_disabled", target=target_name, reason=reason)
-            return 0, False
+            return 0, False, reason
 
         state.pop("disabled", None)
         state.pop("disabled_reason", None)
@@ -432,7 +465,7 @@ class TelegramCollector(Collector):
 
         if not saved:
             context.save_cursor(state, target=target_name)
-        return published, True
+        return published, True, None
 
     async def _ensure_client(self, settings: Settings) -> TelegramClientLike:
         if self._client is not None:
