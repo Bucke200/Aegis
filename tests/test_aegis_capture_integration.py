@@ -6,6 +6,12 @@ Run with ``AEGIS_INTEGRATION=1`` plus ``AEGIS_TEST_DATABASE_URL``,
 for the same gating pattern. Without those the tests skip with explicit
 reasons. No test reaches a live external site except the optional public-URL
 check, which skips when the machine has no internet.
+
+The live-proxy tests are gated separately on ``CAPTURE_TEST_PROXY_URL`` and
+their target URL, because the WP-17 compose slice owns the live Squid proof:
+it sets ``CAPTURE_TEST_PROXY_URL`` to the proxy endpoint and
+``CAPTURE_TEST_PRIVATE_URL`` to a private-range target the proxy can route to
+on port 80 or 443. They need neither the database nor the broker.
 """
 
 from __future__ import annotations
@@ -13,13 +19,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import threading
 import uuid
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -46,14 +47,42 @@ from aegis.common.topology import EVIDENCE_CAPTURE, declare_topology
 from aegis.evidence.browser import PageCaptureError, PageCaptureResult, PlaywrightRenderer
 from aegis.evidence.capture import CaptureService
 
-FIXTURE_DIR = Path(__file__).parent / "fixtures" / "web"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
-pytestmark = [
-    pytest.mark.skipif(os.environ.get("AEGIS_INTEGRATION") != "1", reason="AEGIS_INTEGRATION is not set"),
-    pytest.mark.skipif(not os.environ.get("AEGIS_TEST_DATABASE_URL"), reason="AEGIS_TEST_DATABASE_URL is not set"),
-    pytest.mark.skipif(not os.environ.get("AEGIS_TEST_RABBITMQ_URL"), reason="AEGIS_TEST_RABBITMQ_URL is not set"),
-]
+
+def _stack_skip_reason() -> str:
+    missing: list[str] = []
+    if os.environ.get("AEGIS_INTEGRATION") != "1":
+        missing.append("AEGIS_INTEGRATION=1")
+    if not os.environ.get("AEGIS_TEST_DATABASE_URL"):
+        missing.append("AEGIS_TEST_DATABASE_URL")
+    if not os.environ.get("AEGIS_TEST_RABBITMQ_URL"):
+        missing.append("AEGIS_TEST_RABBITMQ_URL")
+    return f"the Compose stack tests need {', '.join(missing)}"
+
+
+STACK_REQUIRED = pytest.mark.skipif(
+    os.environ.get("AEGIS_INTEGRATION") != "1"
+    or not os.environ.get("AEGIS_TEST_DATABASE_URL")
+    or not os.environ.get("AEGIS_TEST_RABBITMQ_URL"),
+    reason=_stack_skip_reason(),
+)
+LIVE_PROXY_DENY_REQUIRED = pytest.mark.skipif(
+    not (os.environ.get("CAPTURE_TEST_PROXY_URL") and os.environ.get("CAPTURE_TEST_PRIVATE_URL")),
+    reason=(
+        "CAPTURE_TEST_PROXY_URL and CAPTURE_TEST_PRIVATE_URL are not set "
+        "(the WP-17 compose slice provides the live Squid proxy and the private-range target)"
+    ),
+)
+LIVE_PROXY_CAPTURE_REQUIRED = pytest.mark.skipif(
+    not (os.environ.get("CAPTURE_TEST_PROXY_URL") and os.environ.get("CAPTURE_TEST_PUBLIC_URL")),
+    reason=(
+        "CAPTURE_TEST_PROXY_URL and CAPTURE_TEST_PUBLIC_URL are not set "
+        "(the WP-17 compose slice provides the live Squid proxy and the fixture host URL)"
+    ),
+)
+
+PROXY_DENIAL_MARKERS = ("403", "err_access_denied", "access denied", "forbidden")
 
 
 class FakeRenderer:
@@ -71,6 +100,7 @@ class FakeFetcher:
         raise AssertionError(f"unexpected fetch for {url}")
 
 
+@STACK_REQUIRED
 async def test_capture_request_flows_to_manifest_v1_in_minio(db_session: Session, pg_engine: Engine) -> None:
     settings = get_settings()
     try:
@@ -169,27 +199,7 @@ async def test_capture_request_flows_to_manifest_v1_in_minio(db_session: Session
         db_session.commit()
 
 
-class _QuietHandler(SimpleHTTPRequestHandler):
-    def log_message(self, format: str, *args: Any) -> None:
-        return None
-
-
-@pytest.fixture
-def proxy_fixture_url() -> Any:
-    handler = partial(_QuietHandler, directory=str(FIXTURE_DIR))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}/index.html"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-
-async def _started_proxy_renderer() -> PlaywrightRenderer:
-    proxy = os.environ["CAPTURE_TEST_PROXY_URL"]
+async def _started_proxy_renderer(proxy: str) -> PlaywrightRenderer:
     renderer = PlaywrightRenderer(
         Settings(capture_egress_proxy=proxy, capture_timeout_seconds=10),
         proxy=proxy,
@@ -201,26 +211,37 @@ async def _started_proxy_renderer() -> PlaywrightRenderer:
     return renderer
 
 
-@pytest.mark.skipif(os.environ.get("AEGIS_INTEGRATION") != "1", reason="AEGIS_INTEGRATION is not set")
-@pytest.mark.skipif(not os.environ.get("CAPTURE_TEST_PROXY_URL"), reason="CAPTURE_TEST_PROXY_URL is not set")
-async def test_playwright_via_live_proxy_denies_loopback_destinations(proxy_fixture_url: str) -> None:
-    port = urlsplit(proxy_fixture_url).port
-    renderer = await _started_proxy_renderer()
+@LIVE_PROXY_DENY_REQUIRED
+async def test_playwright_via_live_proxy_denies_private_destination() -> None:
+    """A private-range destination is refused by the live Squid proxy.
+
+    The target is the URL the WP-17 compose slice publishes as
+    ``CAPTURE_TEST_PRIVATE_URL``: a private-range address the proxy itself can
+    route to on port 80 or 443, so the refusal comes from the proxy's
+    destination policy and not from an unroutable address. The proxy denial
+    surfaces either as the proxy's HTTP 403 response page or as Chromium's
+    ``net::ERR_ACCESS_DENIED``; a connection refusal or a timeout is not a
+    denial and fails the assertion.
+    """
+
+    proxy = os.environ["CAPTURE_TEST_PROXY_URL"]
+    private_url = os.environ["CAPTURE_TEST_PRIVATE_URL"]
+    renderer = await _started_proxy_renderer(proxy)
     try:
-        for url in (f"http://127.0.0.1:{port}/index.html", f"http://localhost:{port}/index.html"):
-            with pytest.raises(PageCaptureError):
-                await renderer.capture_page(url)
+        with pytest.raises(PageCaptureError) as denial:
+            await renderer.capture_page(private_url)
     finally:
         await renderer.close()
+    message = str(denial.value).lower()
+    assert any(marker in message for marker in PROXY_DENIAL_MARKERS), message
 
 
-@pytest.mark.skipif(os.environ.get("AEGIS_INTEGRATION") != "1", reason="AEGIS_INTEGRATION is not set")
-@pytest.mark.skipif(not os.environ.get("CAPTURE_TEST_PROXY_URL"), reason="CAPTURE_TEST_PROXY_URL is not set")
+@LIVE_PROXY_CAPTURE_REQUIRED
 async def test_playwright_via_live_proxy_captures_public_fixture() -> None:
-    public_url = os.environ.get("CAPTURE_TEST_PUBLIC_URL")
-    if not public_url:
-        pytest.skip("CAPTURE_TEST_PUBLIC_URL is not set (WP-17 fixture-web host URL)")
-    renderer = await _started_proxy_renderer()
+    """The live proxy still serves a reachable fixture host (WP-17 slice)."""
+
+    public_url = os.environ["CAPTURE_TEST_PUBLIC_URL"]
+    renderer = await _started_proxy_renderer(os.environ["CAPTURE_TEST_PROXY_URL"])
     try:
         result = await renderer.capture_page(public_url)
     finally:
@@ -231,6 +252,7 @@ async def test_playwright_via_live_proxy_captures_public_fixture() -> None:
 # The SafeFetcher tests below prove SafeFetcher's local pre-proxy destination
 # checks only; they do NOT prove Squid enforcement. Live-Squid proof is owned
 # by WP-17 (see the gated Playwright-via-proxy tests above).
+@STACK_REQUIRED
 async def test_safefetcher_pre_proxy_checks_refuse_metadata_and_private_destinations() -> None:
     proxy = get_settings().capture_egress_proxy
     if not proxy:
@@ -245,6 +267,7 @@ async def test_safefetcher_pre_proxy_checks_refuse_metadata_and_private_destinat
             await fetcher.fetch(url, proxy=proxy)
 
 
+@STACK_REQUIRED
 async def test_safefetcher_pre_proxy_public_url_or_skip_without_internet() -> None:
     proxy = get_settings().capture_egress_proxy
     if not proxy:
