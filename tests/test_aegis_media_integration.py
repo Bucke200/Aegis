@@ -16,21 +16,29 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
+import subprocess
+import tempfile
 import uuid
+from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, delete, select
+from sqlalchemy import Engine, delete, select, text
 from sqlalchemy.orm import Session
 
 from aegis.common.config import Settings
-from aegis.common.events import MediaJob
+from aegis.common.events import MediaAnalyzedEvent, MediaJob
 from aegis.common.messaging import Producer, QueueConsumer, RetryPolicy, broker_channel
-from aegis.common.models.collected import Account, Item, Media
-from aegis.common.models.enums import DiscoveredVia, ItemType, MediaType, Source
+from aegis.common.models.collected import Account, Item, ItemVip, Media
+from aegis.common.models.enums import DiscoveredVia, InputVariant, ItemType, MatchSource, MediaType, Source
+from aegis.common.models.incidents import Detection, Incident
+from aegis.common.models.reference import VIP
 from aegis.common.storage import ObjectStorage, media_object_key, sha256_hex
 from aegis.common.topology import MEDIA_ANALYZE, declare_topology
+from aegis.pipeline.analysis import AnalysisWorker
 from aegis.pipeline.clamav import ClamAvClient, ClamUnavailableError
+from aegis.pipeline.keyframes import FfmpegFrameExtractor
 from aegis.pipeline.media import MediaService
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nintegration-png"
@@ -230,3 +238,167 @@ async def test_real_clamav_rejects_eicar(db_session: Session, pg_engine: Engine)
         _cleanup(db_session, item)
         with contextlib.suppress(Exception):
             storage.delete(storage.media_bucket, prestored_key)
+
+
+STACK_OCR_TEXT = "I will shoot asha example with a gun tomorrow"
+
+
+class _StackFakeEmbedder:
+    def embed(self, data: bytes) -> list[float]:
+        return [1.0] + [0.0] * 511
+
+
+class _StackFakeOcrEngine:
+    """Canned OCR text for any frame; real PaddleOCR weights are owed manual."""
+
+    def recognize(self, data: bytes) -> str:
+        return STACK_OCR_TEXT
+
+
+def _make_stack_video(ffmpeg: str) -> bytes:
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "clip.mp4"
+        command = [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x64:r=10:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=64x64:r=10:d=1",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(out),
+        ]
+        completed = subprocess.run(command, capture_output=True, timeout=120, check=False)
+        if completed.returncode != 0 or not out.exists():
+            raise RuntimeError(f"ffmpeg video generation failed with exit code {completed.returncode}")
+        return out.read_bytes()
+
+
+@STACK_REQUIRED
+async def test_stack_video_keyframes_ocr_incident(db_session: Session, pg_engine: Engine) -> None:
+    settings = _integration_settings()
+    storage = await _reachable_storage_and_clamav(settings)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        _skip_or_fail("ffmpeg", RuntimeError("ffmpeg not found on PATH"))
+    assert ffmpeg is not None
+    try:
+        video_bytes = _make_stack_video(ffmpeg)
+    except Exception as error:
+        _skip_or_fail("ffmpeg video generation", error)
+        raise AssertionError("unreachable") from error
+
+    extractor = FfmpegFrameExtractor(
+        scene_threshold=0.1,
+        min_gap_seconds=0.5,
+        max_frames=30,
+        timeout_seconds=60.0,
+        ffmpeg_path=ffmpeg,
+    )
+    frames = extractor.extract(video_bytes)
+    assert frames
+
+    item = _create_item(db_session)
+    vip = VIP(name=f"Stack OCR VIP {uuid.uuid4().hex[:8]}")
+    db_session.add(vip)
+    db_session.flush()
+    db_session.add(
+        ItemVip(
+            item_id=item.id,
+            vip_id=vip.id,
+            match_confidence=1.0,
+            match_source=MatchSource.ALIAS,
+            matched_value="asha example",
+        )
+    )
+    db_session.commit()
+
+    sha = sha256_hex(video_bytes)
+    key = media_object_key(sha)
+    segment_key = f"{key}.ocr"
+    storage.put_bytes(storage.media_bucket, key, video_bytes, content_type="video/mp4")
+    published: list[MediaAnalyzedEvent] = []
+
+    async def publish(event: MediaAnalyzedEvent) -> None:
+        published.append(event)
+
+    service = MediaService(
+        fetcher=_UnusedFetcher(),
+        storage=storage,
+        scanner=ClamAvClient(settings),
+        settings=settings,
+        session_factory=lambda: Session(pg_engine),
+        embedder=_StackFakeEmbedder(),  # type: ignore[arg-type]
+        ocr_engine=_StackFakeOcrEngine(),
+        frame_extractor=extractor,
+        publish_media_analyzed=publish,
+    )
+    job = MediaJob(
+        kind="item_media",
+        item_id=item.id,
+        url=f"s3://{storage.media_bucket}/{key}",
+        media_type=MediaType.VIDEO,
+        platform_media_id="stack-video",
+        object_key=key,
+        content_sha256=sha,
+    )
+    try:
+        await service.handle(job.model_dump(mode="json", by_alias=True))
+
+        with Session(pg_engine) as check_session:
+            row = check_session.execute(select(Media).where(Media.content_sha256 == sha)).scalar_one_or_none()
+            assert row is not None
+            assert row.mime_type == "video/mp4"
+            assert row.phash is None
+            stored_text = check_session.execute(select(Item.ocr_text).where(Item.id == item.id)).scalar_one()
+        assert stored_text is not None
+        assert "shoot asha example" in stored_text
+        assert storage.get_bytes(storage.media_bucket, segment_key).decode() == "\n".join(
+            [STACK_OCR_TEXT] * len(frames)
+        )
+        assert len(published) == 1
+        assert published[0].ocr_text == stored_text
+
+        outcome = await AnalysisWorker().handle_media_analyzed(published[0].model_dump(mode="json", by_alias=True))
+        assert outcome.created is True
+        assert outcome.risk_score >= 0.30
+        with Session(pg_engine) as check_session:
+            detectors = set(
+                check_session.execute(
+                    select(Detection.detector).where(
+                        Detection.item_id == item.id,
+                        Detection.input_variant == InputVariant.OCR_TEXT,
+                    )
+                ).scalars()
+            )
+            assert "text_lexicon" in detectors
+            incident = check_session.execute(select(Incident).where(Incident.item_id == item.id)).scalar_one()
+            assert incident.id == outcome.incident_id
+    finally:
+        with Session(pg_engine) as clean_session:
+            clean_session.execute(
+                text("DELETE FROM outbox WHERE payload->>'item_id' = :item_id"),
+                {"item_id": str(item.id)},
+            )
+            clean_session.execute(delete(Detection).where(Detection.item_id == item.id))
+            clean_session.execute(delete(ItemVip).where(ItemVip.item_id == item.id))
+            clean_session.commit()
+        _cleanup(db_session, item)
+        db_session.rollback()
+        db_session.execute(delete(VIP).where(VIP.id == vip.id))
+        db_session.commit()
+        with contextlib.suppress(Exception):
+            storage.delete(storage.media_bucket, key)
+        with contextlib.suppress(Exception):
+            storage.delete(storage.media_bucket, segment_key)
