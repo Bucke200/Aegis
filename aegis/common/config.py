@@ -131,6 +131,7 @@ class Settings(BaseSettings):
     media_max_file_bytes: int = 25_000_000
     clamav_timeout_seconds: float = 30.0
     models_dir: str = "./models"
+    repurposed_min_gap_hours: float = 72.0
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod
