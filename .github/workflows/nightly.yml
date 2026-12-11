@@ -9,6 +9,10 @@ on:
       - "aegis/common/messaging.py"
       - "aegis/common/topology.py"
       - "tests/test_aegis_durability.py"
+      - "tests/test_aegis_slice_e2e.py"
+      - "tests/test_aegis_capture_integration.py"
+      - "docker-compose*.yml"
+      - "deploy/egress-proxy/**"
       - ".github/workflows/nightly.yml"
 
 concurrency:
@@ -71,3 +75,43 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose down -v
+
+  slice:
+    name: Slice acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      AEGIS_INTEGRATION: "1"
+      AEGIS_TOXICITY_ENABLED: "false"
+      AEGIS_JWT_SECRET: nightly-integration-secret
+      AEGIS_FINGERPRINT_SALT: nightly-fingerprint-salt
+      POSTGRES_PORT: "5544"
+      AEGIS_TEST_DATABASE_URL: postgresql+psycopg://aegis:aegis123@localhost:5544/aegis_slice
+      AEGIS_TEST_RABBITMQ_URL: amqp://aegis:aegis123@localhost:5672/
+      AEGIS_MINIO_ENDPOINT: localhost:9000
+      CAPTURE_TEST_PROXY_URL: http://localhost:3128
+      CAPTURE_TEST_PRIVATE_URL: http://private-target/
+      CAPTURE_TEST_PUBLIC_URL: http://fixture-web/
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Build the capture image
+        run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test build capture
+      - name: Start the slice stack
+        run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test up -d --wait postgres rabbitmq minio minio-init egress-proxy fixture-web private-target capture
+      - name: Create the slice database
+        run: docker compose -f docker-compose.yml -f docker-compose.test.yml exec -T postgres createdb -U aegis aegis_slice
+      - name: Run the slice acceptance and live-proxy capture tests
+        run: uv run pytest tests/test_aegis_slice_e2e.py tests/test_aegis_capture_integration.py -v -rs
+      - name: Dump infrastructure logs on failure
+        if: failure()
+        run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test logs --tail=200 capture egress-proxy fixture-web postgres rabbitmq minio
+      - name: Tear down
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test down -v

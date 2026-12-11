@@ -193,7 +193,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - _Requirements: 17.1, 17.2, 17.3_
 
 - [ ] 10. Evidence capture
-- [ ] 10.1 Build the sandboxed capture service
+- [x] 10.1 Build the sandboxed capture service
   - Add the `capture` Compose service (the `capture` image target) plus the egress proxy, both behind a Compose profile until this task lands
   - Run Playwright (Python) in an isolated container with a fresh context per capture, a timeout, and an egress proxy that blocks private and metadata ranges
   - Capture raw payload, full-page screenshot, HTML, original media, and an account snapshot for item incidents; build the account-incident capture path now (profile page screenshot and HTML, avatar, account snapshot at creation, then each attached item as it arrives), exercised end-to-end once 13.4 lands; retry with backoff; record final failures on the incident
@@ -210,15 +210,16 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - _Requirements: 13.7_
 
 - [ ] 11. Alerting (email and Slack)
-- [ ] 11.1 Build the alert rules engine
+- [x] 11.1 Build the alert rules engine
   - Consume incident events and evaluate per-VIP and per-user rules (minimum severity, channels, quiet hours that never suppress critical)
   - Group related incidents within the grouping window; produce digests for digest-only severities
   - Ensure alerts never include unmasked sensitive values
   - _Requirements: 14.3, 14.4, 14.6_
 
-- [ ] 11.2 Build delivery channels and tracking
+- [x] 11.2 Build delivery channels and tracking
   - Implement SMTP email and a Slack app with an Acknowledge button that calls `POST /alerts/{id}/acknowledge`; track delivery state; retry with backoff; escalate unacknowledged critical alerts to the secondary recipient
   - Done when: a critical incident from replay produces a Slack alert within 2 minutes of `collected_at` (p95 measured under load in task 20.3)
+  - Done per the WP-17 slice acceptance test: delivery, acknowledgement and escalation suppression measured end to end (`sent_at - collected_at` under 120 s at low load); p95 under load → 20.3
   - _Requirements: 14.1, 14.2, 14.5_
 
 - [ ] 12. First real sources

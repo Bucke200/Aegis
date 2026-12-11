@@ -497,7 +497,15 @@ The orchestrator keeps this table current. Status values: `blocked`, `ready`,
 | WP-14 | blocked (WP-01) | | |
 | WP-15 | ready on the owner's machine | | merge needs G-07 |
 | WP-16 | blocked | | |
-| WP-17 | blocked | | |
+| WP-17 | in review | wp/17-slice-acceptance | Slice acceptance test and demo runbook; M1 exit proof pending merge |
+
+M1 exit status (WP-17): exit criteria 1-5 and 7 are demonstrated by the
+WP-17 slice acceptance test (`tests/test_aegis_slice_e2e.py`) and the demo
+runbook (`docs/runbooks/slice-demo.md`), pending this WP's merge. Exit
+criterion 6 remains open: issue #16 / WP-15 is pending the owner's GPU
+cache refresh and baseline acceptance (gate G-07). WP-17 does not attempt
+WP-15 and does not tick it; the owner accepts or fixes #16 separately per
+the exit-criterion wording.
 
 ---
 
