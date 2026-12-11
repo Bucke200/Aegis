@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from aegis import __version__
 from aegis.api.middleware import AuditMiddleware, RateLimiter, RateLimitMiddleware
+from aegis.api.routers.alerts import router as alerts_router
 from aegis.api.routers.auth import router as auth_router
 from aegis.api.routers.incidents import router as incidents_router
 from aegis.api.routers.sources import router as sources_router
@@ -25,6 +26,7 @@ from aegis.api.services.incidents import (
     OutcomeRequiredError,
 )
 from aegis.api.services.users import (
+    DuplicateSlackUserIdError,
     DuplicateUserError,
     RevealPermissionError,
     UserNotFoundError,
@@ -76,6 +78,7 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(health_router)
+    app.include_router(alerts_router)
     app.include_router(auth_router)
     app.include_router(users_router)
     app.include_router(vips_router)
@@ -98,6 +101,10 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(DuplicateUserError)
     async def _user_conflict(request: Request, exc: DuplicateUserError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.exception_handler(DuplicateSlackUserIdError)
+    async def _slack_user_id_conflict(request: Request, exc: DuplicateSlackUserIdError) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(RevealPermissionError)

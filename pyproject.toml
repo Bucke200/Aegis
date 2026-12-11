@@ -85,6 +85,7 @@ dev = [
     "coverage>=7.6,<8",
     "respx>=0.22,<1",
     "pytest-timeout>=2.4.0",
+    "aiosmtpd>=1.4.6",
 ]
 
 [tool.hatch.build.targets.wheel]

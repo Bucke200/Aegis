@@ -172,6 +172,7 @@ def test_resolve_target_rejects_bad_paths(target: str, error: type[Exception]) -
 
 
 def test_registry_starts_with_the_heartbeat_job() -> None:
+    from aegis.alerting.jobs import escalate_alerts, send_daily_digests, send_hourly_digests
     from aegis.collectors.manual.jobs import expire_stuck
     from aegis.collectors.staleness import mark_stale_sources
     from aegis.common.jobs import JOBS, heartbeat
@@ -180,6 +181,9 @@ def test_registry_starts_with_the_heartbeat_job() -> None:
         "scheduler.heartbeat",
         "collectors.staleness",
         "submissions.expire_stuck",
+        "alerting.escalate",
+        "alerting.digest_hourly",
+        "alerting.digest_daily",
     ]
     assert JOBS[0].schedule == Every(60.0)
     assert JOBS[0].timeout_seconds > 0
@@ -188,6 +192,12 @@ def test_registry_starts_with_the_heartbeat_job() -> None:
     assert resolve_target(JOBS[1].target) is mark_stale_sources
     assert JOBS[2].schedule == Every(60)
     assert resolve_target(JOBS[2].target) is expire_stuck
+    assert JOBS[3].schedule == Every(60)
+    assert resolve_target(JOBS[3].target) is escalate_alerts
+    assert JOBS[4].schedule == Every(60)
+    assert resolve_target(JOBS[4].target) is send_hourly_digests
+    assert JOBS[5].schedule == Every(60)
+    assert resolve_target(JOBS[5].target) is send_daily_digests
 
 
 @DB_REQUIRED

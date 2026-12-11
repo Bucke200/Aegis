@@ -23,6 +23,7 @@ from aegis.api.security import (
     verify_password,
     verify_totp,
 )
+from aegis.api.services.users import UserService
 from aegis.common.audit import record
 from aegis.common.config import get_settings
 from aegis.common.db import get_session
@@ -159,11 +160,34 @@ def me(
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ) -> schemas.MeResponse:
+    return _me_response(session, user)
+
+
+def _me_response(session: Session, user: User) -> schemas.MeResponse:
     scopes = list(session.execute(select(UserVipScope).where(UserVipScope.user_id == user.id)).scalars())
     return schemas.MeResponse(
         user=schemas.UserRead.model_validate(user),
         scopes=[schemas.UserScopeRead.model_validate(scope) for scope in scopes],
     )
+
+
+@router.patch("/me", response_model=schemas.MeResponse)
+def update_me(
+    payload: schemas.MeUpdate,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> schemas.MeResponse:
+    """Set or clear the caller's own Slack user ID for DM delivery and ack mapping.
+
+    An empty string clears the stored ID; an absent or null field leaves it
+    untouched.
+    """
+
+    if "slack_user_id" in payload.model_fields_set:
+        value = schemas.slack_user_id_change(payload.slack_user_id, supplied=True)
+        UserService(session).update_user(user.id, slack_user_id=value, actor_id=user.id)
+        session.flush()
+    return _me_response(session, user)
 
 
 @router.post("/mfa/enroll", response_model=MfaEnrollResponse)

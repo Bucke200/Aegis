@@ -172,6 +172,7 @@ class Alert(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
     incident_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(UUID(as_uuid=True)), nullable=False, default=list)
     group_key: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default=text("''"))
     vip_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("vips.id", ondelete="SET NULL"), nullable=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     severity: Mapped[Severity | None] = mapped_column(enum_column(Severity, name="alert_severity"), nullable=True)
     threat_type: Mapped[str | None] = mapped_column(Text)
     kind: Mapped[AlertKind | None] = mapped_column(enum_column(AlertKind, name="alert_kind"), nullable=True)
@@ -187,8 +188,12 @@ class Alert(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
 
 class AlertDelivery(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "alert_deliveries"
+    __table_args__ = (
+        Index("ix_alert_deliveries_status_next_attempt_at", "status", "next_attempt_at"),
+        Index("ix_alert_deliveries_status_updated_at", "status", "updated_at"),
+    )
 
-    alert_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("alerts.id", ondelete="CASCADE"), nullable=False)
+    alert_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("alerts.id", ondelete="CASCADE"), nullable=True)
     channel: Mapped[AlertChannel] = mapped_column(enum_column(AlertChannel, name="alert_channel"), nullable=False)
     recipient: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[AlertDeliveryStatus] = mapped_column(
@@ -204,6 +209,8 @@ class AlertDelivery(Base, UUIDPrimaryKeyMixin):
         enum_column(AlertDeliveryKind, name="alert_delivery_kind"), nullable=True
     )
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    claim_token: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     external_ref: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     rendered: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
@@ -240,6 +247,14 @@ class SuppressionRule(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
 
 class User(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "users"
+    __table_args__ = (
+        Index(
+            "uq_users_slack_user_id",
+            "slack_user_id",
+            unique=True,
+            postgresql_where=text("slack_user_id IS NOT NULL"),
+        ),
+    )
 
     email: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     display_name: Mapped[str | None] = mapped_column(Text)

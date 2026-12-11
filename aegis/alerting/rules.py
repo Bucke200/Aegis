@@ -21,6 +21,7 @@ from aegis.common.models.ops import AlertRule, User
 DEFAULT_TIMEZONE = "Asia/Kolkata"
 SEVERITY_ORDER: tuple[Severity, ...] = (Severity.LOW, Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL)
 CREATED_EVENT_TYPE = "incident.created"
+_warned_timezones: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -76,9 +77,20 @@ def threshold_fires(rule: AlertRule, event: IncidentEvent, event_type: str | Non
 
 
 def _zone_for(name: str | None) -> ZoneInfo:
+    """The rule's zone, falling back to Asia/Kolkata when it is unusable.
+
+    A missing or malformed zone name never fails a rule evaluation: the
+    fallback zone is used and the malformed value is logged once per distinct
+    name for the lifetime of the process.
+    """
+
     try:
         return ZoneInfo(name or DEFAULT_TIMEZONE)
     except (ZoneInfoNotFoundError, ValueError):
+        key = name or ""
+        if key not in _warned_timezones:
+            _warned_timezones.add(key)
+            get_logger("alerting.rules").warning("alert_rule_timezone_malformed", timezone=name)
         return ZoneInfo(DEFAULT_TIMEZONE)
 
 
@@ -211,33 +223,50 @@ def load_enabled_rules(session: Session) -> list[AlertRule]:
 
 
 def recipients_for_rule(session: Session, rule: AlertRule) -> list[tuple[AlertChannel, str]]:
-    """Delivery recipients for a rule, defaulting user rules to the user."""
+    """Delivery recipients for a rule.
+
+    User-scope rules always use the owner's default addresses, ignoring any
+    explicit recipients stored on the rule; VIP-scope rules use their stored
+    recipients.
+    """
+
+    if rule.scope is AlertScope.USER:
+        if rule.scope_id is None:
+            return []
+        user = session.get(User, rule.scope_id)
+        if user is None or not user.is_active:
+            return []
+        channels = {str(channel).lower() for channel in rule.channels or []}
+        owner_recipients: list[tuple[AlertChannel, str]] = []
+        if not channels or "email" in channels:
+            owner_recipients.append((AlertChannel.EMAIL, user.email))
+        if user.slack_user_id and (not channels or "slack" in channels):
+            owner_recipients.append((AlertChannel.SLACK, user.slack_user_id))
+        return owner_recipients
 
     recipients: list[tuple[AlertChannel, str]] = []
     seen: set[tuple[AlertChannel, str]] = set()
     for item in rule.recipients or []:
         if not isinstance(item, dict):
+            get_logger("alerting.rules").warning(
+                "alert_rule_recipient_malformed", rule_id=str(rule.id) if rule.id is not None else None
+            )
             continue
         address = item.get("address")
         if not isinstance(address, str) or not address.strip():
+            get_logger("alerting.rules").warning(
+                "alert_rule_recipient_malformed", rule_id=str(rule.id) if rule.id is not None else None
+            )
             continue
         try:
             channel = AlertChannel(str(item.get("channel", "")))
         except ValueError:
+            get_logger("alerting.rules").warning(
+                "alert_rule_recipient_malformed", rule_id=str(rule.id) if rule.id is not None else None
+            )
             continue
         key = (channel, address)
         if key not in seen:
             seen.add(key)
             recipients.append(key)
-    if recipients or rule.scope is not AlertScope.USER or rule.scope_id is None:
-        return recipients
-
-    user = session.get(User, rule.scope_id)
-    if user is None or not user.is_active:
-        return recipients
-    channels = {str(channel).lower() for channel in rule.channels or []}
-    if not channels or "email" in channels:
-        recipients.append((AlertChannel.EMAIL, user.email))
-    if user.slack_user_id and (not channels or "slack" in channels):
-        recipients.append((AlertChannel.SLACK, user.slack_user_id))
     return recipients

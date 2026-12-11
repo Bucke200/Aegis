@@ -166,12 +166,11 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Tests: an analyst cannot read incidents for an unassigned VIP through any endpoint; an unauthenticated request is rejected on every route
   - _Requirements: 17.1, 17.2, 17.3, 17.4_
 
-- [ ] 9.2 Build incident endpoints
+- [x] 9.2 Build incident endpoints
   - List with structured filters (AND across filters, OR within a filter), keyset pagination, and sort by time or severity
   - Detail endpoint returning detections, account, campaign, history, notes, and evidence links
   - Status transitions following the workflow table in the design (including Lead-only reopen) with reasons and history; resolution outcome required; notes; assignment with notification; bulk actions
   - _Requirements: 11.3, 12.1, 12.3, 15.1, 15.2, 15.3, 15.4, 15.5, 15.7_
-  - Note: assignment with notification is closed by WP-05.
 
 - [x] 9.3 Build the WebSocket gateway
   - Consume `events.incidents` and push to connections filtered by VIP scope; handle reconnect and resync (client refetches since its last-seen event)

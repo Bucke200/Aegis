@@ -216,6 +216,7 @@ class AlertChannel(StrEnum):
 
 class AlertDeliveryStatus(StrEnum):
     PENDING = "pending"
+    SENDING = "sending"
     SENT = "sent"
     FAILED = "failed"
     ACKNOWLEDGED = "acknowledged"

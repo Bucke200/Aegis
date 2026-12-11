@@ -9,6 +9,7 @@ import aegis.common.models  # noqa: F401
 from aegis.common.db import Base
 from aegis.common.models.enums import (
     AlertDeliveryKind,
+    AlertDeliveryStatus,
     AlertKind,
     DetectionScope,
     DigestInterval,
@@ -79,6 +80,7 @@ def test_enum_columns_store_values() -> None:
     assert InputVariant.OCR_TEXT.value == "ocr_text"
     assert {kind.value for kind in AlertKind} == {"immediate", "digest", "escalation", "assignment"}
     assert {kind.value for kind in AlertDeliveryKind} == {"initial", "update", "escalation", "digest", "assignment"}
+    assert {status.value for status in AlertDeliveryStatus} == {"pending", "sending", "sent", "failed", "acknowledged"}
     assert {interval.value for interval in DigestInterval} == {"hourly", "daily"}
 
 
@@ -100,6 +102,7 @@ def test_alerting_columns_and_processed_events() -> None:
     assert {
         "group_key",
         "vip_id",
+        "user_id",
         "severity",
         "threat_type",
         "kind",
@@ -115,9 +118,15 @@ def test_alerting_columns_and_processed_events() -> None:
     assert ("ix_alerts_group_key_window_ends_at", ("group_key", "window_ends_at")) in index_columns
 
     deliveries = Base.metadata.tables["alert_deliveries"]
-    assert {"kind", "next_attempt_at", "external_ref", "rendered"} <= set(deliveries.c.keys())
+    assert {"kind", "next_attempt_at", "updated_at", "external_ref", "rendered"} <= set(deliveries.c.keys())
+    delivery_indexes = {(idx.name, tuple(col.name for col in idx.columns)) for idx in deliveries.indexes}
+    assert ("ix_alert_deliveries_status_next_attempt_at", ("status", "next_attempt_at")) in delivery_indexes
 
-    assert "slack_user_id" in Base.metadata.tables["users"].c
+    users_table = Base.metadata.tables["users"]
+    assert "slack_user_id" in users_table.c
+    user_indexes = {idx.name: idx for idx in users_table.indexes}
+    assert "uq_users_slack_user_id" in user_indexes
+    assert user_indexes["uq_users_slack_user_id"].unique is True
 
     processed = Base.metadata.tables["processed_events"]
     assert [column.name for column in processed.primary_key.columns] == ["consumer", "event_id"]
