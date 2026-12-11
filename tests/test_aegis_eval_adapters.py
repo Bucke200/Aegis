@@ -13,9 +13,11 @@ from structlog.testing import capture_logs
 from aegis.common.config import Settings
 from aegis.detectors.intent import THREAT_LABELS, IntentClassification, IntentClassifier, LLMOutputError
 from aegis.eval.adapters import (
+    IMPERSONATION_DETECTOR,
     TEXT_INTENT_DETECTOR,
     TEXT_LEXICON_DETECTOR,
     build_detectors,
+    impersonation_detector,
     lexicon_detector,
     make_llm_detector,
     make_toxicity_detector,
@@ -467,3 +469,42 @@ def test_default_detector_registry_has_no_llm_without_cache() -> None:
     from aegis.eval.detectors import get_detectors
 
     assert "text_intent_llm" not in get_detectors()
+
+
+def _impersonation_item(item_id: str, text: str, expected: bool) -> GoldenItem:
+    return GoldenItem(id=item_id, language="en", text=text, labels={"impersonation": expected})
+
+
+def test_impersonation_adapter_mention_and_official_display_fire() -> None:
+    mention = _impersonation_item("p1", "Follow @aarav_zephlin for daily updates", True)
+    assert impersonation_detector(mention).fired is True
+    display = _impersonation_item("p2", "Official Aarav Zephlin account, follow for news", True)
+    assert impersonation_detector(display).fired is True
+    real = _impersonation_item("p3", "This is the real Meera Solvane, follow me", True)
+    assert impersonation_detector(real).fired is True
+
+
+def test_impersonation_adapter_negatives_do_not_fire() -> None:
+    plain = _impersonation_item("n1", "Aarav Zephlin spoke at the summit today", False)
+    assert impersonation_detector(plain).fired is False
+    unrelated = _impersonation_item("n2", "thanks @someone_else for the clip", False)
+    assert impersonation_detector(unrelated).fired is False
+
+
+def test_impersonation_adapter_metrics_and_registration(tmp_path: Path) -> None:
+    detectors = build_detectors(llm_cache=tmp_path / "none.jsonl", toxicity_cache=tmp_path / "none.jsonl")
+    assert IMPERSONATION_DETECTOR in detectors
+    items = [
+        _impersonation_item("p1", "Follow @aarav_zephlin for daily updates", True),
+        _impersonation_item("p2", "Official Meera Solvane account here", True),
+        _impersonation_item("n1", "Aarav Zephlin spoke at the summit today", False),
+        _impersonation_item("n2", "Meera Solvane attended the rally today", False),
+    ]
+    report = evaluate(items, {IMPERSONATION_DETECTOR: impersonation_detector}, "test")
+    metrics = report.detectors[IMPERSONATION_DETECTOR]["all"]
+    assert metrics.tp == 2
+    assert metrics.fp == 0
+    assert metrics.fn == 0
+    assert metrics.tn == 2
+    assert metrics.precision == 1.0
+    assert metrics.recall == 1.0

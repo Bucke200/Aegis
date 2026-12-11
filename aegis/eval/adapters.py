@@ -4,13 +4,25 @@
 ``text_toxicity`` read the private caches in ``data/private/caches/`` (the
 ``Aegis-data`` checkout, cloned by ``make data``) so CI can evaluate them without
 a GPU or model weights; a missing entry fails the run loudly.
+``impersonation`` is honestly prescreen-only: the golden set is text-only
+(no avatar fixtures, no negatives), so fixtures are built from the VIP
+roster and the item text and the prediction is the pre-screen candidate
+decision (score at threshold or alias token) with bio/avatar components
+absent. Negatives are added mechanically to a private negative slice
+([PRIV] follow-up in Aegis-data).
 """
 
 from __future__ import annotations
 
+import re
+import uuid
 from pathlib import Path
 from typing import Any
 
+from aegis.common.config import get_settings
+from aegis.common.models.enums import Source
+from aegis.detectors.impersonation.normalize import normalize_handle
+from aegis.detectors.impersonation.prescreen import VipPrescreenContext, prescreen_components
 from aegis.detectors.intent import PROMPT_VERSION, THREAT_LABELS
 from aegis.detectors.lexicons import score_lexicon
 from aegis.eval.caches import (
@@ -20,14 +32,62 @@ from aegis.eval.caches import (
     load_toxicity_cache,
     text_sha256,
 )
+from aegis.eval.candidates import VIP_ROSTER
 from aegis.eval.detectors import Detector, Prediction, get_detectors
 from aegis.eval.models import GoldenItem
 
 TEXT_INTENT_DETECTOR = "text_intent_llm"
 TEXT_LEXICON_DETECTOR = "text_lexicon"
 TEXT_TOXICITY_DETECTOR = "text_toxicity"
+IMPERSONATION_DETECTOR = "impersonation"
 THREAT_PROBABILITY_THRESHOLD = 0.5
 TOXICITY_THRESHOLD = 0.5
+
+_HANDLE_RE = re.compile(r"@([A-Za-z0-9_.]+)")
+
+
+def _official_handle(name: str) -> str:
+    return re.sub(r"\s+", "_", name.casefold())
+
+
+def _suspect_display(text: str, name: str) -> str:
+    for pattern in (rf"\bOfficial\s+{re.escape(name)}\b", rf"\breal\s+{re.escape(name)}\b"):
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match is not None:
+            return match.group(0)
+    return ""
+
+
+def impersonation_detector(item: GoldenItem) -> Prediction:
+    """Prescreen-only candidate decision against every roster VIP."""
+
+    names = VIP_ROSTER.get(item.language) or VIP_ROSTER["en"]
+    handle_match = _HANDLE_RE.search(item.text)
+    suspect_handle = handle_match.group(1) if handle_match is not None else ""
+    threshold = get_settings().impersonation_prescreen_threshold
+    for name in names:
+        context = VipPrescreenContext(
+            vip_id=uuid.uuid5(uuid.NAMESPACE_URL, f"aegis-eval-vip:{name}"),
+            vip_name=name,
+            aliases=(name,),
+            official_handles=(_official_handle(name),),
+            official_keys=frozenset(),
+            verified_official_sources=frozenset(),
+            alias_tokens=(normalize_handle(name),),
+        )
+        result = prescreen_components(
+            handle=suspect_handle,
+            display_name=_suspect_display(item.text, name),
+            created_at_platform=None,
+            followers=None,
+            following=None,
+            verified=None,
+            source=Source.X,
+            context=context,
+        )
+        if result.alias_token or result.prescreen_score >= threshold:
+            return Prediction(fired=True)
+    return Prediction(fired=False)
 
 
 def threat_probability(probabilities: dict[str, Any]) -> float:
@@ -90,6 +150,7 @@ def build_detectors(
 
     detectors = get_detectors()
     detectors[TEXT_LEXICON_DETECTOR] = lexicon_detector
+    detectors[IMPERSONATION_DETECTOR] = impersonation_detector
     if Path(llm_cache).exists():
         detectors[TEXT_INTENT_DETECTOR] = make_llm_detector(llm_cache)
     if Path(toxicity_cache).exists():
