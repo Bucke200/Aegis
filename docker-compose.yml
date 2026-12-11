@@ -291,7 +291,7 @@ services:
     restart: unless-stopped
 
   egress-proxy:
-    image: ubuntu/squid:latest
+    image: ubuntu/squid:6.6-24.04_edge@sha256:d9c34c5ab74c6dd41cf1070d9b4221aac072e67e983527ca2d41512958f77506
     container_name: aegis_egress_proxy
     profiles: ["capture"]
     volumes:
@@ -342,3 +342,6 @@ volumes:
 networks:
   capture_net:
     internal: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
