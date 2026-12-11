@@ -210,6 +210,18 @@ async def test_playwright_renderer_rejects_non_http_schemes(monkeypatch: pytest.
     assert harness.page.goto_calls == []
 
 
+async def test_playwright_renderer_strips_whitespace_before_navigating(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _FakeHarness()
+    harness.install(monkeypatch)
+    renderer = PlaywrightRenderer(Settings(capture_egress_proxy="http://egress-proxy:3128"))
+
+    await renderer.capture_page("  https://example.invalid/page  ")
+    try:
+        assert harness.page.goto_calls[0][0] == "https://example.invalid/page"
+    finally:
+        await renderer.close()
+
+
 async def test_playwright_renderer_rejects_oversized_html_before_content(monkeypatch: pytest.MonkeyPatch) -> None:
     harness = _FakeHarness()
     harness.html_length = 10_000

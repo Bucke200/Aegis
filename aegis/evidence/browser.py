@@ -93,8 +93,9 @@ class PlaywrightRenderer:
     async def capture_page(self, url: str) -> PageCaptureResult:
         """Render ``url`` in a fresh context and return screenshot plus HTML."""
 
+        url = url.strip()
         try:
-            scheme = urlsplit(url.strip()).scheme.lower()
+            scheme = urlsplit(url).scheme.lower()
         except ValueError as exc:
             raise PageCaptureError("unsupported URL scheme") from exc
         if scheme not in {"http", "https"}:
