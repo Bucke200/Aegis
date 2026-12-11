@@ -75,6 +75,17 @@ def test_alert_delivery_defaults_load() -> None:
     assert settings.alert_delivery_max_attempts == 6
 
 
+def test_capture_chromium_sandbox_defaults_to_enabled() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.capture_chromium_sandbox is True
+
+
+def test_capture_chromium_sandbox_environment_override(monkeypatch) -> None:
+    monkeypatch.setenv("AEGIS_CAPTURE_CHROMIUM_SANDBOX", "false")
+    settings = Settings(_env_file=None)
+    assert settings.capture_chromium_sandbox is False
+
+
 def test_alert_delivery_environment_override(monkeypatch) -> None:
     monkeypatch.setenv("AEGIS_SMTP_STARTTLS", "true")
     monkeypatch.setenv("AEGIS_SLACK_API_BASE_URL", "http://slack-mock.test")

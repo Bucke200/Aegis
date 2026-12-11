@@ -208,7 +208,10 @@ async def _started_proxy_renderer(proxy: str) -> PlaywrightRenderer:
     try:
         await renderer.start()
     except Exception as exc:
-        pytest.skip(f"[BROWSER] Chromium is not available; run playwright install chromium: {exc}")
+        reason = f"[BROWSER] Chromium is not available; run playwright install chromium: {exc}"
+        if os.environ.get("AEGIS_SLICE_REQUIRE_STACK") == "1":
+            pytest.fail(f"Chromium launch failed but AEGIS_SLICE_REQUIRE_STACK=1: {reason}")
+        pytest.skip(reason)
     return renderer
 
 

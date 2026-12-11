@@ -1,0 +1,71 @@
+# WP-17 slice acceptance test layer. Overlay on the base Compose file:
+#   docker compose -f docker-compose.yml -f docker-compose.test.yml \
+#     --profile capture --profile test up -d ...
+# The fixture host and the private-range target exist only here, and the
+# egress proxy swaps to squid.test.conf. Production squid.conf and the
+# base service definitions are unchanged. fixture_net uses TEST-NET-3
+# (203.0.113.0/24), which is in neither SafeFetcher's BLOCKED_NETWORKS
+# nor Squid's blocked_dst ranges, so a fixture host attached only to
+# fixture_net resolves to a non-blocked address while traffic still
+# flows through the proxy. The capture override also disables the
+# Chromium sandbox: GitHub-hosted runners cannot
+# create unprivileged user namespaces (AppArmor), which kills the
+# sandboxed Chromium zygote at launch. This applies only in this test
+# overlay (and the nightly CI job); the production default keeps the
+# sandbox on and production capture startup refuses to run with it off.
+
+services:
+  fixture-web:
+    image: nginx:alpine
+    container_name: aegis_fixture_web
+    profiles: ["test"]
+    volumes:
+      - ./tests/fixtures/web:/usr/share/nginx/html:ro
+    networks:
+      - fixture_net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/post.html"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    restart: unless-stopped
+
+  private-target:
+    image: nginx:alpine
+    container_name: aegis_private_target
+    profiles: ["test"]
+    networks:
+      - capture_net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    restart: unless-stopped
+
+  egress-proxy:
+    volumes:
+      - ./deploy/egress-proxy/squid.test.conf:/etc/squid/squid.conf:ro
+    ports:
+      - "127.0.0.1:3128:3128"
+    networks:
+      - capture_net
+      - default
+      - fixture_net
+
+  capture:
+    environment:
+      AEGIS_CAPTURE_CHROMIUM_SANDBOX: "false"
+      AEGIS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:-aegis123}@postgres:5432/${POSTGRES_DB:-aegis}
+    networks:
+      - capture_net
+      - fixture_net
+
+networks:
+  fixture_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: 203.0.113.0/24

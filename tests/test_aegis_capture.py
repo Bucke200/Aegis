@@ -49,6 +49,8 @@ from aegis.evidence.capture import (
     profile_url_for_source,
     run_capture_worker,
     validate_capture_egress,
+    validate_capture_sandbox,
+    validate_capture_startup,
 )
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfake-png"
@@ -466,6 +468,72 @@ def test_validate_capture_egress_accepts_configured_proxy() -> None:
     validate_capture_egress(settings, logger=log)
 
     assert log.warnings == []
+
+
+def test_validate_capture_sandbox_refuses_disabled_in_production() -> None:
+    log = _FakeLog()
+    settings = Settings(environment="production", capture_chromium_sandbox=False)
+
+    with pytest.raises(SystemExit, match="Chromium sandbox must stay enabled in production"):
+        validate_capture_sandbox(settings, logger=log)
+
+    assert [event for event, _kwargs in log.errors] == ["capture_chromium_sandbox_disabled_in_production"]
+    assert log.warnings == []
+
+
+def test_validate_capture_sandbox_warns_when_disabled_outside_production() -> None:
+    log = _FakeLog()
+    settings = Settings(environment="development", capture_chromium_sandbox=False)
+
+    validate_capture_sandbox(settings, logger=log)
+
+    assert [event for event, _kwargs in log.warnings] == ["chromium_sandbox_disabled"]
+    assert log.errors == []
+
+
+def test_validate_capture_sandbox_accepts_enabled_in_production() -> None:
+    log = _FakeLog()
+    settings = Settings(environment="production", capture_chromium_sandbox=True)
+
+    validate_capture_sandbox(settings, logger=log)
+
+    assert log.warnings == []
+    assert log.errors == []
+
+
+def test_validate_capture_startup_runs_both_guards() -> None:
+    settings = Settings(
+        environment="production",
+        capture_egress_proxy="http://egress-proxy:3128",
+        capture_chromium_sandbox=False,
+    )
+
+    with pytest.raises(SystemExit, match="Chromium sandbox must stay enabled in production"):
+        validate_capture_startup(settings, logger=_FakeLog())
+
+
+async def test_run_capture_worker_refuses_disabled_sandbox_in_production_before_broker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        capture_module,
+        "get_settings",
+        lambda: Settings(
+            environment="production",
+            capture_egress_proxy="http://egress-proxy:3128",
+            capture_chromium_sandbox=False,
+        ),
+    )
+
+    def _broker_channel_must_not_be_called() -> Any:
+        raise AssertionError("broker must not be reached when sandbox validation refuses")
+
+    monkeypatch.setattr(capture_module, "broker_channel", _broker_channel_must_not_be_called)
+    renderer = FakeRenderer()
+
+    with pytest.raises(SystemExit, match="Chromium sandbox must stay enabled in production"):
+        await run_capture_worker(renderer=renderer)
+    assert renderer.calls == []
 
 
 async def test_run_capture_worker_refuses_before_consuming(monkeypatch: pytest.MonkeyPatch) -> None:

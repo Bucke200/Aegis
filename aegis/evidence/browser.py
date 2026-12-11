@@ -68,6 +68,7 @@ class PlaywrightRenderer:
         )
         self._html_max_bytes = html_max_bytes if html_max_bytes is not None else resolved.capture_html_max_bytes
         self._proxy = proxy if proxy is not None else resolved.capture_egress_proxy
+        self._chromium_sandbox = resolved.capture_chromium_sandbox
         self._playwright: Any = None
         self._browser: Any = None
 
@@ -79,7 +80,7 @@ class PlaywrightRenderer:
         from playwright.async_api import async_playwright
 
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(headless=True, chromium_sandbox=True)
+        self._browser = await self._playwright.chromium.launch(headless=True, chromium_sandbox=self._chromium_sandbox)
 
     async def close(self) -> None:
         """Close the browser and the Playwright driver."""

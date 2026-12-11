@@ -164,12 +164,26 @@ class _FakePlaywrightRoot:
 async def test_playwright_launch_enables_chromium_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
     harness = _FakeHarness()
     harness.install(monkeypatch)
-    renderer = PlaywrightRenderer(Settings(capture_egress_proxy="", capture_allow_direct_egress=True))
+    monkeypatch.delenv("AEGIS_CAPTURE_CHROMIUM_SANDBOX", raising=False)
+    renderer = PlaywrightRenderer(Settings(_env_file=None, capture_egress_proxy="", capture_allow_direct_egress=True))
 
     await renderer.start()
     try:
         assert harness.launch_kwargs["chromium_sandbox"] is True
-        assert "--no-sandbox" not in harness.launch_kwargs.get("args", [])
+    finally:
+        await renderer.close()
+
+
+async def test_playwright_launch_honours_disabled_chromium_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _FakeHarness()
+    harness.install(monkeypatch)
+    renderer = PlaywrightRenderer(
+        Settings(capture_egress_proxy="", capture_allow_direct_egress=True, capture_chromium_sandbox=False)
+    )
+
+    await renderer.start()
+    try:
+        assert harness.launch_kwargs["chromium_sandbox"] is False
     finally:
         await renderer.close()
 
