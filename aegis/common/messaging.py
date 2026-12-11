@@ -44,9 +44,12 @@ class MessageContext:
 
     event_id: str | None
     event_type: str | None = None
+    attempts: int = 0
 
 
 ContextHandler = Callable[[dict[str, Any], MessageContext], Awaitable[None]]
+
+ExhaustedHandler = Callable[[dict[str, Any] | None, Exception], Awaitable[None]]
 
 
 class PermanentMessageError(Exception):
@@ -117,6 +120,7 @@ def message_context_of(message: AbstractIncomingMessage) -> MessageContext:
     return MessageContext(
         event_id=event_id_of(message),
         event_type=str(event_type) if event_type is not None else None,
+        attempts=attempts_of(message),
     )
 
 
@@ -204,11 +208,13 @@ class QueueConsumer:
         retry_policy: RetryPolicy | None = None,
         arguments: dict[str, Any] | None = None,
         pass_message_context: bool = False,
+        on_exhausted: ExhaustedHandler | None = None,
     ) -> None:
         self.channel = channel
         self.queue_name = queue_name
         self.handler = handler
         self.pass_message_context = pass_message_context
+        self.on_exhausted = on_exhausted
         self.retry_policy = retry_policy or RetryPolicy()
         self.arguments = arguments if arguments is not None else work_queue_arguments(queue_name)
         self.producer = Producer(channel)
@@ -262,6 +268,20 @@ class QueueConsumer:
                 priority=message.priority,
             )
             self.log.error("message_dead_lettered", queue=self.queue_name, attempt=attempt)
+            if self.on_exhausted is not None:
+                try:
+                    payload: dict[str, Any] | None = decode_message(message)
+                except Exception:
+                    payload = None
+                try:
+                    await self.on_exhausted(payload, error)
+                except Exception as callback_error:
+                    self.log.error(
+                        "message_exhausted_callback_failed",
+                        queue=self.queue_name,
+                        attempt=attempt,
+                        error=str(callback_error),
+                    )
         else:
             await self.producer.publish_raw(
                 retry_queue(self.queue_name),

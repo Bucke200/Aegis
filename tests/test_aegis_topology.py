@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import uuid
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -15,6 +15,7 @@ from aio_pika.abc import AbstractIncomingMessage
 
 from aegis.common.messaging import (
     ATTEMPTS_HEADER,
+    PermanentMessageError,
     Producer,
     QueueConsumer,
     RetryPolicy,
@@ -192,3 +193,148 @@ async def test_failing_alerting_handler_lands_in_alerting_dlq() -> None:
             await alerting_queue.purge()
             await dlq.purge()
             await retry.purge()
+
+
+class _FakeExchange:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.published: list[tuple[bytes, str]] = []
+
+    async def publish(self, message: Any, routing_key: str = "") -> None:
+        self.events.append("publish")
+        self.published.append((message.body, routing_key))
+
+
+class _FakeChannel:
+    def __init__(self, events: list[str]) -> None:
+        self.default_exchange = _FakeExchange(events)
+
+
+class _FakeMessage:
+    def __init__(self, body: bytes, headers: dict[str, Any] | None = None) -> None:
+        self.body = body
+        self.headers = headers or {}
+        self.priority = None
+        self.message_id = None
+        self.acked = False
+
+    async def ack(self) -> None:
+        self.acked = True
+
+
+async def test_on_exhausted_fires_once_in_dlq_branch_and_acks() -> None:
+    events: list[str] = []
+    channel = _FakeChannel(events)
+    seen: list[tuple[dict[str, Any] | None, Exception]] = []
+
+    async def on_exhausted(payload: dict[str, Any] | None, error: Exception) -> None:
+        events.append("callback")
+        seen.append((payload, error))
+
+    async def handler(payload: dict[str, Any]) -> None:
+        raise RuntimeError("handler failed")
+
+    consumer = QueueConsumer(
+        cast(Any, channel),
+        "test.queue",
+        handler,
+        retry_policy=RetryPolicy(max_attempts=1),
+        on_exhausted=on_exhausted,
+    )
+    message = _FakeMessage(b'{"hello": "world"}')
+    await consumer._handle_failure(cast(Any, message), RuntimeError("handler failed"))
+
+    assert seen == [({"hello": "world"}, seen[0][1])]
+    assert isinstance(seen[0][1], RuntimeError)
+    assert channel.default_exchange.published == [(b'{"hello": "world"}', "test.queue.dlq")]
+    assert events == ["publish", "callback"]
+    assert message.acked is True
+
+
+async def test_on_exhausted_fires_for_permanent_message() -> None:
+    events: list[str] = []
+    channel = _FakeChannel(events)
+    seen: list[tuple[dict[str, Any] | None, Exception]] = []
+
+    async def on_exhausted(payload: dict[str, Any] | None, error: Exception) -> None:
+        seen.append((payload, error))
+
+    async def handler(payload: dict[str, Any]) -> None:
+        raise PermanentMessageError("invalid payload")
+
+    consumer = QueueConsumer(
+        cast(Any, channel),
+        "test.queue",
+        handler,
+        retry_policy=RetryPolicy(max_attempts=5),
+        on_exhausted=on_exhausted,
+    )
+    message = _FakeMessage(b'{"bad": true}')
+    await consumer._handle_failure(cast(Any, message), PermanentMessageError("invalid payload"), permanent=True)
+
+    assert len(seen) == 1
+    assert seen[0][0] == {"bad": True}
+    assert isinstance(seen[0][1], PermanentMessageError)
+    assert channel.default_exchange.published[0][1] == "test.queue.dlq"
+    assert message.acked is True
+
+
+async def test_on_exhausted_callback_error_does_not_block_ack() -> None:
+    events: list[str] = []
+    channel = _FakeChannel(events)
+
+    async def on_exhausted(payload: dict[str, Any] | None, error: Exception) -> None:
+        raise RuntimeError("callback failed")
+
+    async def handler(payload: dict[str, Any]) -> None:
+        raise RuntimeError("handler failed")
+
+    consumer = QueueConsumer(
+        cast(Any, channel),
+        "test.queue",
+        handler,
+        retry_policy=RetryPolicy(max_attempts=1),
+        on_exhausted=on_exhausted,
+    )
+    message = _FakeMessage(b'{"hello": "world"}')
+    await consumer._handle_failure(cast(Any, message), RuntimeError("handler failed"))
+
+    assert channel.default_exchange.published[0][1] == "test.queue.dlq"
+    assert message.acked is True
+
+
+async def test_on_exhausted_not_fired_before_exhaustion() -> None:
+    events: list[str] = []
+    channel = _FakeChannel(events)
+    calls = 0
+
+    async def on_exhausted(payload: dict[str, Any] | None, error: Exception) -> None:
+        nonlocal calls
+        calls += 1
+
+    async def handler(payload: dict[str, Any]) -> None:
+        raise RuntimeError("handler failed")
+
+    consumer = QueueConsumer(
+        cast(Any, channel),
+        "test.queue",
+        handler,
+        retry_policy=RetryPolicy(max_attempts=5),
+        on_exhausted=on_exhausted,
+    )
+    message = _FakeMessage(b'{"hello": "world"}')
+    await consumer._handle_failure(cast(Any, message), RuntimeError("handler failed"))
+
+    assert calls == 0
+    assert channel.default_exchange.published[0][1] == "test.queue.retry"
+    assert message.acked is True
+
+
+def test_message_context_carries_attempts() -> None:
+    message = Mock()
+    message.message_id = "event-9"
+    message.headers = {ATTEMPTS_HEADER: 3}
+
+    context = message_context_of(message)
+
+    assert context.attempts == 3
