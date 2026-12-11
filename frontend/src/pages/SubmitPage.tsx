@@ -1,17 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 
 import { ApiError } from '../api/client'
-import {
-  createSubmission,
-  fetchSubmission,
-  fetchSubmissions,
-  patchSubmissionText,
-} from '../api/submissions'
+import { createSubmission, fetchSubmissions, patchSubmissionText } from '../api/submissions'
 import type { SubmissionStatus } from '../api/types'
 import { fetchVips } from '../api/vips'
 import { useAuth } from '../auth/AuthContext'
+import { useSubmissionDetail } from '../hooks/useSubmissionDetail'
 import { canEditIncidents, formatDateTime } from '../lib/format'
 
 const TERMINAL_STATUSES: SubmissionStatus[] = ['published', 'needs_text', 'failed']
@@ -39,10 +35,7 @@ function StatusChip({ status }: { status: SubmissionStatus }) {
 }
 
 function SubmissionIncidentLink({ submissionId }: { submissionId: string }) {
-  const query = useQuery({
-    queryKey: ['submission', submissionId],
-    queryFn: () => fetchSubmission(submissionId),
-  })
+  const query = useSubmissionDetail(submissionId, true)
   const incident = query.data?.incident
   if (!incident) {
     return null
@@ -65,6 +58,7 @@ export function SubmitPage() {
   const [missingText, setMissingText] = useState('')
   const [createError, setCreateError] = useState<string | null>(null)
   const [patchError, setPatchError] = useState<string | null>(null)
+  const activeRefreshKeyRef = useRef<string | null>(null)
 
   const canSubmit = canEditIncidents(role)
 
@@ -80,15 +74,22 @@ export function SubmitPage() {
     enabled: canSubmit,
   })
 
-  const detailQuery = useQuery({
-    queryKey: ['submission', activeSubmissionId],
-    queryFn: () => fetchSubmission(activeSubmissionId as string),
-    enabled: Boolean(activeSubmissionId),
-    refetchInterval: (query) => {
-      const status = query.state.data?.submission.status
-      return status && TERMINAL_STATUSES.includes(status) ? false : 5_000
-    },
-  })
+  const detailQuery = useSubmissionDetail(activeSubmissionId, Boolean(activeSubmissionId))
+
+  useEffect(() => {
+    const status = detailQuery.data?.submission.status
+    if (!activeSubmissionId || !status) {
+      return
+    }
+    const refreshKey = `${activeSubmissionId}:${status}:${detailQuery.data?.incident?.id ?? ''}`
+    if (activeRefreshKeyRef.current === refreshKey) {
+      return
+    }
+    activeRefreshKeyRef.current = refreshKey
+    if (TERMINAL_STATUSES.includes(status)) {
+      void queryClient.invalidateQueries({ queryKey: ['submissions'] })
+    }
+  }, [activeSubmissionId, detailQuery.data, queryClient])
 
   const createMutation = useMutation({
     mutationFn: () =>
@@ -110,15 +111,17 @@ export function SubmitPage() {
 
   const patchMutation = useMutation({
     mutationFn: (text: string) => patchSubmissionText(activeSubmissionId as string, text),
-    onSuccess: async () => {
+    onSuccess: () => {
       setPatchError(null)
       setMissingText('')
+    },
+    onError: (caught) => setPatchError(errorMessage(caught, 'Could not save the text')),
+    onSettled: async () => {
       if (activeSubmissionId) {
         await queryClient.invalidateQueries({ queryKey: ['submission', activeSubmissionId] })
       }
       await queryClient.invalidateQueries({ queryKey: ['submissions'] })
     },
-    onError: (caught) => setPatchError(errorMessage(caught, 'Could not save the text')),
   })
 
   const handleSubmit = (event: FormEvent) => {
@@ -261,7 +264,7 @@ export function SubmitPage() {
               ) : null}
             </form>
           ) : null}
-          {patchError && active.status !== 'needs_text' ? (
+          {patchError && active.status !== 'needs_text' && !(active.status === 'failed' && active.error) ? (
             <p role="alert" className="mt-2 text-sm text-red-600">
               {patchError}
             </p>

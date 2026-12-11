@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -167,6 +167,90 @@ describe('SubmitPage', () => {
     expect(screen.getAllByTestId('submission-status').map((chip) => chip.textContent)).toContain('published')
   })
 
+  it('keeps polling after published until the incident appears, then stops', async () => {
+    vi.useFakeTimers()
+    try {
+      let phase: 'needs_text' | 'published' = 'needs_text'
+      let publishedFetches = 0
+      vi.mocked(createSubmission).mockResolvedValue(submission('queued'))
+      vi.mocked(fetchSubmission).mockImplementation(async () => {
+        if (phase === 'needs_text') {
+          return detail('needs_text')
+        }
+        publishedFetches += 1
+        return publishedFetches === 1 ? detail('published') : detail('published', incident)
+      })
+      vi.mocked(patchSubmissionText).mockImplementation(async () => {
+        phase = 'published'
+        return submission('published')
+      })
+      vi.mocked(fetchSubmissions).mockResolvedValue([])
+      renderSubmit()
+
+      const flush = async () => {
+        for (let i = 0; i < 25; i += 1) {
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1)
+          })
+        }
+      }
+      await flush()
+      fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://example.test/post' } })
+      fireEvent.submit(screen.getByRole('button', { name: 'Submit' }).closest('form') as HTMLFormElement)
+      await flush()
+      expect(createSubmission).toHaveBeenCalledTimes(1)
+      expect(fetchSubmission).toHaveBeenCalledTimes(1)
+
+      fireEvent.change(screen.getByLabelText('Provide the post text'), { target: { value: 'the missing text' } })
+      fireEvent.submit(screen.getByRole('button', { name: 'Submit text' }).closest('form') as HTMLFormElement)
+      await flush()
+
+      expect(patchSubmissionText).toHaveBeenCalledWith('submission-1', 'the missing text')
+      expect(screen.queryByRole('link', { name: 'View incident' })).not.toBeInTheDocument()
+      expect(screen.getByTestId('submission-status')).toHaveTextContent('published')
+      const fetchesAfterPublished = vi.mocked(fetchSubmission).mock.calls.length
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      await flush()
+
+      const link = screen.getByRole('link', { name: 'View incident' })
+      expect(link).toHaveAttribute('href', '/incidents/incident-9')
+      expect(vi.mocked(fetchSubmission).mock.calls.length).toBeGreaterThan(fetchesAfterPublished)
+      const fetchesAfterIncident = vi.mocked(fetchSubmission).mock.calls.length
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000)
+      })
+      expect(vi.mocked(fetchSubmission).mock.calls.length).toBe(fetchesAfterIncident)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('invalidates the submissions list when the active detail reaches published', async () => {
+    const user = userEvent.setup()
+    let listFetches = 0
+    vi.mocked(createSubmission).mockResolvedValue(submission('queued'))
+    vi.mocked(fetchSubmission).mockResolvedValue(detail('published', incident))
+    vi.mocked(fetchSubmissions).mockImplementation(async () => {
+      listFetches += 1
+      return [listFetches <= 2 ? submission('queued') : submission('published')]
+    })
+    renderSubmit()
+
+    await user.type(await screen.findByLabelText('URL'), 'https://example.test/post')
+    await user.click(screen.getByRole('button', { name: 'Submit' }))
+
+    await waitFor(() => {
+      expect(listFetches).toBeGreaterThanOrEqual(3)
+      const rowStatuses = screen.getAllByTestId('submission-status').map((chip) => chip.textContent)
+      expect(rowStatuses).toContain('published')
+      expect(rowStatuses).not.toContain('queued')
+    })
+  })
+
   it('renders submitted rows with statuses and incident links from detail resolution', async () => {
     vi.mocked(fetchSubmissions).mockResolvedValue([submission('published'), submission('queued', { id: 'submission-2' })])
     vi.mocked(fetchSubmission).mockImplementation(async (id: string) =>
@@ -206,6 +290,35 @@ describe('SubmitPage', () => {
     await user.click(screen.getByRole('button', { name: 'Submit text' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent('missing profile handle')
+  })
+
+  it('refetches detail after a missing-handle PATCH 422 and shows the failed state', async () => {
+    const user = userEvent.setup()
+    let phase: 'needs_text' | 'failed' = 'needs_text'
+    vi.mocked(createSubmission).mockResolvedValue(submission('queued'))
+    vi.mocked(fetchSubmission).mockImplementation(async () =>
+      phase === 'needs_text'
+        ? detail('needs_text')
+        : detail('failed', null, { error: 'missing profile handle' }),
+    )
+    vi.mocked(patchSubmissionText).mockImplementation(async () => {
+      phase = 'failed'
+      throw new ApiError(422, 'missing profile handle')
+    })
+    vi.mocked(fetchSubmissions).mockResolvedValue([])
+    renderSubmit()
+
+    await user.type(await screen.findByLabelText('URL'), 'https://example.test/profile')
+    await user.click(screen.getByRole('button', { name: 'Submit' }))
+
+    await user.type(await screen.findByLabelText('Provide the post text'), 'some text')
+    await user.click(screen.getByRole('button', { name: 'Submit text' }))
+
+    await waitFor(() => expect(vi.mocked(fetchSubmission).mock.calls.length).toBeGreaterThanOrEqual(2))
+    await waitFor(() => expect(screen.queryByLabelText('Provide the post text')).not.toBeInTheDocument())
+    expect(screen.getByTestId('submission-status')).toHaveTextContent('failed')
+    expect(await screen.findByRole('alert')).toHaveTextContent('missing profile handle')
+    expect(screen.queryByRole('button', { name: 'Submit text' })).not.toBeInTheDocument()
   })
 
   it('shows a failed submission error from the detail payload', async () => {
