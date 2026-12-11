@@ -9,14 +9,20 @@ transaction, and the worker publishes one ``media.analyzed`` event per
 finishing image job (per-job rather than per-item, flagged in WP-21). Each
 medium's OCR text is stored as a schema-free ``media/{sha}.ocr`` segment in
 the media bucket before that transaction; inside it the worker locks the
-item row, re-reads all of the item's media rows in ``first_seen_at``, ``id``
-order (the media table has no ``created_at`` column), and rebuilds
-``items.ocr_text`` from every segment, appending the current job's segment
-when its sha has no row for this item (a repost dedup hit), so redelivery
-recomputes an identical aggregate. Video rows extract ephemeral ffmpeg
-keyframes: each frame is
-hashed, embedded, OCR'd, and matched in memory through a detached media
-value (no frame rows exist), frame OCR is appended into the video's segment,
+item row and rebuilds ``items.ocr_text`` from a per-item segment index
+(``media/item-{item_id}.ocr-index.json`` in the media bucket: segment shas
+in append order). The index is seeded once from the item's own media rows
+in ``first_seen_at``, ``id`` order (the media table has no ``created_at``
+column) when absent, the current job's sha is appended if missing, segment
+texts are joined in index order (missing segments are skipped), the index
+is written back inside the transaction before commit (a rollback after
+that put still converges on the next rebuild, because the index and the
+segments are the durable manifest), and the published ``media.analyzed``
+``ocr_text`` is the same aggregate string persisted to the item, so a
+repost keeps segments contributed by earlier jobs for the same item.
+Video rows extract ephemeral ffmpeg keyframes: each frame is hashed, embedded,
+OCR'd, and matched in memory through a detached media value (no frame rows
+exist), frame OCR is appended into the video's segment,
 and a video job with extracted frames publishes ``media.analyzed`` like an
 image; a video with no extracted frames logs and publishes nothing.
 Fingerprinting deviates from the design's ``imagehash`` naming: it uses
@@ -143,6 +149,12 @@ def _ocr_segment_key(content_sha256: str) -> str:
     """Build the per-media OCR segment key: ``media/{sha256}.ocr``."""
 
     return f"{media_object_key(content_sha256)}.ocr"
+
+
+def _ocr_index_key(item_id: uuid.UUID) -> str:
+    """Build the per-item OCR segment index key: ``media/item-{item_id}.ocr-index.json``."""
+
+    return f"media/item-{item_id}.ocr-index.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +320,33 @@ class MediaService:
         text = raw.decode("utf-8", errors="ignore")
         return text if text else None
 
+    def _load_ocr_index(self, item_id: uuid.UUID) -> list[str] | None:
+        """Load the per-item segment index, or None when no index object exists yet."""
+
+        try:
+            raw = self._storage.get_bytes(self._storage.media_bucket, _ocr_index_key(item_id))
+        except MissingObjectError:
+            return None
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, list) or not all(isinstance(entry, str) for entry in parsed):
+            raise ValueError(f"invalid OCR index for item {item_id}")
+        return list(dict.fromkeys(parsed))
+
+    def _write_ocr_index(self, item_id: uuid.UUID, index: list[str]) -> None:
+        """Persist the per-item segment index; failures propagate so the transaction rolls back."""
+
+        self._storage.put_bytes(
+            self._storage.media_bucket,
+            _ocr_index_key(item_id),
+            json.dumps(index).encode("utf-8"),
+            content_type="application/json",
+        )
+
+    def _segment_present(self, content_sha256: str) -> bool:
+        """Return whether a non-empty OCR segment object exists for the sha."""
+
+        return self._read_ocr_segment(content_sha256) is not None
+
     def _rebuild_ocr_aggregate(
         self,
         session: Session,
@@ -315,23 +354,54 @@ class MediaService:
         *,
         current_sha256: str | None = None,
         current_text: str | None = None,
-    ) -> None:
-        rows = session.execute(
-            select(Media).where(Media.item_id == item.id).order_by(Media.first_seen_at, Media.id)
-        ).scalars()
+    ) -> str:
+        """Rebuild ``items.ocr_text`` from the per-item segment index and return the aggregate.
+
+        The caller must hold the item row ``FOR UPDATE``. When no index
+        object exists yet it is seeded from the item's own media rows in
+        ``first_seen_at``, ``id`` order, keeping only shas whose segment
+        object exists. The current job's sha is then appended when absent
+        and its segment is present (written before this transaction).
+        Segment texts are joined in index order, skipping missing
+        segments with a log line. The index is written back before the
+        transaction commits: if the transaction then rolls back, the next
+        rebuild recomputes the same aggregate from the durable index and
+        segments; if the index put itself fails, the exception rolls the
+        transaction back for retry. The returned string is the persisted
+        aggregate, truncated to the configured cap, for the event payload.
+        """
+
+        index = self._load_ocr_index(item.id)
+        if index is None:
+            index = []
+            rows = session.execute(
+                select(Media).where(Media.item_id == item.id).order_by(Media.first_seen_at, Media.id)
+            ).scalars()
+            for row in rows:
+                if self._segment_present(row.content_sha256):
+                    index.append(row.content_sha256)
+        if (
+            current_sha256 is not None
+            and current_sha256 not in index
+            and (current_text or self._segment_present(current_sha256))
+        ):
+            index.append(current_sha256)
         segments: list[str] = []
-        represented: set[str] = set()
-        for row in rows:
-            represented.add(row.content_sha256)
-            text = self._read_ocr_segment(row.content_sha256)
+        for segment_sha256 in index:
+            text = self._read_ocr_segment(segment_sha256)
             if text:
                 segments.append(text)
-        if current_sha256 is not None and current_sha256 not in represented:
-            text = current_text or self._read_ocr_segment(current_sha256)
-            if text:
-                segments.append(text)
-        item.ocr_text = "\n".join(segments)[: self._settings.media_ocr_max_chars] or None
+            else:
+                self.log.info(
+                    "ocr_segment_missing",
+                    item_id=str(item.id),
+                    content_sha256=segment_sha256,
+                )
+        aggregate = "\n".join(segments)[: self._settings.media_ocr_max_chars]
+        self._write_ocr_index(item.id, index)
+        item.ocr_text = aggregate or None
         session.flush()
+        return aggregate
 
     def _locked_anchor_item(self, session: Session, item_id: uuid.UUID) -> Item:
         anchor_item = session.execute(select(Item).where(Item.id == item_id).with_for_update()).scalar_one_or_none()
@@ -458,7 +528,7 @@ class MediaService:
             if row is None or job.item_id is None:
                 return None
             anchor_item = self._locked_anchor_item(session, job.item_id)
-            self._rebuild_ocr_aggregate(
+            aggregate = self._rebuild_ocr_aggregate(
                 session, anchor_item, current_sha256=content_sha256, current_text=segment or None
             )
             vip_links: list[MediaVipLink] = []
@@ -496,7 +566,7 @@ class MediaService:
                 item_id=anchor_item.id,
                 vip_links=[best_links[vip_id] for vip_id in sorted(best_links, key=str)],
                 repurposed=unique_repurposed,
-                ocr_text=anchor_item.ocr_text,
+                ocr_text=aggregate or None,
             )
 
     def _fingerprint_and_match(
@@ -520,7 +590,9 @@ class MediaService:
                 row.embedding = list(embedding)
             session.flush()
             anchor_item = self._locked_anchor_item(session, job.item_id)
-            self._rebuild_ocr_aggregate(session, anchor_item, current_sha256=content_sha256, current_text=ocr_text)
+            aggregate = self._rebuild_ocr_aggregate(
+                session, anchor_item, current_sha256=content_sha256, current_text=ocr_text
+            )
             result = apply_media_matches(
                 session,
                 media=row,
@@ -531,7 +603,7 @@ class MediaService:
                 item_id=anchor_item.id,
                 vip_links=result.vip_links,
                 repurposed=result.repurposed,
-                ocr_text=anchor_item.ocr_text,
+                ocr_text=aggregate or None,
             )
 
     def _cap_for(self, media_type: MediaType) -> int:

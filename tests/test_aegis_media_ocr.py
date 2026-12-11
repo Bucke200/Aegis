@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 import uuid
@@ -81,11 +82,14 @@ class _FakeStorage:
         self.objects: dict[tuple[str, str], bytes] = {}
         self._lock = threading.Lock()
         self.failing_put_ocr = False
+        self.failing_put_index = False
         self.failing_get_keys: set[str] = set()
 
     def put_bytes(self, bucket: str, object_key: str, data: bytes, **kwargs: Any) -> StoredObject:
         if self.failing_put_ocr and object_key.endswith(".ocr"):
             raise RuntimeError("storage write boom")
+        if self.failing_put_index and object_key.endswith(".ocr-index.json"):
+            raise RuntimeError("storage index write boom")
         with self._lock:
             self.objects[(bucket, object_key)] = bytes(data)
         return StoredObject(bucket=bucket, object_key=object_key, sha256=sha256_hex(data), size=len(data))
@@ -283,6 +287,13 @@ def _item_ocr_text(db_session: Session, item_id: uuid.UUID) -> str | None:
     return db_session.execute(select(Item.ocr_text).where(Item.id == item_id)).scalar_one()
 
 
+def _ocr_index(storage: _FakeStorage, item_id: uuid.UUID) -> list[str]:
+    raw = storage.objects[(storage.media_bucket, f"media/item-{item_id}.ocr-index.json")]
+    parsed = json.loads(raw.decode())
+    assert isinstance(parsed, list)
+    return [str(entry) for entry in parsed]
+
+
 def _expected_aggregate(db_session: Session, item_id: uuid.UUID, storage: _FakeStorage) -> str:
     db_session.rollback()
     db_session.expire_all()
@@ -443,14 +454,25 @@ async def test_concurrent_jobs_converge_to_sequential_aggregate(db_session: Sess
 
         expected = _expected_aggregate(db_session, item.id, storage)
         assert set(expected.split("\n")) == {"concurrent one", "concurrent two"}
-        assert _item_ocr_text(db_session, item.id) == expected
+        aggregate = _item_ocr_text(db_session, item.id)
+        assert aggregate is not None
+        assert set(aggregate.split("\n")) == {"concurrent one", "concurrent two"}
+        assert len(aggregate.split("\n")) == 2
         assert len(published) == 2
         assert all(event.ocr_text for event in published)
-        assert expected in {event.ocr_text for event in published}
+        assert any(
+            event.ocr_text is not None and set(event.ocr_text.split("\n")) == {"concurrent one", "concurrent two"}
+            for event in published
+        )
+        assert set(_ocr_index(storage, item.id)) == {sha256_hex(first), sha256_hex(second)}
+        assert len(_ocr_index(storage, item.id)) == 2
 
         await service.handle(job1)
         await service.handle(job2)
-        assert _item_ocr_text(db_session, item.id) == expected
+        redelivered = _item_ocr_text(db_session, item.id)
+        assert redelivered is not None
+        assert set(redelivered.split("\n")) == {"concurrent one", "concurrent two"}
+        assert len(redelivered.split("\n")) == 2
     finally:
         _cleanup(db_session, sink)
 
@@ -764,5 +786,161 @@ async def test_reposted_image_ocr_contributes_to_repost_item(db_session: Session
         )
         assert "text_lexicon" in detectors
         assert "text_intent_llm" in detectors
+
+        second_body = _png_bytes(24)
+        second_text = "second shared segment text"
+        service_with_second = _service(
+            pg_engine,
+            bodies={
+                "https://cdn.example.invalid/shared.png": body,
+                "https://cdn.example.invalid/shared2.png": second_body,
+            },
+            storage=storage,
+            ocr_engine=_FakeOcrEngine({sha256_hex(body): text, sha256_hex(second_body): second_text}),
+            published=published,
+        )
+        await service_with_second.handle(
+            _job_payload(first_item.id, "https://cdn.example.invalid/shared2.png", MediaType.IMAGE)
+        )
+        await service_with_second.handle(
+            _job_payload(repost_item.id, "https://cdn.example.invalid/shared2.png", MediaType.IMAGE)
+        )
+        repost_aggregate = _item_ocr_text(db_session, repost_item.id)
+        assert repost_aggregate is not None
+        assert set(repost_aggregate.split("\n")) == {text, second_text}
+        assert len(repost_aggregate.split("\n")) == 2
+        assert published[-1].ocr_text == repost_aggregate
+        assert _ocr_index(storage, repost_item.id) == [sha256_hex(body), sha256_hex(second_body)]
+
+        await service_with_second.handle(
+            _job_payload(repost_item.id, "https://cdn.example.invalid/shared.png", MediaType.IMAGE)
+        )
+        after_redelivery = _item_ocr_text(db_session, repost_item.id)
+        assert after_redelivery is not None
+        assert set(after_redelivery.split("\n")) == {text, second_text}
+        assert len(after_redelivery.split("\n")) == 2
+        assert _ocr_index(storage, repost_item.id) == [sha256_hex(body), sha256_hex(second_body)]
+
+        await service_with_second.handle(
+            _job_payload(first_item.id, "https://cdn.example.invalid/shared.png", MediaType.IMAGE)
+        )
+        first_aggregate = _item_ocr_text(db_session, first_item.id)
+        assert first_aggregate is not None
+        assert set(first_aggregate.split("\n")) == {text, second_text}
+        assert len(first_aggregate.split("\n")) == 2
+    finally:
+        _cleanup(db_session, sink)
+
+
+@DB_REQUIRED
+async def test_repost_aggregate_unions_segments_in_append_order(db_session: Session, pg_engine: Engine) -> None:
+    sink: dict[str, Any] = {}
+    published: list[MediaAnalyzedEvent] = []
+    try:
+        bodies = {
+            "https://cdn.example.invalid/alpha.png": _png_bytes(31),
+            "https://cdn.example.invalid/bravo.png": _png_bytes(32),
+            "https://cdn.example.invalid/charlie.png": _png_bytes(33),
+            "https://cdn.example.invalid/delta.png": _png_bytes(34),
+        }
+        texts = {
+            sha256_hex(bodies["https://cdn.example.invalid/alpha.png"]): "alpha segment",
+            sha256_hex(bodies["https://cdn.example.invalid/bravo.png"]): "bravo segment",
+            sha256_hex(bodies["https://cdn.example.invalid/charlie.png"]): "charlie segment",
+            sha256_hex(bodies["https://cdn.example.invalid/delta.png"]): "delta segment",
+        }
+        urls = {
+            "https://cdn.example.invalid/alpha.png": "alpha",
+            "https://cdn.example.invalid/bravo.png": "bravo",
+            "https://cdn.example.invalid/charlie.png": "charlie",
+            "https://cdn.example.invalid/delta.png": "delta",
+        }
+        storage = _FakeStorage()
+        service = _service(
+            pg_engine,
+            bodies=bodies,
+            storage=storage,
+            ocr_engine=_FakeOcrEngine(texts),
+            published=published,
+        )
+
+        def sha_for(name: str) -> str:
+            url = next(key for key, value in urls.items() if value == name)
+            return sha256_hex(bodies[url])
+
+        def url_for(name: str) -> str:
+            return next(key for key, value in urls.items() if value == name)
+
+        for name in ("alpha", "bravo", "charlie"):
+            owner = _create_item(db_session, sink)
+            await service.handle(_job_payload(owner.id, url_for(name), MediaType.IMAGE))
+
+        for order in (("alpha", "bravo", "charlie"), ("charlie", "alpha", "bravo"), ("bravo", "charlie", "alpha")):
+            target = _create_item(db_session, sink)
+            for name in order:
+                await service.handle(_job_payload(target.id, url_for(name), MediaType.IMAGE))
+                aggregate = _item_ocr_text(db_session, target.id)
+                assert aggregate is not None
+                seen_names = order[: order.index(name) + 1]
+                assert set(aggregate.split("\n")) == {texts[sha_for(seen)] for seen in seen_names}
+                assert len(aggregate.split("\n")) == len(seen_names)
+                assert published[-1].ocr_text == aggregate
+            assert _ocr_index(storage, target.id) == [sha_for(name) for name in order]
+
+            for name in (order[0], order[-1]):
+                await service.handle(_job_payload(target.id, url_for(name), MediaType.IMAGE))
+                aggregate = _item_ocr_text(db_session, target.id)
+                assert aggregate is not None
+                assert set(aggregate.split("\n")) == {texts[sha_for(seen)] for seen in order}
+                assert len(aggregate.split("\n")) == 3
+                assert _ocr_index(storage, target.id) == [sha_for(name) for name in order]
+
+        mixed = _create_item(db_session, sink)
+        await service.handle(_job_payload(mixed.id, url_for("delta"), MediaType.IMAGE))
+        await service.handle(_job_payload(mixed.id, url_for("alpha"), MediaType.IMAGE))
+        await service.handle(_job_payload(mixed.id, url_for("bravo"), MediaType.IMAGE))
+        await service.handle(_job_payload(mixed.id, url_for("delta"), MediaType.IMAGE))
+        aggregate = _item_ocr_text(db_session, mixed.id)
+        assert aggregate is not None
+        assert set(aggregate.split("\n")) == {"alpha segment", "bravo segment", "delta segment"}
+        assert len(aggregate.split("\n")) == 3
+        assert _ocr_index(storage, mixed.id) == [sha_for("delta"), sha_for("alpha"), sha_for("bravo")]
+    finally:
+        _cleanup(db_session, sink)
+
+
+@DB_REQUIRED
+async def test_ocr_index_write_failure_rolls_back_aggregate(db_session: Session, pg_engine: Engine) -> None:
+    sink: dict[str, Any] = {}
+    published: list[MediaAnalyzedEvent] = []
+    try:
+        item = _create_item(db_session, sink)
+        first, second = _png_bytes(41), _png_bytes(42)
+        storage = _FakeStorage()
+        service = _service(
+            pg_engine,
+            bodies={
+                "https://cdn.example.invalid/index1.png": first,
+                "https://cdn.example.invalid/index2.png": second,
+            },
+            storage=storage,
+            ocr_engine=_FakeOcrEngine({sha256_hex(first): "index first", sha256_hex(second): "index second"}),
+            published=published,
+        )
+        await service.handle(_job_payload(item.id, "https://cdn.example.invalid/index1.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, item.id) == "index first"
+
+        storage.failing_put_index = True
+        with pytest.raises(RuntimeError, match="storage index write boom"):
+            await service.handle(_job_payload(item.id, "https://cdn.example.invalid/index2.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, item.id) == "index first"
+        assert len(published) == 1
+
+        storage.failing_put_index = False
+        await service.handle(_job_payload(item.id, "https://cdn.example.invalid/index2.png", MediaType.IMAGE))
+        aggregate = _item_ocr_text(db_session, item.id)
+        assert aggregate is not None
+        assert set(aggregate.split("\n")) == {"index first", "index second"}
+        assert _ocr_index(storage, item.id) == [sha256_hex(first), sha256_hex(second)]
     finally:
         _cleanup(db_session, sink)
