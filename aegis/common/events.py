@@ -9,7 +9,8 @@ producer is upgraded, so ``parse_incident_event`` defaults the missing fields to
 
 ``MediaAnalyzedEvent`` deviates from the design's literal "when an item's media
 jobs finish" wording: the media worker publishes one event per finishing image
-job instead of one per item. There is no attachment-state schema to know when
+job, or per finishing video job once keyframes were extracted (WP-22), instead
+of one per item. There is no attachment-state schema to know when
 the last job for an item has finished, skipped jobs carry nothing, and each
 event is an idempotent re-score trigger in the analysis worker, so N events for
 an N-media item are safe (flagged in WP-21).
@@ -135,13 +136,14 @@ class RepurposedMediaRef(BaseModel):
 
 
 class MediaAnalyzedEvent(BaseModel):
-    """Schema 1 completion signal for one finishing image job.
+    """Schema 1 completion signal for one finishing image or video job.
 
-    ``ocr_text`` is a slot only in WP-21: WP-22 payloads carrying OCR text parse
-    here today, and the analysis worker must not run text detection on it until
-    WP-22 wires that up. ``vip_links`` and ``repurposed`` describe what the
-    media job's transaction inserted; the analysis worker rebuilds its scoring
-    context from the database rather than trusting these lists.
+    ``ocr_text`` carries the item's full OCR aggregate as of this job (WP-22);
+    the analysis worker reads ``items.ocr_text`` from the database for text
+    detection and treats this slot as contract/debug payload. ``vip_links``
+    and ``repurposed`` describe what the media job's transaction inserted; the
+    analysis worker rebuilds its scoring context from the database rather than
+    trusting these lists.
     """
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)

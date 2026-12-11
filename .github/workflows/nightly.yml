@@ -120,6 +120,8 @@ jobs:
           enable-cache: true
       - name: Install dependencies
         run: uv sync --frozen --group capture
+      - name: Install ffmpeg for the media integration tests
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install Playwright Chromium for the host proxy tests
         run: uv run playwright install --with-deps chromium
       - name: Build the capture image

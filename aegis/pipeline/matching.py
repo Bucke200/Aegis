@@ -246,6 +246,7 @@ def apply_media_matches(
     media: Media,
     item: Item,
     min_gap_hours: float,
+    detail_overrides: dict[str, Any] | None = None,
 ) -> MediaMatchResult:
     """Link reference VIPs and upsert a repurposed detection for one media row."""
 
@@ -319,6 +320,8 @@ def apply_media_matches(
             "phash_distance": earliest_candidate.phash_distance,
             "cosine": round(earliest_candidate.cosine, 6) if earliest_candidate.cosine is not None else None,
         }
+        if detail_overrides:
+            details.update(detail_overrides)
         existing_detection = session.execute(
             select(Detection).where(
                 Detection.item_id == item.id,
@@ -364,6 +367,38 @@ def apply_media_matches(
     return MediaMatchResult(vip_links=vip_links, repurposed=repurposed)
 
 
+def apply_frame_media_matches(
+    session: Session,
+    *,
+    media: Media,
+    item: Item,
+    min_gap_hours: float,
+    source_media_id: uuid.UUID,
+    frame_index: int,
+) -> MediaMatchResult:
+    """Match one ephemeral video frame carried by a detached, unsaved Media value.
+
+    The frame is never persisted: its phash/dhash/embedding live only on the
+    detached value for this call, while any links and the repurposed
+    detection are written exactly as for an image, with the detection
+    details annotated by ``source_media_id`` and ``frame_index``. The
+    detached value's random id must not leak into the details either, so
+    ``media_id`` is overridden to the real source row id.
+    """
+
+    return apply_media_matches(
+        session,
+        media=media,
+        item=item,
+        min_gap_hours=min_gap_hours,
+        detail_overrides={
+            "media_id": str(source_media_id),
+            "source_media_id": str(source_media_id),
+            "frame_index": frame_index,
+        },
+    )
+
+
 __all__ = [
     "CLIP_COSINE_DISTANCE_MAX",
     "CLIP_COSINE_MIN",
@@ -373,6 +408,7 @@ __all__ = [
     "REPURPOSED_MODEL_VERSION",
     "MediaMatchResult",
     "MediaAnalyzedEvent",
+    "apply_frame_media_matches",
     "apply_media_matches",
     "clip_match_confidence",
     "cosine_similarity",
