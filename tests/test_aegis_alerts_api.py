@@ -562,6 +562,25 @@ def test_user_scope_rule_rejects_secondary_recipient(client: TestClient, context
 
 
 @DB_REQUIRED
+def test_scope_change_without_scope_id_is_rejected(client: TestClient, context: dict[str, Any]) -> None:
+    vip_a_rule = str(context["rules"]["vip_a"])
+    analyst_rule = str(context["rules"]["analyst_user"])
+
+    to_user = client.patch(f"/alerts/rules/{vip_a_rule}", json={"scope": "user"}, headers=_auth(context, "admin"))
+    assert to_user.status_code == 422, to_user.text
+
+    to_vip = client.patch(f"/alerts/rules/{analyst_rule}", json={"scope": "vip"}, headers=_auth(context, "analyst"))
+    assert to_vip.status_code == 422, to_vip.text
+
+    unchanged = client.patch(
+        f"/alerts/rules/{analyst_rule}", json={"name": "Same scope"}, headers=_auth(context, "analyst")
+    )
+    assert unchanged.status_code == 200, unchanged.text
+    assert unchanged.json()["scope"] == "user"
+    assert unchanged.json()["scope_id"] == str(context["user_ids"]["analyst"])
+
+
+@DB_REQUIRED
 def test_rule_scope_change_to_user_needs_cleared_secondary(client: TestClient, context: dict[str, Any]) -> None:
     vip_a_rule = str(context["rules"]["vip_a"])
     seeded = client.patch(

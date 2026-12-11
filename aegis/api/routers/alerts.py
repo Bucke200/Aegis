@@ -277,6 +277,9 @@ def update_rule(
 
     rule = _manageable_rule(session, user, rule_id)
     supplied = payload.model_fields_set
+    scope_changed = "scope" in supplied and payload.scope is not None and payload.scope is not rule.scope
+    if scope_changed and ("scope_id" not in supplied or payload.scope_id is None):
+        raise HTTPException(422, "scope_id is required when the scope changes")
     effective_scope = payload.scope if "scope" in supplied and payload.scope is not None else rule.scope
     effective_scope_id = rule.scope_id
     if "scope_id" in supplied and payload.scope_id is not None:
