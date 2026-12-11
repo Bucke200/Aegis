@@ -48,7 +48,7 @@ export function AlertRulesPage() {
     onSuccess: invalidate,
   })
   const deleteMutation = useMutation({
-    mutationFn: deleteRule,
+    mutationFn: (ruleId: string) => deleteRule(ruleId),
     onSuccess: invalidate,
     onError: (caught) => setError(caught instanceof ApiError ? caught.detail : 'Could not delete the alert rule'),
   })
