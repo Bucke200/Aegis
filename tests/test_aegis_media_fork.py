@@ -6,16 +6,22 @@ import json
 import os
 import uuid
 from datetime import UTC, datetime
+from io import BytesIO
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
-from sqlalchemy import delete, func, select, text
+from PIL import Image
+from sqlalchemy import Engine, delete, func, select, text
 from sqlalchemy.orm import Session
 
 from aegis.collectors.synthetic import SyntheticConfig, generate
+from aegis.common.config import Settings
 from aegis.common.events import MediaAnalyzedEvent, MediaJob, MediaJobKind
+from aegis.common.images import hash_image
 from aegis.common.messaging import PermanentMessageError
-from aegis.common.models.collected import Account, Item, ItemVip
+from aegis.common.models.collected import Account, Item, ItemVip, Media
 from aegis.common.models.enums import (
     DetectionScope,
     DiscoveredVia,
@@ -23,11 +29,15 @@ from aegis.common.models.enums import (
     ItemType,
     MatchSource,
     MediaType,
+    ReferenceMediaKind,
     Source,
 )
 from aegis.common.models.incidents import Detection, Incident, IncidentEvent
-from aegis.common.models.reference import VIP
+from aegis.common.models.reference import VIP, ReferenceMedia
+from aegis.common.safe_fetch import FetchResult
+from aegis.common.storage import StoredObject, media_object_key, sha256_hex
 from aegis.pipeline.analysis import AnalysisWorker, media_jobs_from_payload
+from aegis.pipeline.media import MediaService
 from aegis.pipeline.normalizer import Normalizer
 
 DB_REQUIRED = pytest.mark.skipif(
@@ -160,6 +170,8 @@ def _cleanup_committed(db_session: Session, *, vip_ids: list[uuid.UUID], item_id
             {"item_ids": values},
         )
         db_session.execute(delete(Detection).where(Detection.item_id.in_(item_ids)))
+        db_session.execute(delete(Media).where(Media.item_id.in_(item_ids)))
+        db_session.execute(delete(Media).where(Media.first_seen_item_id.in_(item_ids)))
         db_session.execute(delete(ItemVip).where(ItemVip.item_id.in_(item_ids)))
         account_ids = list(
             db_session.execute(
@@ -170,6 +182,8 @@ def _cleanup_committed(db_session: Session, *, vip_ids: list[uuid.UUID], item_id
         if account_ids:
             db_session.execute(delete(Account).where(Account.id.in_(account_ids)))
     if vip_ids:
+        db_session.execute(delete(Detection).where(Detection.vip_id.in_(vip_ids)))
+        db_session.execute(delete(ReferenceMedia).where(ReferenceMedia.vip_id.in_(vip_ids)))
         db_session.execute(delete(ItemVip).where(ItemVip.vip_id.in_(vip_ids)))
         db_session.execute(delete(VIP).where(VIP.id.in_(vip_ids)))
     db_session.commit()
@@ -285,3 +299,230 @@ async def test_media_analyzed_missing_item_is_permanent(db_session: Session) -> 
     payload = MediaAnalyzedEvent(item_id=uuid.uuid4()).model_dump(mode="json", by_alias=True)
     with pytest.raises(PermanentMessageError):
         await worker.handle_media_analyzed(payload)
+
+
+def _gradient_bytes() -> bytes:
+    image = Image.new("L", (64, 64))
+    pixels = image.load()
+    for x in range(64):
+        for y in range(64):
+            pixels[x, y] = (x * 4 + y * 2) % 256
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _cropped_bytes() -> bytes:
+    image = Image.new("L", (64, 64))
+    pixels = image.load()
+    for x in range(64):
+        for y in range(64):
+            pixels[x, y] = (x * 4 + y * 2) % 256
+    cropped = image.crop((8, 8, 56, 56)).resize((64, 64))
+    buffer = BytesIO()
+    cropped.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class _FakeFetcher:
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+
+    async def fetch(self, url: str, **kwargs: Any) -> FetchResult:
+        return FetchResult(
+            final_url=url,
+            status=200,
+            headers=httpx.Headers({"content-type": "image/png"}),
+            body=self.body,
+            content_type="image/png",
+            redirects=0,
+            peer_ip="203.0.113.10",
+        )
+
+
+class _FakeStorage:
+    media_bucket = "aegis-media"
+
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str], bytes] = {}
+
+    def put_bytes(self, bucket: str, object_key: str, data: bytes, **kwargs: Any) -> StoredObject:
+        self.objects[(bucket, object_key)] = bytes(data)
+        return StoredObject(bucket=bucket, object_key=object_key, sha256=sha256_hex(data), size=len(data))
+
+    def get_bytes(self, bucket: str, object_key: str) -> bytes:
+        return self.objects[(bucket, object_key)]
+
+    def stat_size(self, bucket: str, object_key: str) -> int:
+        return len(self.objects[(bucket, object_key)])
+
+
+class _CleanScanner:
+    async def scan(self, data: bytes) -> Any:
+        return SimpleNamespace(infected=False, virus_name=None)
+
+
+class _ForkFakeEmbedder:
+    def __init__(self) -> None:
+        self.calls: list[bytes] = []
+
+    def embed(self, data: bytes) -> list[float]:
+        self.calls.append(data)
+        return [1.0] + [0.0] * 511
+
+
+@DB_REQUIRED
+async def test_fork_worker_analyzed_incident_end_to_end(db_session: Session, pg_engine: Engine) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    forked: list[MediaJob] = []
+    analyzed_events: list[MediaAnalyzedEvent] = []
+
+    async def publish_job(job: MediaJob) -> None:
+        forked.append(job)
+
+    async def publish_analyzed(event: MediaAnalyzedEvent) -> None:
+        analyzed_events.append(event)
+
+    try:
+        vip = VIP(name=f"Fork E2E VIP {uuid.uuid4().hex[:8]}")
+        db_session.add(vip)
+        db_session.flush()
+        vip_ids.append(vip.id)
+        base_bytes = _gradient_bytes()
+        base_phash, base_dhash = hash_image(base_bytes)
+        reference_key = f"reference/{vip.id}/{sha256_hex(base_bytes)}"
+        db_session.add(
+            ReferenceMedia(
+                vip_id=vip.id,
+                object_key=reference_key,
+                kind=ReferenceMediaKind.PORTRAIT,
+                phash=base_phash,
+                dhash=base_dhash,
+                embedding=[1.0] + [0.0] * 511,
+            )
+        )
+
+        earlier_suffix = uuid.uuid4().hex[:12]
+        earlier_account = Account(
+            source=Source.REPLAY,
+            platform_account_id=f"fork-earlier-{earlier_suffix}",
+            handle="fork_earlier",
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+        )
+        db_session.add(earlier_account)
+        db_session.flush()
+        earlier_item = Item(
+            source=Source.REPLAY,
+            platform_item_id=f"fork-earlier-post-{earlier_suffix}",
+            dedup_key=uuid.uuid4().hex,
+            item_type=ItemType.POST,
+            account_id=earlier_account.id,
+            url="https://example.invalid/post/fork-earlier",
+            collected_at=datetime(2026, 8, 1, tzinfo=UTC),
+            text="earlier photo post",
+            raw={"text": "fixture"},
+        )
+        db_session.add(earlier_item)
+        db_session.flush()
+        item_ids.append(earlier_item.id)
+        earlier_sha = sha256_hex(b"fork-earlier-media")
+        db_session.add(
+            Media(
+                item_id=earlier_item.id,
+                first_seen_item_id=earlier_item.id,
+                content_sha256=earlier_sha,
+                object_key=media_object_key(earlier_sha),
+                type=MediaType.IMAGE,
+                mime_type="image/png",
+                size_bytes=10,
+                phash="f" * 16,
+                dhash="f" * 16,
+                embedding=[1.0] + [0.0] * 511,
+                first_seen_at=datetime(2026, 8, 1, tzinfo=UTC),
+            )
+        )
+        db_session.commit()
+
+        cropped = _cropped_bytes()
+        collector_payload = _collector_payload(
+            "a photo with no VIP words at all",
+            [{"url": "https://cdn.example.invalid/cropped.png", "type": "image", "platform_media_id": "crop-1"}],
+        )
+        normalized = Normalizer().normalize(db_session, collector_payload)
+        db_session.commit()
+        item_id = uuid.UUID(normalized.item_id)
+        item_ids.append(item_id)
+        assert normalized.created is True
+        assert normalized.to_payload()["media"] == [
+            {"url": "https://cdn.example.invalid/cropped.png", "type": "image", "platform_media_id": "crop-1"}
+        ]
+
+        analysis_worker = AnalysisWorker(publish_media_job=publish_job)
+        skipped = await analysis_worker.handle(normalized.to_payload())
+        assert skipped.skipped is True
+        assert len(forked) == 1
+        job = forked[0]
+        assert job.item_id == item_id
+        assert job.media_type is MediaType.IMAGE
+
+        media_service = MediaService(
+            fetcher=_FakeFetcher(cropped),  # type: ignore[arg-type]
+            storage=_FakeStorage(),  # type: ignore[arg-type]
+            scanner=_CleanScanner(),  # type: ignore[arg-type]
+            settings=Settings(_env_file=None),
+            session_factory=lambda: Session(pg_engine),
+            embedder=_ForkFakeEmbedder(),
+            publish_media_analyzed=publish_analyzed,
+        )
+        await media_service.handle(job.model_dump(mode="json", by_alias=True))
+        await media_service.handle(job.model_dump(mode="json", by_alias=True))
+
+        db_session.rollback()
+        db_session.expire_all()
+        link = db_session.execute(select(ItemVip).where(ItemVip.item_id == item_id)).scalar_one()
+        assert link.vip_id == vip.id
+        assert link.match_source is MatchSource.MEDIA
+        assert link.match_confidence == pytest.approx(1.0)
+        assert link.matched_value == reference_key
+        detection_count = db_session.execute(
+            select(func.count())
+            .select_from(Detection)
+            .where(Detection.item_id == item_id)
+            .where(Detection.detector == "repurposed_media")
+        ).scalar_one()
+        assert detection_count == 1
+        media_row = db_session.execute(select(Media).where(Media.content_sha256 == sha256_hex(cropped))).scalar_one()
+        expected_phash, _expected_dhash = hash_image(cropped)
+        assert media_row.phash == expected_phash
+        assert media_row.embedding is not None
+        assert list(media_row.embedding)[:1] == pytest.approx([1.0])
+        assert len(analyzed_events) == 2
+        assert analyzed_events[0].vip_links[0].vip_id == vip.id
+        assert analyzed_events[0].repurposed[0].earliest_item_id == earlier_item.id
+
+        payload = analyzed_events[0].model_dump(mode="json", by_alias=True)
+        first = await analysis_worker.handle_media_analyzed(payload)
+        assert first.created is True
+        assert first.risk_score >= 0.30
+        second = await analysis_worker.handle_media_analyzed(payload)
+        assert second.created is False
+        assert second.incident_id == first.incident_id
+        assert len(forked) == 1
+
+        db_session.rollback()
+        db_session.expire_all()
+        assert (
+            db_session.execute(
+                select(func.count()).select_from(Incident).where(Incident.item_id == item_id)
+            ).scalar_one()
+            == 1
+        )
+        assert (
+            db_session.execute(select(func.count()).select_from(ItemVip).where(ItemVip.item_id == item_id)).scalar_one()
+            == 1
+        )
+        incident = db_session.execute(select(Incident).where(Incident.item_id == item_id)).scalar_one()
+        assert "repurposed_media" in (incident.threat_types or [])
+    finally:
+        _cleanup_committed(db_session, vip_ids=vip_ids, item_ids=item_ids)
