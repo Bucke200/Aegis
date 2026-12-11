@@ -26,6 +26,7 @@ from aegis.common.db import get_session
 from aegis.common.models.enums import CustodyAction, CustodyTargetType, IncidentEventType, Severity
 from aegis.common.models.incidents import Incident, IncidentEvent
 from aegis.common.models.ops import CustodyLog, EvidenceArtifact, EvidenceManifest
+from aegis.common.models.reference import VIP
 from aegis.common.storage import ObjectStorage, get_object_storage
 from aegis.evidence.export import sweep_stale_export_files, verify_md_text, write_export_zip
 from aegis.evidence.store import write_manifest_version
@@ -329,6 +330,15 @@ def test_export_timeline_redacts_other_vip_for_scoped_exporter_only(
     client: TestClient, pg_engine, storage: FakeStorage
 ) -> None:
     with Seed(pg_engine, storage) as seed:
+        marker = seed.suffix.translate(str.maketrans("0123456789", "abcdefghij"))
+        with Session(pg_engine) as session:
+            scope_vip = session.get(VIP, seed.vip_a)
+            other_vip = session.get(VIP, seed.vip_b)
+            assert scope_vip is not None
+            assert other_vip is not None
+            scope_vip.name = f"Scope Vip {marker}"
+            other_vip.name = f"Other Vip {marker}"
+            session.commit()
         incident_id, _ = seed.make_incident(vip_id=seed.vip_a, with_both_vips=True)
         with Session(pg_engine) as session:
             session.add(
@@ -337,7 +347,7 @@ def test_export_timeline_redacts_other_vip_for_scoped_exporter_only(
                     at=datetime(2026, 10, 13, 12, 0, 0, tzinfo=UTC),
                     actor_id=seed.user_ids_by_role["analyst"],
                     event_type=IncidentEventType.NOTE,
-                    reason=f"Other Vip {seed.suffix} contacted Scope Vip {seed.suffix}",
+                    reason=f"Other Vip {marker} contacted Scope Vip {marker}",
                 )
             )
             session.commit()
@@ -347,16 +357,16 @@ def test_export_timeline_redacts_other_vip_for_scoped_exporter_only(
         assert scoped.status_code == 200, scoped.text
         scoped_archive = zipfile.ZipFile(io.BytesIO(scoped.content))
         scoped_text = "".join(_pdf_text(scoped_archive.read("summary.pdf")).split())
-        assert f"OtherVip{seed.suffix}" not in scoped_text
+        assert f"OtherVip{marker}" not in scoped_text
         assert "[otherVIP]" in scoped_text
-        assert f"ScopeVip{seed.suffix}" in scoped_text
+        assert f"ScopeVip{marker}" in scoped_text
 
         admin = client.post(f"/incidents/{incident_id}/evidence/export", headers=seed.auth("admin"))
         assert admin.status_code == 200, admin.text
         admin_archive = zipfile.ZipFile(io.BytesIO(admin.content))
         admin_text = "".join(_pdf_text(admin_archive.read("summary.pdf")).split())
-        assert f"OtherVip{seed.suffix}" in admin_text
-        assert f"ScopeVip{seed.suffix}" in admin_text
+        assert f"OtherVip{marker}" in admin_text
+        assert f"ScopeVip{marker}" in admin_text
 
 
 @DB_REQUIRED
