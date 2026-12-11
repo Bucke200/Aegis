@@ -10,9 +10,11 @@ created item carrying media is forked to ``media.analyze`` (telegram
 ``created`` so engagement re-scores never re-fork;
 the publisher confirms on the channel and ``media.analyze`` is a quorum queue,
 so jobs carry no priority flag. ``media.analyzed`` completions are consumed by
-rebuilding the scoring context from the database and calling the finalizer
-directly with trigger ``media_analyzed`` — no Stage 1/2 re-run (text is
-unchanged until WP-22 OCR) and no re-fork.
+rebuilding the scoring context from the database: when ``items.ocr_text`` is
+non-empty they additionally run Stage 1/2 on the OCR aggregate with
+``input_variant=ocr_text`` (Stage 2 behind an aggregate-sha guard so a
+redelivered event never double-charges the shared budget), then finalize with
+trigger ``media_analyzed`` and never re-fork.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -39,11 +41,12 @@ from aegis.common.llm_budget import BudgetExhaustedError, charge_tokens
 from aegis.common.logging import configure_logging, get_logger
 from aegis.common.messaging import PermanentMessageError, Producer, QueueConsumer, broker_channel, decode_message
 from aegis.common.models.collected import Account, Item, ItemVip
-from aegis.common.models.enums import DetectionScope, MediaType, Source
+from aegis.common.models.enums import DetectionScope, InputVariant, MediaType, Source
 from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP
+from aegis.common.storage import sha256_hex
 from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
-from aegis.detectors.intent import IntentClassifier, OpenAICompatibleClient, run_stage2
+from aegis.detectors.intent import INTENT_DETECTOR, IntentClassifier, OpenAICompatibleClient, run_stage2
 from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
 from aegis.detectors.persistence import upsert_detection
 from aegis.detectors.text import DetectionDraft, run_stage1
@@ -118,6 +121,17 @@ class AnalysisContext:
     engagement_total: int
     rescore: bool
     stage1_passes: bool
+
+
+@dataclass(frozen=True)
+class _MediaOcrSnapshot:
+    """The OCR aggregate and Stage 1 result prepared for a media completion."""
+
+    context: AnalysisContext
+    ocr_text: str
+    stage1_passes: bool
+    aggregate_sha256: str | None
+    stage2_already_run: bool
 
 
 @dataclass(frozen=True)
@@ -199,8 +213,11 @@ def prepare_analysis(
     )
 
 
-def _mark_degraded(session: Session, item_id: uuid.UUID) -> None:
-    rows = session.execute(select(Detection).where(Detection.item_id == item_id)).scalars()
+def _mark_degraded(session: Session, item_id: uuid.UUID, *, input_variant: InputVariant | None = None) -> None:
+    statement = select(Detection).where(Detection.item_id == item_id)
+    if input_variant is not None:
+        statement = statement.where(Detection.input_variant == input_variant)
+    rows = session.execute(statement).scalars()
     for row in rows:
         row.details = {**(row.details or {}), "degraded": True}
     session.flush()
@@ -213,6 +230,7 @@ def finalize_analysis(
     stage2_detection: DetectionDraft | None = None,
     degraded: bool = False,
     trigger: str | None = None,
+    degraded_variant: InputVariant | None = None,
 ) -> AnalysisOutcome:
     """Persist Stage 2 (or its degraded marker), score, and upsert the incident."""
 
@@ -220,7 +238,7 @@ def finalize_analysis(
     if stage2_detection is not None:
         upsert_detection(session, stage2_detection, scope=DetectionScope.ITEM, item_id=item.id)
     if degraded:
-        _mark_degraded(session, item.id)
+        _mark_degraded(session, item.id, input_variant=degraded_variant)
 
     scores = detector_scores(session, item.id)
     config = load_scoring_config(session)
@@ -371,15 +389,53 @@ class AnalysisWorker:
         )
 
     async def handle_media_analyzed(self, payload: dict[str, Any]) -> AnalysisOutcome:
-        """Re-score from the database after media analysis; never re-forks or re-runs stages."""
+        """Re-score from the database after media analysis; never re-forks.
+
+        When the item carries a non-empty OCR aggregate, Stage 1/2 run on it
+        with ``input_variant=ocr_text`` before the media-triggered finalize.
+        Stage 2 is charged only when the aggregate changed: its sha is stored
+        in the OCR Stage 2 detection details, and a redelivered event whose
+        aggregate sha is already recorded neither re-charges nor re-calls.
+        """
 
         try:
             event = parse_media_analyzed(payload)
         except (ValidationError, ValueError) as error:
             raise PermanentMessageError(f"invalid media analyzed payload: {error}") from error
-        return await asyncio.to_thread(self._finalize_media_analyzed, event.item_id)
+        snapshot = await asyncio.to_thread(self._prepare_media_ocr, event.item_id)
+        stage2_detection: DetectionDraft | None = None
+        degraded = False
+        degraded_variant: InputVariant | None = None
+        if snapshot.aggregate_sha256 is not None and snapshot.stage1_passes and not snapshot.stage2_already_run:
+            if self.classifier is None:
+                degraded = True
+                degraded_variant = InputVariant.OCR_TEXT
+            else:
+                outcome = await run_stage2(
+                    self.classifier,
+                    snapshot.ocr_text,
+                    snapshot.context.vip_names,
+                    charge_budget=self._charge_budget,
+                    input_variant=InputVariant.OCR_TEXT,
+                )
+                if outcome.detection is not None:
+                    stage2_detection = replace(
+                        outcome.detection,
+                        details={**outcome.detection.details, "ocr_sha256": snapshot.aggregate_sha256},
+                    )
+                else:
+                    degraded = True
+                    degraded_variant = InputVariant.OCR_TEXT
+        return await asyncio.to_thread(
+            self._finalize,
+            snapshot.context,
+            stage2_detection,
+            degraded,
+            "media_analyzed",
+            degraded_variant,
+        )
 
-    def _finalize_media_analyzed(self, item_id: uuid.UUID) -> AnalysisOutcome:
+    def _prepare_media_ocr(self, item_id: uuid.UUID) -> _MediaOcrSnapshot:
         with session_scope() as session:
             item = _load_item(session, item_id)
             links = _vip_links(session, item.id)
@@ -394,7 +450,39 @@ class AnalysisWorker:
                 rescore=True,
                 stage1_passes=False,
             )
-            return finalize_analysis(session, context, trigger="media_analyzed")
+            ocr_text = item.ocr_text or ""
+            if not ocr_text.strip() or not links:
+                return _MediaOcrSnapshot(
+                    context=context,
+                    ocr_text=ocr_text,
+                    stage1_passes=False,
+                    aggregate_sha256=None,
+                    stage2_already_run=False,
+                )
+            result = run_stage1(
+                ocr_text,
+                item.language,
+                toxicity_scorer=self.toxicity_scorer,
+                input_variant=InputVariant.OCR_TEXT,
+            )
+            for draft in result.detections:
+                upsert_detection(session, draft, scope=DetectionScope.ITEM, item_id=item.id)
+            aggregate_sha256 = sha256_hex(ocr_text.encode("utf-8"))
+            stage2_rows = session.execute(
+                select(Detection).where(
+                    Detection.item_id == item.id,
+                    Detection.detector == INTENT_DETECTOR,
+                    Detection.input_variant == InputVariant.OCR_TEXT,
+                )
+            ).scalars()
+            stage2_already_run = any((row.details or {}).get("ocr_sha256") == aggregate_sha256 for row in stage2_rows)
+            return _MediaOcrSnapshot(
+                context=context,
+                ocr_text=ocr_text,
+                stage1_passes=result.passes,
+                aggregate_sha256=aggregate_sha256,
+                stage2_already_run=stage2_already_run,
+            )
 
     def _prepare(self, payload: dict[str, Any]) -> AnalysisContext | None:
         resolver = self.vip_config_cache.get_resolver()
@@ -407,6 +495,7 @@ class AnalysisWorker:
         stage2_detection: DetectionDraft | None,
         degraded: bool,
         trigger: str | None,
+        degraded_variant: InputVariant | None = None,
     ) -> AnalysisOutcome:
         with session_scope() as session:
             return finalize_analysis(
@@ -415,6 +504,7 @@ class AnalysisWorker:
                 stage2_detection=stage2_detection,
                 degraded=degraded,
                 trigger=trigger,
+                degraded_variant=degraded_variant,
             )
 
     async def _charge_budget(self) -> bool:
