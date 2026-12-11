@@ -212,8 +212,9 @@ class MediaService:
                 platform_media_id=job.platform_media_id,
             )
             return None
+        embedder = self._embedder or get_media_embedder(self._settings)
         try:
-            phash_value, dhash_value = hash_image(content)
+            phash_value, dhash_value, embedding = await asyncio.to_thread(self._hash_and_embed, content, embedder)
         except InvalidImageError:
             self.log.info(
                 "fingerprint_invalid_image",
@@ -222,8 +223,6 @@ class MediaService:
                 platform_media_id=job.platform_media_id,
             )
             return None
-        embedder = self._embedder or get_media_embedder(self._settings)
-        embedding = await asyncio.to_thread(embedder.embed, content)
         return await asyncio.to_thread(
             self._fingerprint_and_match,
             job,
@@ -232,6 +231,11 @@ class MediaService:
             dhash_value,
             embedding,
         )
+
+    @staticmethod
+    def _hash_and_embed(content: bytes, embedder: MediaEmbedder) -> tuple[str, str, list[float]]:
+        phash_value, dhash_value = hash_image(content)
+        return phash_value, dhash_value, list(embedder.embed(content))
 
     def _fingerprint_and_match(
         self,
