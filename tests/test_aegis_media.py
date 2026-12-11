@@ -468,7 +468,7 @@ async def test_malformed_job_is_permanent() -> None:
         await service.handle({"schema": 1, "kind": "item_media"})
 
 
-async def test_account_profile_job_is_noop() -> None:
+async def test_account_profile_job_without_subject_never_fetches() -> None:
     fetcher = FakeFetcher()
     service = MediaService(
         fetcher=fetcher,
@@ -483,7 +483,6 @@ async def test_account_profile_job_is_noop() -> None:
         {
             "schema": 1,
             "kind": "account_profile",
-            "account_id": str(uuid.uuid4()),
             "url": "https://cdn.example.invalid/avatar.png",
             "media_type": "image",
             "platform_media_id": "avatar-1",

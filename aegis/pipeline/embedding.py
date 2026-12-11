@@ -28,6 +28,9 @@ OPENCLIP_MODEL_NAME = "ViT-B-32"
 OPENCLIP_PRETRAINED = "openai"
 OPENCLIP_CACHE_DIR_NAME = "openclip-vit-b-32"
 EMBEDDING_DIMENSIONS = 512
+SENTENCE_MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+SENTENCE_CACHE_DIR_NAME = "sentence-embedding"
+BIO_EMBEDDING_DIMENSIONS = 384
 
 
 class MediaEmbedder(Protocol):
@@ -94,6 +97,61 @@ class OpenClipEmbedder:
 _singleton: OpenClipEmbedder | None = None
 _singleton_key: str | None = None
 _singleton_lock = threading.Lock()
+
+
+class SentenceEmbedder(Protocol):
+    """The multilingual text embedding surface the media worker depends on."""
+
+    def embed(self, text: str) -> list[float]: ...
+
+
+class MiniLmEmbedder:
+    """Lazy multilingual MiniLM embedder; construction loads nothing."""
+
+    def __init__(self, *, models_dir: str | Path) -> None:
+        self._models_dir = Path(models_dir)
+        self._model: Any = None
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
+
+    def _ensure_loaded(self) -> None:
+        if self._model is not None:
+            return
+        module = importlib.import_module("sentence_transformers")
+        cache_dir = self._models_dir / SENTENCE_CACHE_DIR_NAME
+        self._model = module.SentenceTransformer(SENTENCE_MODEL_NAME, cache_dir=str(cache_dir))
+
+    def embed(self, text: str) -> list[float]:
+        self._ensure_loaded()
+        try:
+            encoded = self._model.encode(text, show_progress_bar=False)
+        except TypeError:
+            encoded = self._model.encode(text)
+        vector = [float(value) for value in encoded.tolist()]
+        norm = math.sqrt(sum(value * value for value in vector))
+        if norm == 0.0:
+            return vector
+        return [value / norm for value in vector]
+
+
+_sentence_singleton: MiniLmEmbedder | None = None
+_sentence_singleton_key: str | None = None
+_sentence_singleton_lock = threading.Lock()
+
+
+def get_sentence_embedder(settings: Settings | None = None) -> SentenceEmbedder:
+    """Return the lazy production sentence embedder for the configured models directory."""
+
+    resolved = settings if settings is not None else get_settings()
+    global _sentence_singleton, _sentence_singleton_key
+    key = str(Path(resolved.models_dir))
+    with _sentence_singleton_lock:
+        if _sentence_singleton is None or _sentence_singleton_key != key:
+            _sentence_singleton = MiniLmEmbedder(models_dir=key)
+            _sentence_singleton_key = key
+        return _sentence_singleton
 
 
 def get_media_embedder(settings: Settings | None = None) -> MediaEmbedder:

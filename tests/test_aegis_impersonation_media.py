@@ -1,0 +1,336 @@
+"""Tests for the media worker's account_profile handling (WP-25 phase 25b)."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from io import BytesIO
+from typing import Any
+
+import httpx
+import pytest
+from PIL import Image
+from sqlalchemy import delete
+from sqlalchemy.orm import Session
+
+from aegis.common.config import Settings
+from aegis.common.events import AccountEmbeddedEvent
+from aegis.common.models.collected import Account
+from aegis.common.models.enums import DiscoveredVia, Source
+from aegis.common.models.reference import VIP, OfficialAccount
+from aegis.common.safe_fetch import FetchError, FetchResult
+from aegis.common.storage import MissingObjectError
+from aegis.pipeline.media import MediaService
+
+DB_REQUIRED = pytest.mark.skipif(
+    not os.environ.get("AEGIS_TEST_DATABASE_URL"),
+    reason="AEGIS_TEST_DATABASE_URL is not set",
+)
+
+BROKER_REQUIRED = pytest.mark.skipif(
+    not os.environ.get("AEGIS_TEST_RABBITMQ_URL") or not os.environ.get("AEGIS_TEST_DATABASE_URL"),
+    reason="AEGIS_TEST_RABBITMQ_URL and AEGIS_TEST_DATABASE_URL are not set",
+)
+
+
+def _png() -> bytes:
+    image = Image.new("RGB", (64, 64), color=(200, 30, 30))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _fetch_result(body: bytes, url: str) -> FetchResult:
+    return FetchResult(
+        final_url=url,
+        status=200,
+        headers=httpx.Headers({"content-type": "image/png"}),
+        body=body,
+        content_type="image/png",
+        redirects=0,
+        peer_ip="203.0.113.10",
+    )
+
+
+class FakeFetcher:
+    def __init__(self, result: FetchResult | None = None, error: Exception | None = None) -> None:
+        self.result = result
+        self.error = error
+        self.calls: list[tuple[str, int | None]] = []
+
+    async def fetch(
+        self,
+        url: str,
+        *,
+        max_bytes: int | None = None,
+        accept: str | None = None,
+        method: str = "GET",
+        proxy: str | None = None,
+    ) -> FetchResult:
+        self.calls.append((url, max_bytes))
+        if self.error is not None:
+            raise self.error
+        assert self.result is not None
+        return self.result
+
+
+class FakeStorage:
+    def __init__(self, objects: dict[tuple[str, str], bytes] | None = None) -> None:
+        self.media_bucket = "aegis-media"
+        self.objects = objects or {}
+
+    def get_bytes(self, bucket: str, object_key: str) -> bytes:
+        stored = self.objects.get((bucket, object_key))
+        if stored is None:
+            raise MissingObjectError(f"object not found: {bucket}/{object_key}")
+        return stored
+
+
+class FakeEmbedder:
+    def __init__(self) -> None:
+        self.calls: list[bytes] = []
+
+    def embed(self, data: bytes) -> list[float]:
+        self.calls.append(data)
+        return [1.0] + [0.0] * 511
+
+
+class FakeSentenceEmbedder:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def embed(self, text: str) -> list[float]:
+        self.calls.append(text)
+        return [0.5, 0.5] + [0.0] * 382
+
+
+class ExplodingScanner:
+    async def scan(self, data: bytes) -> Any:
+        raise AssertionError("scanner must not run for account_profile jobs")
+
+
+def _service(pg_engine, fetcher, storage, published, sentence_embedder=None) -> MediaService:
+    async def publish(event: AccountEmbeddedEvent) -> None:
+        published.append(event)
+
+    return MediaService(
+        fetcher=fetcher,
+        storage=storage,  # type: ignore[arg-type]
+        scanner=ExplodingScanner(),  # type: ignore[arg-type]
+        settings=Settings(),
+        session_factory=lambda: Session(pg_engine),
+        embedder=FakeEmbedder(),
+        sentence_embedder=sentence_embedder or FakeSentenceEmbedder(),
+        publish_account_embedded=publish,
+    )
+
+
+def _cleanup(session: Session, account_ids: list[uuid.UUID], vip_ids: list[uuid.UUID]) -> None:
+    session.rollback()
+    if account_ids:
+        session.execute(delete(Account).where(Account.id.in_(account_ids)))
+    if vip_ids:
+        session.execute(delete(VIP).where(VIP.id.in_(vip_ids)))
+    session.commit()
+
+
+@DB_REQUIRED
+async def test_suspect_avatar_and_bio_embed_and_publish(pg_engine) -> None:
+    account_ids: list[uuid.UUID] = []
+    with Session(pg_engine) as session:
+        account = Account(
+            source=Source.X,
+            platform_account_id=f"media-{uuid.uuid4().hex[:8]}",
+            handle="suspect",
+            bio="official fan page",
+            avatar_url="https://cdn.example.invalid/avatar.png",
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+        )
+        session.add(account)
+        session.commit()
+        account_ids.append(account.id)
+        account_id = account.id
+    published: list[AccountEmbeddedEvent] = []
+    fetcher = FakeFetcher(result=_fetch_result(_png(), "https://cdn.example.invalid/avatar.png"))
+    service = _service(pg_engine, fetcher, FakeStorage(), published)
+    try:
+        await service.handle(
+            {
+                "schema": 1,
+                "kind": "account_profile",
+                "account_id": str(account_id),
+                "url": "https://cdn.example.invalid/avatar.png",
+                "media_type": "image",
+            }
+        )
+        assert fetcher.calls == [("https://cdn.example.invalid/avatar.png", Settings().media_max_image_bytes)]
+        with Session(pg_engine) as session:
+            row = session.get(Account, account_id)
+            assert row is not None
+            assert row.avatar_phash is not None
+            assert row.avatar_embedding is not None
+            assert len(row.avatar_embedding) == 512
+            assert row.bio_embedding is not None
+            assert len(row.bio_embedding) == 384
+        assert len(published) == 1
+        assert published[0].account_id == account_id
+        assert published[0].official_account_id is None
+        assert published[0].avatar_ready is True
+        assert published[0].bio_ready is True
+    finally:
+        with Session(pg_engine) as session:
+            _cleanup(session, account_ids, [])
+
+
+@DB_REQUIRED
+async def test_bio_only_when_avatar_fetch_fails(pg_engine) -> None:
+    account_ids: list[uuid.UUID] = []
+    with Session(pg_engine) as session:
+        account = Account(
+            source=Source.X,
+            platform_account_id=f"media-{uuid.uuid4().hex[:8]}",
+            handle="suspect2",
+            bio="some bio",
+            avatar_url="https://cdn.example.invalid/missing.png",
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+        )
+        session.add(account)
+        session.commit()
+        account_ids.append(account.id)
+        account_id = account.id
+    published: list[AccountEmbeddedEvent] = []
+    fetcher = FakeFetcher(error=FetchError("connection reset"))
+    service = _service(pg_engine, fetcher, FakeStorage(), published)
+    try:
+        await service.handle(
+            {"schema": 1, "kind": "account_profile", "account_id": str(account_id), "url": "", "media_type": "image"}
+        )
+        with Session(pg_engine) as session:
+            row = session.get(Account, account_id)
+            assert row is not None
+            assert row.avatar_phash is None
+            assert row.bio_embedding is not None
+        assert len(published) == 1
+        assert published[0].avatar_ready is False
+        assert published[0].bio_ready is True
+    finally:
+        with Session(pg_engine) as session:
+            _cleanup(session, account_ids, [])
+
+
+@DB_REQUIRED
+async def test_official_avatar_from_object_key(pg_engine) -> None:
+    vip_ids: list[uuid.UUID] = []
+    with Session(pg_engine) as session:
+        vip = VIP(name="Official VIP")
+        session.add(vip)
+        session.flush()
+        vip_ids.append(vip.id)
+        official = OfficialAccount(
+            vip_id=vip.id,
+            source=Source.X,
+            platform_account_id=f"off-{uuid.uuid4().hex[:8]}",
+            handle="official_vip",
+            bio="the official bio",
+            avatar_object_key="reference/avatar.png",
+        )
+        session.add(official)
+        session.commit()
+        official_id = official.id
+    published: list[AccountEmbeddedEvent] = []
+    storage = FakeStorage({("aegis-media", "reference/avatar.png"): _png()})
+    service = _service(pg_engine, FakeFetcher(), storage, published)
+    try:
+        await service.handle(
+            {
+                "schema": 1,
+                "kind": "account_profile",
+                "official_account_id": str(official_id),
+                "url": "",
+                "media_type": "image",
+            }
+        )
+        with Session(pg_engine) as session:
+            row = session.get(OfficialAccount, official_id)
+            assert row is not None
+            assert row.avatar_phash is not None
+            assert row.avatar_embedding is not None
+            assert row.bio_embedding is not None
+        assert len(published) == 1
+        assert published[0].official_account_id == official_id
+        assert published[0].account_id is None
+        assert published[0].avatar_ready is True
+        assert published[0].bio_ready is True
+    finally:
+        with Session(pg_engine) as session:
+            _cleanup(session, [], vip_ids)
+
+
+@DB_REQUIRED
+@BROKER_REQUIRED
+async def test_broker_account_embedded_publishes_on_events_accounts(pg_engine) -> None:
+    import asyncio
+    import json
+
+    from aegis.common.messaging import Producer, broker_channel
+    from aegis.common.topology import ACCOUNT_EMBEDDED, ACCOUNT_EMBEDDED_ROUTING_KEY, declare_topology
+
+    account_ids: list[uuid.UUID] = []
+    with Session(pg_engine) as session:
+        account = Account(
+            source=Source.X,
+            platform_account_id=f"media-{uuid.uuid4().hex[:8]}",
+            handle="broker_suspect",
+            bio="broker bio",
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+        )
+        session.add(account)
+        session.commit()
+        account_ids.append(account.id)
+        account_id = account.id
+    try:
+        async with broker_channel() as channel:
+            topology = await declare_topology(channel)
+            producer = Producer(channel)
+
+            async def publish(event: AccountEmbeddedEvent) -> None:
+                await producer.publish(
+                    topology.accounts,
+                    ACCOUNT_EMBEDDED_ROUTING_KEY,
+                    event.model_dump(mode="json", by_alias=True),
+                )
+
+            service = MediaService(
+                fetcher=FakeFetcher(),
+                storage=FakeStorage(),
+                scanner=ExplodingScanner(),  # type: ignore[arg-type]
+                settings=Settings(),
+                session_factory=lambda: Session(pg_engine),
+                embedder=FakeEmbedder(),
+                sentence_embedder=FakeSentenceEmbedder(),
+                publish_account_embedded=publish,
+            )
+            await service.handle(
+                {
+                    "schema": 1,
+                    "kind": "account_profile",
+                    "account_id": str(account_id),
+                    "url": "",
+                    "media_type": "image",
+                }
+            )
+            queue = await channel.declare_queue(ACCOUNT_EMBEDDED, passive=True)
+            message = None
+            for _ in range(50):
+                message = await queue.get(fail=False, timeout=0.2)
+                if message is not None:
+                    break
+                await asyncio.sleep(0.1)
+            assert message is not None
+            payload = json.loads(message.body.decode())
+            assert payload["account_id"] == str(account_id)
+            assert payload["bio_ready"] is True
+            await message.ack()
+    finally:
+        with Session(pg_engine) as session:
+            _cleanup(session, account_ids, [])

@@ -56,6 +56,7 @@ from sqlalchemy.orm import Session
 from aegis.common.config import Settings, get_settings
 from aegis.common.db import get_session_factory
 from aegis.common.events import (
+    AccountEmbeddedEvent,
     MediaAnalyzedEvent,
     MediaJob,
     MediaJobKind,
@@ -78,13 +79,14 @@ from aegis.common.messaging import (
     RetryPolicy,
     broker_channel,
 )
-from aegis.common.models.collected import Item, Media
+from aegis.common.models.collected import Account, Item, Media
 from aegis.common.models.enums import MediaType
+from aegis.common.models.reference import OfficialAccount
 from aegis.common.safe_fetch import BlockedDestinationError, FetchError, FetchResult, FetchTooLargeError, SafeFetcher
 from aegis.common.storage import MissingObjectError, ObjectStorage, media_object_key, sha256_hex
-from aegis.common.topology import MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
+from aegis.common.topology import ACCOUNT_EMBEDDED_ROUTING_KEY, MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
 from aegis.pipeline.clamav import ClamAvClient, ClamScanResult
-from aegis.pipeline.embedding import MediaEmbedder, get_media_embedder
+from aegis.pipeline.embedding import MediaEmbedder, SentenceEmbedder, get_media_embedder, get_sentence_embedder
 from aegis.pipeline.keyframes import FfmpegFrameExtractor, FrameExtractor
 from aegis.pipeline.matching import apply_frame_media_matches, apply_media_matches
 from aegis.pipeline.ocr import OcrEngine, get_ocr_engine
@@ -150,6 +152,15 @@ class _Obtained:
     source_url: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class _ProfileSubject:
+    official: bool
+    subject_id: uuid.UUID
+    bio: str | None
+    avatar_url: str | None
+    avatar_object_key: str | None
+
+
 def _ocr_segment_key(content_sha256: str) -> str:
     """Build the per-media OCR segment key: ``media/{sha256}.ocr``."""
 
@@ -186,6 +197,8 @@ class MediaService:
         ocr_engine: OcrEngine | None = None,
         frame_extractor: FrameExtractor | None = None,
         publish_media_analyzed: Callable[[MediaAnalyzedEvent], Awaitable[None]] | None = None,
+        sentence_embedder: SentenceEmbedder | None = None,
+        publish_account_embedded: Callable[[AccountEmbeddedEvent], Awaitable[None]] | None = None,
     ) -> None:
         self._fetcher = fetcher
         self._storage = storage
@@ -196,6 +209,8 @@ class MediaService:
         self._ocr_engine = ocr_engine
         self._frame_extractor = frame_extractor
         self._publish_media_analyzed = publish_media_analyzed
+        self._sentence_embedder = sentence_embedder
+        self._publish_account_embedded = publish_account_embedded
         self.log = get_logger(__name__)
 
     async def handle(self, payload: dict[str, Any], context: MessageContext | None = None) -> None:
@@ -206,12 +221,7 @@ class MediaService:
         except (ValidationError, ValueError) as error:
             raise PermanentMessageError(f"invalid media job payload: {error}") from error
         if job.kind is MediaJobKind.ACCOUNT_PROFILE:
-            self.log.info(
-                "media_account_profile_deferred",
-                item_id=str(job.item_id) if job.item_id is not None else None,
-                account_id=str(job.account_id) if job.account_id is not None else None,
-                platform_media_id=job.platform_media_id,
-            )
+            await self._handle_account_profile(job)
             return
         if job.item_id is None:
             raise PermanentMessageError("item_media job requires item_id")
@@ -259,6 +269,142 @@ class MediaService:
         event = await self._analyze_after_persist(job, content, sniffed, content_sha256)
         if event is not None and self._publish_media_analyzed is not None:
             await self._publish_media_analyzed(event)
+
+    async def _handle_account_profile(self, job: MediaJob) -> None:
+        if job.official_account_id is not None:
+            subject = await asyncio.to_thread(self._load_official_profile, job.official_account_id)
+        elif job.account_id is not None:
+            subject = await asyncio.to_thread(self._load_account_profile, job.account_id)
+        else:
+            self.log.warning("account_profile_without_subject")
+            return
+        if subject is None:
+            self.log.warning(
+                "account_profile_subject_missing",
+                official=subject.official if subject is not None else job.official_account_id is not None,
+                subject_id=str(job.official_account_id or job.account_id),
+            )
+            return
+        avatar_bytes = await self._obtain_avatar_bytes(subject)
+        avatar_phash: str | None = None
+        avatar_embedding: list[float] | None = None
+        if avatar_bytes is not None:
+            embedder = self._embedder or get_media_embedder(self._settings)
+            try:
+                avatar_phash, avatar_embedding = await asyncio.to_thread(self._hash_avatar, avatar_bytes, embedder)
+            except InvalidImageError:
+                self.log.info("account_profile_avatar_invalid_image", subject_id=str(subject.subject_id))
+        bio_embedding: list[float] | None = None
+        if subject.bio:
+            sentence_embedder = self._sentence_embedder or get_sentence_embedder(self._settings)
+            try:
+                bio_embedding = await asyncio.to_thread(sentence_embedder.embed, subject.bio)
+            except Exception as error:
+                self.log.info(
+                    "account_profile_bio_embed_failed",
+                    subject_id=str(subject.subject_id),
+                    error_type=type(error).__name__,
+                )
+        await asyncio.to_thread(self._store_profile_embeddings, subject, avatar_phash, avatar_embedding, bio_embedding)
+        if self._publish_account_embedded is not None:
+            event = AccountEmbeddedEvent(
+                account_id=None if subject.official else subject.subject_id,
+                official_account_id=subject.subject_id if subject.official else None,
+                avatar_ready=avatar_phash is not None and avatar_embedding is not None,
+                bio_ready=bio_embedding is not None,
+            )
+            await self._publish_account_embedded(event)
+
+    async def _obtain_avatar_bytes(self, subject: _ProfileSubject) -> bytes | None:
+        if subject.avatar_object_key:
+            try:
+                return await asyncio.to_thread(
+                    self._storage.get_bytes, self._storage.media_bucket, subject.avatar_object_key
+                )
+            except Exception as error:
+                self.log.info(
+                    "account_profile_avatar_object_missing",
+                    subject_id=str(subject.subject_id),
+                    error_type=type(error).__name__,
+                )
+                return None
+        if subject.avatar_url:
+            try:
+                fetched = await self._fetcher.fetch(subject.avatar_url, max_bytes=self._settings.media_max_image_bytes)
+            except Exception as error:
+                self.log.info(
+                    "account_profile_avatar_fetch_failed",
+                    subject_id=str(subject.subject_id),
+                    error_type=type(error).__name__,
+                )
+                return None
+            if fetched.status >= 400:
+                self.log.info(
+                    "account_profile_avatar_fetch_failed",
+                    subject_id=str(subject.subject_id),
+                    status=fetched.status,
+                )
+                return None
+            return fetched.body
+        return None
+
+    @staticmethod
+    def _hash_avatar(data: bytes, embedder: MediaEmbedder) -> tuple[str, list[float]]:
+        phash_value, _dhash_value = hash_image(data)
+        return phash_value, list(embedder.embed(data))
+
+    def _load_account_profile(self, account_id: uuid.UUID) -> _ProfileSubject | None:
+        session = self._session_factory()
+        try:
+            account = session.get(Account, account_id)
+            if account is None:
+                return None
+            return _ProfileSubject(
+                official=False,
+                subject_id=account.id,
+                bio=account.bio,
+                avatar_url=account.avatar_url,
+                avatar_object_key=None,
+            )
+        finally:
+            session.close()
+
+    def _load_official_profile(self, official_account_id: uuid.UUID) -> _ProfileSubject | None:
+        session = self._session_factory()
+        try:
+            official = session.get(OfficialAccount, official_account_id)
+            if official is None:
+                return None
+            return _ProfileSubject(
+                official=True,
+                subject_id=official.id,
+                bio=official.bio,
+                avatar_url=None,
+                avatar_object_key=official.avatar_object_key,
+            )
+        finally:
+            session.close()
+
+    def _store_profile_embeddings(
+        self,
+        subject: _ProfileSubject,
+        avatar_phash: str | None,
+        avatar_embedding: list[float] | None,
+        bio_embedding: list[float] | None,
+    ) -> None:
+        with self._transaction() as session:
+            account_row = None if subject.official else session.get(Account, subject.subject_id)
+            official_row = session.get(OfficialAccount, subject.subject_id) if subject.official else None
+            row = official_row if subject.official else account_row
+            if row is None:
+                return
+            if avatar_phash is not None:
+                row.avatar_phash = avatar_phash
+            if avatar_embedding is not None:
+                row.avatar_embedding = list(avatar_embedding)
+            if bio_embedding is not None:
+                row.bio_embedding = list(bio_embedding)
+            session.flush()
 
     async def _analyze_after_persist(
         self, job: MediaJob, content: bytes, mime_type: str, content_sha256: str
@@ -819,6 +965,7 @@ async def run_media_worker(service: MediaService | None = None) -> None:
             scanner=ClamAvClient(settings),
             settings=settings,
             embedder=get_media_embedder(settings),
+            sentence_embedder=get_sentence_embedder(settings),
             ocr_engine=get_ocr_engine(settings) if settings.media_ocr_enabled else None,
             frame_extractor=FfmpegFrameExtractor(
                 scene_threshold=settings.media_keyframe_scene_threshold,
@@ -828,7 +975,7 @@ async def run_media_worker(service: MediaService | None = None) -> None:
             ),
         )
     async with broker_channel() as channel:
-        await declare_topology(channel)
+        topology = await declare_topology(channel)
         producer = Producer(channel)
 
         async def publish_media_analyzed(event: MediaAnalyzedEvent) -> None:
@@ -837,7 +984,15 @@ async def run_media_worker(service: MediaService | None = None) -> None:
                 json.dumps(event.model_dump(mode="json", by_alias=True)).encode(),
             )
 
+        async def publish_account_embedded(event: AccountEmbeddedEvent) -> None:
+            await producer.publish(
+                topology.accounts,
+                ACCOUNT_EMBEDDED_ROUTING_KEY,
+                event.model_dump(mode="json", by_alias=True),
+            )
+
         active_service._publish_media_analyzed = publish_media_analyzed
+        active_service._publish_account_embedded = publish_account_embedded
         await channel.set_qos(prefetch_count=1)
         consumer = QueueConsumer(
             channel,
