@@ -6,12 +6,18 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - "aegis/common/config.py"
       - "aegis/common/messaging.py"
       - "aegis/common/topology.py"
+      - "aegis/alerting/**"
+      - "aegis/evidence/**"
+      - "aegis/pipeline/**"
       - "tests/test_aegis_durability.py"
       - "tests/test_aegis_slice_e2e.py"
       - "tests/test_aegis_capture_integration.py"
+      - "tests/fixtures/**"
       - "docker-compose*.yml"
+      - "deploy/capture/**"
       - "deploy/egress-proxy/**"
       - ".github/workflows/nightly.yml"
 
@@ -82,6 +88,9 @@ jobs:
     timeout-minutes: 25
     env:
       AEGIS_INTEGRATION: "1"
+      # Hard-fail (never skip) when the slice stack is unreachable, so a
+      # broken stack cannot pass this job green with zero proof.
+      AEGIS_SLICE_REQUIRE_STACK: "1"
       AEGIS_TOXICITY_ENABLED: "false"
       AEGIS_JWT_SECRET: nightly-integration-secret
       AEGIS_FINGERPRINT_SALT: nightly-fingerprint-salt

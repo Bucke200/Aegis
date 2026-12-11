@@ -5,7 +5,9 @@ suites: it needs ``AEGIS_INTEGRATION=1``, ``AEGIS_TEST_DATABASE_URL`` and
 ``AEGIS_TEST_RABBITMQ_URL``, plus the capture stack from
 ``docker-compose.yml`` overlaid with ``docker-compose.test.yml``
 (``aegis_capture``, ``aegis_egress_proxy`` and ``aegis_fixture_web``
-containers running). Without those it skips with the reason named.
+containers running). Without those it skips with the reason named,
+unless ``AEGIS_SLICE_REQUIRE_STACK=1`` (the nightly slice job), in
+which case an unreachable stack fails instead of skipping.
 
 Workers run as host subprocesses (the durability pattern) against the
 compose Postgres/RabbitMQ/MinIO and the containerized capture service.
@@ -34,7 +36,7 @@ import zipfile
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
 import httpx
@@ -102,6 +104,12 @@ STACK_REQUIRED = pytest.mark.skipif(
         "AEGIS_TEST_RABBITMQ_URL (plus the capture/test compose containers)"
     ),
 )
+
+
+def _require_slice_stack(reason: str) -> NoReturn:
+    if os.environ.get("AEGIS_SLICE_REQUIRE_STACK") == "1":
+        pytest.fail(f"slice stack unavailable but AEGIS_SLICE_REQUIRE_STACK=1: {reason}")
+    pytest.skip(reason)
 
 
 def _free_port() -> int:
@@ -371,7 +379,7 @@ def _alert_for_incident(engine: Engine, incident_id: uuid.UUID) -> dict[str, Any
 def test_slice_replay_capture_alert_export_end_to_end(pg_engine: Engine, tmp_path: Path) -> None:
     for container in ("aegis_capture", "aegis_egress_proxy", "aegis_fixture_web"):
         if not _docker_container_running(container):
-            pytest.skip(
+            _require_slice_stack(
                 f"slice container {container} is not running; start the capture/test stack with "
                 "docker compose -f docker-compose.yml -f docker-compose.test.yml "
                 "--profile capture --profile test up -d --wait postgres rabbitmq minio minio-init "
@@ -392,9 +400,9 @@ def test_slice_replay_capture_alert_export_end_to_end(pg_engine: Engine, tmp_pat
     try:
         minio_ready = bool(storage.client.bucket_exists(storage.evidence_bucket))
     except Exception as exc:
-        pytest.skip(f"MinIO evidence bucket is not reachable for the slice test: {exc}")
+        _require_slice_stack(f"MinIO evidence bucket is not reachable for the slice test: {exc}")
     if not minio_ready:
-        pytest.skip("MinIO evidence bucket aegis-evidence does not exist; the compose stack is not up")
+        _require_slice_stack("MinIO evidence bucket aegis-evidence does not exist; the compose stack is not up")
 
     smtp_controller_module = pytest.importorskip("aiosmtpd.controller", reason="aiosmtpd is not installed")
     controller_class = smtp_controller_module.Controller
