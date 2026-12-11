@@ -6,16 +6,19 @@ import { fetchRules } from '../api/alerts'
 import { ApiError } from '../api/client'
 import {
   createAlias,
+  addDomain,
   createContextKeyword,
   createFingerprint,
   createOfficialAccount,
   deleteAlias,
   deleteContextKeyword,
+  deleteDomain,
   deleteFingerprint,
   deleteOfficialAccount,
   deleteReferenceMedia,
   fetchAliases,
   fetchContextKeywords,
+  fetchDomains,
   fetchFingerprints,
   fetchOfficialAccounts,
   fetchReferenceMedia,
@@ -325,6 +328,82 @@ function KeywordSection({ vipId, canManage }: { vipId: string; canManage: boolea
           </button>
         </form>
       ) : null}
+      {error ? (
+        <p role="alert" className="mt-2 text-sm text-red-600">
+          {error}
+        </p>
+      ) : null}
+    </Panel>
+  )
+}
+
+function DomainSection({ vipId, canManage }: { vipId: string; canManage: boolean }) {
+  const queryClient = useQueryClient()
+  const [domain, setDomain] = useState('')
+  const [error, setError] = useState<string | null>(null)
+
+  const query = useQuery({
+    queryKey: ['vip', vipId, 'domains'],
+    queryFn: () => fetchDomains(vipId),
+    enabled: canManage,
+  })
+  const invalidate = async () => {
+    await queryClient.invalidateQueries({ queryKey: ['vip', vipId, 'domains'] })
+  }
+  const createMutation = useMutation({
+    mutationFn: () => addDomain(vipId, domain.trim()),
+    onSuccess: async () => {
+      setDomain('')
+      setError(null)
+      await invalidate()
+    },
+    onError: (caught) => setError(errorMessage(caught, 'Could not add the domain')),
+  })
+  const deleteMutation = useMutation({
+    mutationFn: (value: string) => deleteDomain(vipId, value),
+    onSuccess: invalidate,
+    onError: (caught) => setError(errorMessage(caught, 'Could not delete the domain')),
+  })
+
+  if (!canManage) {
+    return null
+  }
+
+  return (
+    <Panel title="Domains">
+      <ul className="space-y-2">
+        {(query.data ?? []).length === 0 ? <li className="text-sm text-slate-500">No domains.</li> : null}
+        {(query.data ?? []).map((row) => (
+          <Row key={row.domain}>
+            <span>{row.domain}</span>
+            <DeleteButton label="Remove" onClick={() => deleteMutation.mutate(row.domain)} />
+          </Row>
+        ))}
+      </ul>
+      <form
+        className="mt-3 flex gap-2"
+        onSubmit={(event) => {
+          event.preventDefault()
+          if (domain.trim()) {
+            createMutation.mutate()
+          }
+        }}
+      >
+        <input
+          aria-label="Domain"
+          value={domain}
+          onChange={(event) => setDomain(event.target.value)}
+          placeholder="Domain"
+          className="rounded border border-slate-300 px-2 py-1.5 text-sm"
+        />
+        <button
+          type="submit"
+          disabled={createMutation.isPending || domain.trim().length === 0}
+          className="rounded bg-slate-800 px-3 py-1.5 text-sm text-white disabled:opacity-50"
+        >
+          Add
+        </button>
+      </form>
       {error ? (
         <p role="alert" className="mt-2 text-sm text-red-600">
           {error}
@@ -739,6 +818,7 @@ export function VipDetailPage() {
         <VipSettings vip={vip} canManage={canManage} />
         <AliasSection vipId={vip.id} canManage={canManage} />
         <KeywordSection vipId={vip.id} canManage={canManage} />
+        <DomainSection vipId={vip.id} canManage={canManage} />
         <OfficialAccountSection vipId={vip.id} canManage={canManage} />
         <ReferenceMediaSection vipId={vip.id} canManage={canManage} />
         <FingerprintSection vipId={vip.id} canManage={canManage} />

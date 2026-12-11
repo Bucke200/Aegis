@@ -1,14 +1,19 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { fetchRules } from '../api/alerts'
 import { fetchMe } from '../api/auth'
+import { ApiError } from '../api/client'
 import type { AlertRule, MeResponse, UserRole } from '../api/types'
 import {
+  addDomain,
+  deleteDomain,
   fetchAliases,
   fetchContextKeywords,
+  fetchDomains,
   fetchFingerprints,
   fetchOfficialAccounts,
   fetchReferenceMedia,
@@ -24,6 +29,9 @@ vi.mock('../api/alerts', () => ({
 vi.mock('../api/vips', () => ({
   fetchVip: vi.fn(),
   updateVip: vi.fn(),
+  fetchDomains: vi.fn(),
+  addDomain: vi.fn(),
+  deleteDomain: vi.fn(),
   fetchAliases: vi.fn(),
   createAlias: vi.fn(),
   deleteAlias: vi.fn(),
@@ -111,6 +119,9 @@ describe('VipDetailPage alert rules section', () => {
       config_version: 1,
       created_at: '2026-10-05T12:00:00Z',
     })
+    vi.mocked(fetchDomains).mockResolvedValue([])
+    vi.mocked(addDomain).mockReset()
+    vi.mocked(deleteDomain).mockReset()
     vi.mocked(fetchAliases).mockResolvedValue([])
     vi.mocked(fetchContextKeywords).mockResolvedValue([])
     vi.mocked(fetchOfficialAccounts).mockResolvedValue([])
@@ -138,5 +149,84 @@ describe('VipDetailPage alert rules section', () => {
 
     expect(await screen.findByRole('link', { name: /Seeded VIP rule/ })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Add rule' })).toHaveAttribute('href', '/alerts/rules?vip=vip-1')
+  })
+})
+
+describe('VipDetailPage domains section', () => {
+  beforeEach(() => {
+    vi.mocked(fetchVip).mockResolvedValue({
+      id: 'vip-1',
+      name: 'Asha Verma',
+      sensitivity: 'high',
+      monitoring_active: true,
+      config_version: 1,
+      created_at: '2026-10-05T12:00:00Z',
+    })
+    vi.mocked(fetchDomains).mockResolvedValue([{ vip_id: 'vip-1', domain: 'example.test' }])
+    vi.mocked(addDomain).mockReset()
+    vi.mocked(deleteDomain).mockReset()
+    vi.mocked(deleteDomain).mockResolvedValue(undefined)
+    vi.mocked(fetchAliases).mockResolvedValue([])
+    vi.mocked(fetchContextKeywords).mockResolvedValue([])
+    vi.mocked(fetchOfficialAccounts).mockResolvedValue([])
+    vi.mocked(fetchReferenceMedia).mockResolvedValue([])
+    vi.mocked(fetchFingerprints).mockResolvedValue([])
+    vi.mocked(fetchRules).mockResolvedValue([])
+  })
+
+  it('adds a trimmed domain without client-side canonicalisation', async () => {
+    const user = userEvent.setup()
+    vi.mocked(addDomain).mockResolvedValue({ vip_id: 'vip-1', domain: 'example.org' })
+    renderVip('lead')
+
+    const input = await screen.findByLabelText('Domain')
+    await user.type(input, '  Example.ORG  ')
+    const form = input.closest('form') as HTMLFormElement
+    const submit = form.querySelector('button[type="submit"]') as HTMLButtonElement
+    await user.click(submit)
+
+    await waitFor(() => expect(addDomain).toHaveBeenCalledWith('vip-1', 'Example.ORG'))
+  })
+
+  it('deletes a domain through the mocked endpoint', async () => {
+    const user = userEvent.setup()
+    renderVip('lead')
+
+    expect(await screen.findByText('example.test')).toBeInTheDocument()
+    const removeButtons = screen.getAllByRole('button', { name: 'Remove' })
+    await user.click(removeButtons[removeButtons.length - 1])
+
+    await waitFor(() => expect(deleteDomain).toHaveBeenCalledWith('vip-1', 'example.test'))
+  })
+
+  it('renders the server 422 detail in an alert', async () => {
+    const user = userEvent.setup()
+    vi.mocked(addDomain).mockRejectedValue(new ApiError(422, 'body.domain: domain must not be empty'))
+    renderVip('lead')
+
+    const input = await screen.findByLabelText('Domain')
+    await user.type(input, 'not a domain')
+    const form = input.closest('form') as HTMLFormElement
+    const submit = form.querySelector('button[type="submit"]') as HTMLButtonElement
+    await user.click(submit)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('body.domain: domain must not be empty')
+  })
+
+  it('hides domains from analysts and does not fetch them', async () => {
+    renderVip('analyst')
+
+    expect(await screen.findByText('Asha Verma')).toBeInTheDocument()
+    expect(screen.queryByText('Domains')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Domain')).not.toBeInTheDocument()
+    expect(fetchDomains).not.toHaveBeenCalled()
+  })
+
+  it('hides domains from viewers', async () => {
+    renderVip('viewer')
+
+    expect(await screen.findByText('Asha Verma')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Domain')).not.toBeInTheDocument()
+    expect(fetchDomains).not.toHaveBeenCalled()
   })
 })
