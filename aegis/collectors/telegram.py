@@ -21,6 +21,7 @@ so deletions are not handled here.
 from __future__ import annotations
 
 import asyncio
+import struct
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -32,7 +33,9 @@ from telethon.errors import (
     AuthKeyError,
     ChannelInvalidError,
     ChannelPrivateError,
+    ChatIdInvalidError,
     FloodWaitError,
+    PeerIdInvalidError,
     SessionPasswordNeededError,
     UnauthorizedError,
     UsernameInvalidError,
@@ -122,14 +125,18 @@ Sleep = Callable[[float], Awaitable[None]]
 Clock = Callable[[], datetime]
 
 
+def _session_or_auth_error(session_string: str) -> StringSession:
+    try:
+        return StringSession(session_string)
+    except (ValueError, struct.error) as error:
+        raise CollectorAuthError(str(error)) from error
+
+
 def _default_client_factory(settings: Settings) -> TelegramClientLike:
     TelegramCollector.require_configured(settings)
     if settings.telegram_api_id is None or settings.telegram_api_hash is None:
         raise CollectorAuthError("telegram credentials are not configured")
-    try:
-        session = StringSession(settings.telegram_session)
-    except ValueError as error:
-        raise CollectorAuthError(str(error)) from error
+    session = _session_or_auth_error(settings.telegram_session)
     client = TelegramClient(
         session,
         settings.telegram_api_id,
@@ -287,8 +294,11 @@ def _entity_relations(
 
 
 def _is_not_found_value_error(error: ValueError) -> bool:
-    return isinstance(error.__cause__, UsernameNotOccupiedError) or str(error).startswith(
-        "Cannot find any entity corresponding to"
+    message = str(error)
+    return (
+        isinstance(error.__cause__, UsernameNotOccupiedError)
+        or message.startswith("Cannot find any entity corresponding to")
+        or message.startswith("Cannot get entity from a channel (or group) that you are not part of")
     )
 
 
@@ -449,6 +459,8 @@ class TelegramCollector(Collector):
         except (
             ChannelInvalidError,
             ChannelPrivateError,
+            ChatIdInvalidError,
+            PeerIdInvalidError,
             UsernameNotOccupiedError,
             UsernameInvalidError,
         ) as error:
@@ -470,7 +482,13 @@ class TelegramCollector(Collector):
                 f"telegram flood wait of {seconds} seconds",
                 retry_after=wait,
             ) from error
-        except (ApiIdInvalidError, AuthKeyError, UnauthorizedError, SessionPasswordNeededError) as error:
+        except (
+            ApiIdInvalidError,
+            AuthKeyError,
+            struct.error,
+            UnauthorizedError,
+            SessionPasswordNeededError,
+        ) as error:
             raise CollectorAuthError(str(error)) from error
 
     def _to_item(self, message: MessageLike, *, entity: EntityLike, target_name: str) -> ItemV1 | None:

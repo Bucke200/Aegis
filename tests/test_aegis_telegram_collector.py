@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import getpass
 import json
 import logging
 import os
 import socket
+import struct
 import sys
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -28,7 +31,9 @@ from telethon.errors import (
     AuthKeyError,
     ChannelInvalidError,
     ChannelPrivateError,
+    ChatIdInvalidError,
     FloodWaitError,
+    PeerIdInvalidError,
     SessionPasswordNeededError,
     UnauthorizedError,
     UsernameNotOccupiedError,
@@ -66,6 +71,15 @@ DB_REQUIRED = pytest.mark.skipif(
 
 FIXED_NOW = datetime(2026, 10, 1, 3, 4, 5, tzinfo=UTC)
 POSTED_AT = datetime(2026, 9, 30, 12, 0, 0, tzinfo=UTC)
+TRUNCATED_SESSIONS = [
+    "1",
+    "1" + base64.urlsafe_b64encode(b"\x00" * 4).decode(),
+    "1abc",
+    "1A",
+]
+PRIVATE_INVITE_MESSAGE = (
+    "Cannot get entity from a channel (or group) that you are not part of. Join the group and retry"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -528,7 +542,10 @@ async def test_missing_credentials_raise_auth_without_client_construction() -> N
         lambda: ChannelPrivateError(request=None),
         lambda: UsernameNotOccupiedError(request=None),
         lambda: ChannelInvalidError(request=None),
+        lambda: ChatIdInvalidError(request=None),
+        lambda: PeerIdInvalidError(request=None),
         lambda: ValueError('Cannot find any entity corresponding to "gone"'),
+        lambda: ValueError(PRIVATE_INVITE_MESSAGE),
     ],
 )
 async def test_private_channel_disabled_in_cursor_and_retried_after_restart(make_error: Any) -> None:
@@ -545,7 +562,14 @@ async def test_private_channel_disabled_in_cursor_and_retried_after_restart(make
     assert state["disabled"] is True
     assert state["disabled_at"] == FIXED_NOW.isoformat()
     assert state["disabled_reason"].startswith(
-        ("ChannelPrivateError:", "UsernameNotOccupiedError:", "ChannelInvalidError:", "ValueError:")
+        (
+            "ChannelPrivateError:",
+            "UsernameNotOccupiedError:",
+            "ChannelInvalidError:",
+            "ChatIdInvalidError:",
+            "PeerIdInvalidError:",
+            "ValueError:",
+        )
     )
     assert "http" not in state["disabled_reason"].casefold()
     assert store[("connector_cursors", "telegram")].last_success_at is None
@@ -582,6 +606,28 @@ async def test_missing_username_wrapped_value_error_disabled_in_cursor() -> None
     with pytest.raises(RuntimeError, match="all telegram targets disabled"):
         await collector.poll(context)
     assert client.get_entity_calls == ["gone"]
+
+
+async def test_private_invite_value_error_disabled_in_cursor() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    client = FakeClient({"invitechan": ValueError(PRIVATE_INVITE_MESSAGE)})
+    factory = CountingFactory(client)
+    context = _context(store, producer=FakeProducer())
+    context.targets = [_target("invitechan")]
+    collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
+
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await collector.poll(context)
+    state = context.load_cursor("invitechan")
+    assert state["disabled"] is True
+    assert state["disabled_reason"].startswith("ValueError:")
+    assert "Cannot get entity from a channel (or group) that you are not part of" in state["disabled_reason"]
+    assert "http" not in state["disabled_reason"].casefold()
+    assert client.get_entity_calls == ["invitechan"]
+
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await collector.poll(context)
+    assert client.get_entity_calls == ["invitechan"]
 
 
 async def test_all_targets_disabled_degrades_health_without_touching_success(
@@ -705,13 +751,21 @@ async def test_webpage_and_empty_media_are_skipped() -> None:
     assert items[1].content.text == "empty media text"
 
 
-async def test_factory_value_error_is_auth_failure() -> None:
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        lambda: ValueError("Not a valid string"),
+        lambda: binascii.Error("Incorrect padding"),
+        lambda: struct.error("unpack requires a buffer of 275 bytes"),
+    ],
+)
+async def test_factory_decode_error_is_auth_failure(make_error: Any) -> None:
     store: dict[tuple[str, str], Any] = {}
     calls: list[Settings] = []
 
     def factory(settings: Settings) -> FakeClient:
         calls.append(settings)
-        raise ValueError("Not a valid string")
+        raise make_error()
 
     collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
     context = _context(store, producer=FakeProducer())
@@ -726,6 +780,36 @@ async def test_factory_value_error_is_auth_failure() -> None:
 def test_default_client_factory_rejects_malformed_session() -> None:
     with pytest.raises(CollectorAuthError):
         _default_client_factory(_settings(telegram_session="bad!!not valid"))
+
+
+def test_binascii_error_is_value_error_but_struct_error_is_not() -> None:
+    assert issubclass(binascii.Error, ValueError)
+    assert not issubclass(struct.error, ValueError)
+
+
+@pytest.mark.parametrize("session", TRUNCATED_SESSIONS)
+def test_default_client_factory_rejects_truncated_session(session: str) -> None:
+    with pytest.raises(CollectorAuthError):
+        _default_client_factory(_settings(telegram_session=session))
+
+
+@pytest.mark.parametrize("session", TRUNCATED_SESSIONS)
+async def test_truncated_session_poll_is_auth_failure(session: str) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    calls: list[Settings] = []
+
+    def factory(settings: Settings) -> Any:
+        calls.append(settings)
+        return _default_client_factory(settings)
+
+    collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)  # type: ignore[arg-type]
+    context = _context(store, producer=FakeProducer(), settings=_settings(telegram_session=session))
+    context.targets = [_target()]
+
+    with pytest.raises(CollectorAuthError):
+        await collector.run_once(context)
+    assert len(calls) == 1
+    assert store[("source_health", "telegram")].status is SourceHealthStatus.AUTH_FAILED
 
 
 @pytest.mark.parametrize(
