@@ -29,7 +29,7 @@ export function AppShell() {
             <NavLink to="/vips" className={navClass}>
               VIPs
             </NavLink>
-            <NavLink to="/alerts" className={navClass}>
+            <NavLink to="/alerts" end className={navClass}>
               Alerts
             </NavLink>
             <NavLink to="/alerts/rules" className={navClass}>

@@ -126,6 +126,24 @@ describe('AlertRulesPage', () => {
     expect(screen.getByLabelText('Enabled for My rule')).toBeEnabled()
   })
 
+  it('prefills the VIP from an in-scope vip query param', async () => {
+    renderRules('/alerts/rules?vip=vip-1', 'lead')
+
+    expect(await screen.findByLabelText('VIP')).toHaveValue('vip-1')
+    expect(screen.getByLabelText('Scope')).toHaveValue('vip')
+  })
+
+  it('shows a notice and does not prefill an out-of-scope vip query param', async () => {
+    const user = userEvent.setup()
+    renderRules('/alerts/rules?vip=vip-out-of-scope', 'lead')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/not in your scope/)
+    expect(screen.getByLabelText('Scope')).toHaveValue('user')
+
+    await user.selectOptions(screen.getByLabelText('Scope'), 'vip')
+    expect(screen.getByLabelText('VIP')).toHaveValue('')
+  })
+
   it('opens the edit form prefilled from the rule_id query param', async () => {
     renderRules(`/alerts/rules?rule_id=${userRule.id}`)
 

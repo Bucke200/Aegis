@@ -93,6 +93,28 @@ describe('AlertCard', () => {
     expect(onAcknowledge).not.toHaveBeenCalled()
   })
 
+  it('disables acknowledge for an out-of-scope alert with an explanatory title', async () => {
+    const onAcknowledge = vi.fn()
+    const user = userEvent.setup()
+    render(
+      <MemoryRouter>
+        <AlertCard
+          alert={alert}
+          vipName="Asha Verma"
+          canAcknowledge
+          acknowledgeOutOfScope
+          onAcknowledge={onAcknowledge}
+        />
+      </MemoryRouter>,
+    )
+
+    const button = screen.getByRole('button', { name: 'Acknowledge' })
+    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('title', 'This alert is outside your VIP scope')
+    await user.click(button)
+    expect(onAcknowledge).not.toHaveBeenCalled()
+  })
+
   it('enables acknowledge for analysts and reports the alert id', async () => {
     const onAcknowledge = vi.fn()
     const user = userEvent.setup()

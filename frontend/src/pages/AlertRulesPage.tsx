@@ -12,7 +12,7 @@ import { AlertRuleForm } from '../components/alerts/AlertRuleForm'
 import { canManageAlertRule, canManageVips } from '../lib/format'
 
 export function AlertRulesPage() {
-  const { user, role } = useAuth()
+  const { user, role, scopedVipIds } = useAuth()
   const queryClient = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
   const [editingRule, setEditingRule] = useState<AlertRule | null>(null)
@@ -64,8 +64,15 @@ export function AlertRulesPage() {
   const paramRule = ruleIdParam ? rules.find((rule) => rule.id === ruleIdParam) : undefined
   const activeRule =
     editingRule ??
-    (paramRule && canManageAlertRule(paramRule, role, user?.id ?? null) ? paramRule : null)
-  const showForm = formOpen || Boolean(activeRule) || Boolean(vipParam && canManageVips(role))
+    (paramRule && canManageAlertRule(paramRule, role, user?.id ?? null, scopedVipIds) ? paramRule : null)
+  const vipParamInScope = Boolean(vipParam && (vipsQuery.data ?? []).some((vip) => vip.id === vipParam))
+  const vipParamOutOfScope = Boolean(
+    vipParam && canManageVips(role) && vipsQuery.data !== undefined && !vipParamInScope,
+  )
+  const showForm =
+    formOpen ||
+    Boolean(activeRule) ||
+    Boolean(vipParam && canManageVips(role) && vipsQuery.data !== undefined)
 
   const closeForm = () => {
     setEditingRule(null)
@@ -132,12 +139,18 @@ export function AlertRulesPage() {
           {error}
         </p>
       ) : null}
+      {vipParamOutOfScope ? (
+        <p role="alert" className="rounded bg-amber-50 p-3 text-sm text-amber-800">
+          The VIP in this link is not in your scope or is not available. You can still create a rule by selecting a
+          scope manually.
+        </p>
+      ) : null}
 
       {showForm ? (
         <AlertRuleForm
           key={activeRule?.id ?? vipParam ?? 'new'}
           initialRule={activeRule}
-          presetVipId={vipParam && canManageVips(role) ? vipParam : null}
+          presetVipId={vipParamInScope && canManageVips(role) ? vipParam : null}
           vips={vipsQuery.data ?? []}
           users={directoryQuery.data ?? []}
           currentUserId={user?.id ?? ''}
@@ -162,7 +175,7 @@ export function AlertRulesPage() {
 
       <ul className="space-y-3">
         {rules.map((rule) => {
-          const manageable = canManageAlertRule(rule, role, user?.id ?? null)
+          const manageable = canManageAlertRule(rule, role, user?.id ?? null, scopedVipIds)
           return (
             <li key={rule.id} className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
               <div className="flex flex-wrap items-center gap-2">

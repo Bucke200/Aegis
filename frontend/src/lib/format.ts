@@ -75,14 +75,19 @@ export function canManageVips(role: UserRole | null): boolean {
   return role === 'lead' || role === 'admin'
 }
 
-export function canManageAlertRule(rule: AlertRule, role: UserRole | null, userId: string | null): boolean {
+export function canManageAlertRule(
+  rule: AlertRule,
+  role: UserRole | null,
+  userId: string | null,
+  scopedVipIds: readonly string[] = [],
+): boolean {
   if (role === 'admin') {
     return true
   }
   if (rule.scope === 'user') {
     return Boolean(userId) && rule.scope_id === userId
   }
-  return role === 'lead'
+  return role === 'lead' && rule.scope_id !== null && scopedVipIds.includes(rule.scope_id)
 }
 
 const ALLOWED_TRANSITIONS: Record<IncidentStatus, IncidentStatus[]> = {

@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -82,6 +83,7 @@ function renderAlerts(role: UserRole) {
 
 describe('AlertsPage', () => {
   beforeEach(() => {
+    vi.mocked(acknowledgeAlert).mockReset()
     vi.mocked(fetchVips).mockResolvedValue([
       {
         id: 'vip-1',
@@ -125,5 +127,44 @@ describe('AlertsPage', () => {
     await waitFor(() => expect(button).toBeDisabled())
     expect(button).toHaveAttribute('title', 'Viewers cannot acknowledge alerts')
     expect(acknowledgeAlert).not.toHaveBeenCalled()
+  })
+
+  it('disables acknowledge when the alert VIP is outside the scoped VIP list', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchAlerts).mockResolvedValue([alert])
+    vi.mocked(fetchVips).mockResolvedValue([
+      {
+        id: 'vip-2',
+        name: 'Bala Krishnan',
+        sensitivity: 'high',
+        monitoring_active: true,
+        config_version: 1,
+        created_at: '2026-10-05T12:00:00Z',
+      },
+    ])
+    renderAlerts('analyst')
+
+    const button = await screen.findByRole('button', { name: 'Acknowledge' })
+    await waitFor(() => expect(button).toBeDisabled())
+    expect(button).toHaveAttribute('title', 'This alert is outside your VIP scope')
+    await user.click(button)
+    expect(acknowledgeAlert).not.toHaveBeenCalled()
+  })
+
+  it('clears an acknowledge error when a filter changes', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchAlerts).mockResolvedValue([alert])
+    vi.mocked(acknowledgeAlert).mockRejectedValue(new ApiError(404, 'alert not found'))
+    renderAlerts('analyst')
+
+    const button = await screen.findByRole('button', { name: 'Acknowledge' })
+    await waitFor(() => expect(button).toBeEnabled())
+    await user.click(button)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('alert not found')
+
+    await user.click(screen.getByLabelText('critical'))
+
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
   })
 })

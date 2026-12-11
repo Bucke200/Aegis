@@ -33,6 +33,10 @@ export function AlertsPage() {
     () => new Map((vipsQuery.data ?? []).map((vip) => [vip.id, vip.name])),
     [vipsQuery.data],
   )
+  const scopedVipIds = useMemo(
+    () => new Set((vipsQuery.data ?? []).map((vip) => vip.id)),
+    [vipsQuery.data],
+  )
 
   const acknowledgeMutation = useMutation({
     mutationFn: acknowledgeAlert,
@@ -45,6 +49,7 @@ export function AlertsPage() {
   })
 
   const toggleSeverity = (severity: Severity) => {
+    setError(null)
     setFilters((current) => ({
       ...current,
       severity: current.severity.includes(severity)
@@ -80,9 +85,10 @@ export function AlertsPage() {
           <input
             type="checkbox"
             checked={filters.status === 'unacknowledged'}
-            onChange={(event) =>
+            onChange={(event) => {
+              setError(null)
               setFilters((current) => ({ ...current, status: event.target.checked ? 'unacknowledged' : null }))
-            }
+            }}
             className="h-4 w-4 rounded border-slate-300"
           />
           Unacknowledged only
@@ -95,9 +101,10 @@ export function AlertsPage() {
           <select
             id="alert-vip-filter"
             value={filters.vipId[0] ?? ''}
-            onChange={(event) =>
+            onChange={(event) => {
+              setError(null)
               setFilters((current) => ({ ...current, vipId: event.target.value ? [event.target.value] : [] }))
-            }
+            }}
             className="mt-2 w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-sm"
           >
             <option value="">All VIPs</option>
@@ -140,6 +147,9 @@ export function AlertsPage() {
               alert={alert}
               vipName={alert.vip_id ? (vipNames.get(alert.vip_id) ?? null) : null}
               canAcknowledge={canAcknowledge}
+              acknowledgeOutOfScope={Boolean(
+                role !== 'admin' && vipsQuery.data !== undefined && alert.vip_id && !scopedVipIds.has(alert.vip_id),
+              )}
               onAcknowledge={(alertId) => acknowledgeMutation.mutate(alertId)}
               acknowledging={acknowledgeMutation.isPending && acknowledgeMutation.variables === alert.id}
             />

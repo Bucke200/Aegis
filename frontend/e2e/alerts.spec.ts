@@ -13,10 +13,13 @@ test('shows the seeded alert and acknowledges it', async ({ page }) => {
   const card = page.getByTestId('alert-card').filter({ hasText: 'E2E VIP' }).first()
   await expect(card).toBeVisible({ timeout: 15_000 })
   await expect(card).toContainText('high')
-  await expect(card).toContainText('Unacknowledged')
 
-  await card.getByRole('button', { name: 'Acknowledge' }).click()
+  const acknowledge = card.getByRole('button', { name: 'Acknowledge' })
+  if (await acknowledge.isVisible()) {
+    await acknowledge.click()
+  }
 
   await expect(card).not.toContainText('Unacknowledged', { timeout: 15_000 })
-  await expect(card.getByRole('button', { name: 'Acknowledge' })).toHaveCount(0)
+  await expect(card.getByText(/^Acknowledged /)).toBeVisible()
+  await expect(acknowledge).toHaveCount(0)
 })

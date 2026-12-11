@@ -8,11 +8,19 @@ interface AlertCardProps {
   alert: Alert
   vipName?: string | null
   canAcknowledge: boolean
+  acknowledgeOutOfScope?: boolean
   onAcknowledge: (alertId: string) => void
   acknowledging?: boolean
 }
 
-export function AlertCard({ alert, vipName, canAcknowledge, onAcknowledge, acknowledging = false }: AlertCardProps) {
+export function AlertCard({
+  alert,
+  vipName,
+  canAcknowledge,
+  acknowledgeOutOfScope = false,
+  onAcknowledge,
+  acknowledging = false,
+}: AlertCardProps) {
   const acknowledged = Boolean(alert.acknowledged_at)
   const firstIncidentId = alert.incident_ids[0]
   const vipLabel = alert.vip_id ? (vipName ?? alert.vip_id.slice(0, 8)) : '—'
@@ -67,8 +75,14 @@ export function AlertCard({ alert, vipName, canAcknowledge, onAcknowledge, ackno
         {!acknowledged ? (
           <button
             type="button"
-            disabled={!canAcknowledge || acknowledging}
-            title={canAcknowledge ? undefined : 'Viewers cannot acknowledge alerts'}
+            disabled={!canAcknowledge || acknowledging || acknowledgeOutOfScope}
+            title={
+              !canAcknowledge
+                ? 'Viewers cannot acknowledge alerts'
+                : acknowledgeOutOfScope
+                  ? 'This alert is outside your VIP scope'
+                  : undefined
+            }
             onClick={() => onAcknowledge(alert.id)}
             className="ml-auto rounded bg-slate-900 px-3 py-1.5 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
           >
