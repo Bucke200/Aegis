@@ -37,6 +37,9 @@ logs
 .env.*
 !.env.example
 
+# Model weights (bind-mounted at runtime, never baked into an image)
+/models
+
 # Build context noise
 Dockerfile
 .dockerignore

@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from minio import Minio
 from minio.commonconfig import ENABLED, GOVERNANCE
 from minio.deleteobjects import DeleteObject
+from minio.error import S3Error
 from minio.retention import Retention
 from minio.versioningconfig import VersioningConfig
 
@@ -53,6 +54,10 @@ class StoredObject:
 
 class DeleteFailedError(RuntimeError):
     """Raised when a batch delete reports per-object failures."""
+
+
+class MissingObjectError(RuntimeError):
+    """Raised when stat reports NoSuchKey for an object."""
 
 
 class ObjectStorage:
@@ -134,6 +139,24 @@ class ObjectStorage:
             sha256=sha256_hex(data),
             size=len(data),
         )
+
+    def stat_size(self, bucket: str, object_key: str) -> int:
+        """Return an object's size from a HEAD stat, without reading its bytes.
+
+        Raises MissingObjectError when MinIO reports code ``NoSuchKey``;
+        other S3 errors propagate unchanged.
+        """
+
+        try:
+            stat = self.client.stat_object(bucket, object_key)
+        except S3Error as error:
+            if error.code == "NoSuchKey":
+                raise MissingObjectError(f"object not found: {bucket}/{object_key}") from error
+            raise
+        size = stat.size
+        if size is None:
+            raise RuntimeError(f"stat for {bucket}/{object_key} returned no size")
+        return size
 
     def get_bytes(self, bucket: str, object_key: str) -> bytes:
         """Download an object's full contents."""

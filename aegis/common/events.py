@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from aegis.common.models.collected import Item
 from aegis.common.models.enums import CaptureTrigger as CaptureTrigger
-from aegis.common.models.enums import IncidentStatus, IncidentSubject, Severity
+from aegis.common.models.enums import IncidentStatus, IncidentSubject, MediaType, Severity
 from aegis.common.models.incidents import Incident, IncidentVip
 
 
@@ -73,6 +73,32 @@ class CaptureRequest(BaseModel):
     account_id: uuid.UUID | None = None
     trigger: CaptureTrigger
     requested_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class MediaJobKind(StrEnum):
+    ITEM_MEDIA = "item_media"
+    ACCOUNT_PROFILE = "account_profile"
+
+
+class MediaJob(BaseModel):
+    """A media job for the queue ``media.analyze``.
+
+    For ``s3://`` jobs the original public URL is unknown to the worker, so
+    stored rows carry ``source_url=None``; WP-21 collector-side s3 producers
+    may add an ``original_url`` field later.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_version: int = Field(default=1, alias="schema")
+    kind: MediaJobKind
+    item_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    url: str
+    media_type: MediaType
+    platform_media_id: str | None = None
+    object_key: str | None = None
+    content_sha256: str | None = None
 
 
 class ConfigChangedEvent(BaseModel):
@@ -150,6 +176,15 @@ def parse_incident_event(payload: Mapping[str, Any]) -> IncidentEvent:
     data = dict(payload)
     data.setdefault("schema", 1)
     return IncidentEvent.model_validate(data)
+
+
+def parse_media_job(payload: Mapping[str, Any]) -> MediaJob:
+    """Parse a schema v1 media job payload."""
+
+    job = MediaJob.model_validate(dict(payload))
+    if job.schema_version != 1:
+        raise ValueError(f"unsupported media job schema {job.schema_version}")
+    return job
 
 
 def parse_config_changed(payload: Mapping[str, Any]) -> ConfigChangedEvent:

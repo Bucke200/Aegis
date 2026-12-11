@@ -144,6 +144,11 @@ services:
     image: aegis-analysis
     container_name: aegis_worker
     command: ["aegis-worker"]
+    environment:
+      <<: *app-environment
+      AEGIS_MODELS_DIR: /app/models
+    volumes:
+      - ./models:/app/models:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -267,10 +272,37 @@ services:
         condition: service_started
     restart: unless-stopped
 
+  media:
+    <<: *app-base
+    build:
+      context: .
+      target: media
+    image: aegis-media
+    container_name: aegis_media
+    command: ["aegis-media-worker"]
+    profiles: ["media"]
+    environment:
+      <<: *app-environment
+      AEGIS_MODELS_DIR: /app/models
+    volumes:
+      - ./models:/app/models:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      clamav:
+        condition: service_healthy
+
   clamav:
     image: clamav/clamav:stable
     container_name: aegis_clamav
     profiles: ["media"]
+    volumes:
+      - clamav_data:/var/lib/clamav
+      - ./deploy/clamav/clamd.conf:/etc/clamav/clamd.conf:ro
     ports:
       - "3310:3310"
     healthcheck:
@@ -339,6 +371,7 @@ volumes:
   postgres_data:
   rabbitmq_data:
   minio_data:
+  clamav_data:
 
 networks:
   capture_net:

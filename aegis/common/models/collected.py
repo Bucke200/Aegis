@@ -181,6 +181,9 @@ class Media(Base, UUIDPrimaryKeyMixin):
     first_seen_item_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("items.id", ondelete="SET NULL"), nullable=True
     )
+    mime_type: Mapped[str | None] = mapped_column(Text)
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    source_url: Mapped[str | None] = mapped_column(Text)
 
 
 class ConnectorCursor(Base):

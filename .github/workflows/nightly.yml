@@ -15,9 +15,11 @@ on:
       - "tests/test_aegis_durability.py"
       - "tests/test_aegis_slice_e2e.py"
       - "tests/test_aegis_capture_integration.py"
+      - "tests/test_aegis_media_integration.py"
       - "tests/fixtures/**"
       - "docker-compose*.yml"
       - "deploy/capture/**"
+      - "deploy/clamav/**"
       - "deploy/egress-proxy/**"
       - ".github/workflows/nightly.yml"
 
@@ -100,6 +102,8 @@ jobs:
       AEGIS_TEST_RABBITMQ_URL: amqp://aegis:aegis123@localhost:5672/
       AEGIS_MINIO_ENDPOINT: localhost:9000
       AEGIS_CAPTURE_EGRESS_PROXY: http://localhost:3128
+      AEGIS_MEDIA_REQUIRE_STACK: "1"
+      AEGIS_CLAMAV_HOST: localhost
       # Sandbox off only here: GH runners cannot create unprivileged user
       # namespaces (AppArmor), so sandboxed Chromium cannot launch. The
       # production default stays on and production startup refuses off.
@@ -121,17 +125,17 @@ jobs:
       - name: Build the capture image
         run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test build capture
       - name: Start the slice stack
-        run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test up -d --wait postgres rabbitmq minio minio-init egress-proxy fixture-web private-target capture
+        run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test --profile media up -d --wait postgres rabbitmq minio minio-init egress-proxy fixture-web private-target capture clamav
       # POSTGRES_DB=aegis_slice already creates the database on a fresh
       # volume; createdb stays as the guard for a reused volume and the
       # `|| true` keeps the already-exists case green.
       - name: Create the slice database
         run: docker compose -f docker-compose.yml -f docker-compose.test.yml exec -T postgres createdb -U aegis aegis_slice || true
       - name: Run the slice acceptance and live-proxy capture tests
-        run: uv run pytest tests/test_aegis_slice_e2e.py tests/test_aegis_capture_integration.py -v -rs
+        run: uv run pytest tests/test_aegis_slice_e2e.py tests/test_aegis_capture_integration.py tests/test_aegis_media_integration.py -v -rs
       - name: Dump infrastructure logs on failure
         if: failure()
-        run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test logs --tail=200 capture egress-proxy fixture-web postgres rabbitmq minio
+        run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test --profile media logs --tail=200 capture egress-proxy fixture-web postgres rabbitmq minio clamav
       - name: Tear down
         if: always()
         run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test down -v
