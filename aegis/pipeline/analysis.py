@@ -418,8 +418,11 @@ class AnalysisWorker:
         is sequential (prepare, then charge, then finalize), so a process
         needs only a few pooled connections regardless of delivery
         concurrency. The advisory lock still serializes across processes.
-        The ``items.normalized`` handler is unaffected and stays
-        concurrent.
+        Media-analyzed handlers are therefore serialized per process
+        (bounded by the lock-connection budget); the
+        ``items.normalized`` handler is unaffected and stays concurrent.
+        WP-55 load testing may revisit bounded concurrency greater than
+        one with a per-handler pooled-connection budget.
 
         Cancellation: a thread blocked in ``pg_advisory_lock`` cannot be
         cancelled. If this handler is cancelled while acquiring, cleanup
