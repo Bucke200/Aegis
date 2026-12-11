@@ -36,6 +36,7 @@ from aegis.common.models.incidents import Detection, Incident
 from aegis.common.models.reference import VIP
 from aegis.common.storage import ObjectStorage, media_object_key, sha256_hex
 from aegis.common.topology import MEDIA_ANALYZE, declare_topology
+from aegis.detectors.intent import IntentClassifier
 from aegis.pipeline.analysis import AnalysisWorker
 from aegis.pipeline.clamav import ClamAvClient, ClamUnavailableError
 from aegis.pipeline.keyframes import FfmpegFrameExtractor
@@ -156,6 +157,8 @@ async def test_media_job_flows_to_minio_row_via_queue(db_session: Session, pg_en
         scanner=ClamAvClient(settings),
         settings=settings,
         session_factory=lambda: Session(pg_engine),
+        ocr_engine=_StackEmptyOcrEngine(),
+        frame_extractor=_StackEmptyFrameExtractor(),
     )
     try:
         async with broker_channel(os.environ["AEGIS_TEST_RABBITMQ_URL"]) as channel:
@@ -223,6 +226,8 @@ async def test_real_clamav_rejects_eicar(db_session: Session, pg_engine: Engine)
         scanner=ClamAvClient(settings),
         settings=settings,
         session_factory=lambda: Session(pg_engine),
+        ocr_engine=_StackEmptyOcrEngine(),
+        frame_extractor=_StackEmptyFrameExtractor(),
     )
     try:
         await service.handle(
@@ -242,6 +247,42 @@ async def test_real_clamav_rejects_eicar(db_session: Session, pg_engine: Engine)
 
 STACK_OCR_TEXT = "I will shoot asha example with a gun tomorrow"
 
+GOOD_STAGE2_RESPONSE: dict[str, Any] = {
+    "intent": "violent_threat",
+    "intent_probs": {
+        "none": 0.01,
+        "criticism": 0.02,
+        "harassment": 0.10,
+        "violent_threat": 0.80,
+        "incitement": 0.05,
+        "doxxing": 0.02,
+    },
+    "solicitation": "none",
+    "target_vip": "Asha Example",
+    "specificity": {"location": "office", "time": "tomorrow", "method": None},
+    "rationale": "Explicit threat with time and place",
+    "spans": [{"text": "shoot asha example"}],
+}
+
+
+class _StackFakeToxicityScorer:
+    model_version = "fake-toxicity-stack"
+
+    def score(self, text: str) -> float:
+        return 0.0
+
+
+class _StackFakeLlmClient:
+    model_version = "fake-llm-stack"
+
+    def __init__(self, responses: list[Any]) -> None:
+        self.responses = list(responses)
+        self.calls = 0
+
+    async def complete_json(self, system: str, user: str) -> dict[str, Any]:
+        self.calls += 1
+        return self.responses.pop(0)
+
 
 class _StackFakeEmbedder:
     def embed(self, data: bytes) -> list[float]:
@@ -253,6 +294,16 @@ class _StackFakeOcrEngine:
 
     def recognize(self, data: bytes) -> str:
         return STACK_OCR_TEXT
+
+
+class _StackEmptyOcrEngine:
+    def recognize(self, data: bytes) -> str:
+        return ""
+
+
+class _StackEmptyFrameExtractor:
+    def extract(self, data: bytes) -> list[bytes]:
+        return []
 
 
 def _make_stack_video(ffmpeg: str) -> bytes:
@@ -370,7 +421,13 @@ async def test_stack_video_keyframes_ocr_incident(db_session: Session, pg_engine
         assert len(published) == 1
         assert published[0].ocr_text == stored_text
 
-        outcome = await AnalysisWorker().handle_media_analyzed(published[0].model_dump(mode="json", by_alias=True))
+        client = _StackFakeLlmClient([GOOD_STAGE2_RESPONSE])
+        worker = AnalysisWorker(
+            toxicity_scorer=_StackFakeToxicityScorer(),  # type: ignore[arg-type]
+            classifier=IntentClassifier(client),  # type: ignore[arg-type]
+        )
+        outcome = await worker.handle_media_analyzed(published[0].model_dump(mode="json", by_alias=True))
+        assert client.calls == 1
         assert outcome.created is True
         assert outcome.risk_score >= 0.30
         with Session(pg_engine) as check_session:
@@ -383,6 +440,7 @@ async def test_stack_video_keyframes_ocr_incident(db_session: Session, pg_engine
                 ).scalars()
             )
             assert "text_lexicon" in detectors
+            assert "text_intent_llm" in detectors
             incident = check_session.execute(select(Incident).where(Incident.item_id == item.id)).scalar_one()
             assert incident.id == outcome.incident_id
     finally:
