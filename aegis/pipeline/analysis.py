@@ -592,16 +592,21 @@ class AnalysisWorker:
         except (ValidationError, ValueError) as error:
             raise PermanentMessageError(f"invalid account embedded payload: {error}") from error
         if event.account_id is not None:
-            await asyncio.to_thread(self._finalize_account_rows, event.account_id)
+            await asyncio.to_thread(
+                self._finalize_account_rows,
+                event.account_id,
+                avatar_ready=event.avatar_ready,
+                bio_ready=event.bio_ready,
+            )
             return
         assert event.official_account_id is not None
         jobs = await asyncio.to_thread(self._refresh_official_vip, event.official_account_id)
         await self._publish_account_profile_jobs(jobs)
 
     @staticmethod
-    def _finalize_account_rows(account_id: uuid.UUID) -> int:
+    def _finalize_account_rows(account_id: uuid.UUID, *, avatar_ready: bool = True, bio_ready: bool = True) -> int:
         with session_scope() as session:
-            return finalize_account(session, account_id)
+            return finalize_account(session, account_id, avatar_ready=avatar_ready, bio_ready=bio_ready)
 
     @staticmethod
     def _refresh_official_vip(official_account_id: uuid.UUID) -> list[MediaJob]:

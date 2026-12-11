@@ -285,7 +285,7 @@ class MediaService:
                 subject_id=str(job.official_account_id or job.account_id),
             )
             return
-        avatar_bytes = await self._obtain_avatar_bytes(subject)
+        avatar_bytes, avatar_failed = await self._obtain_avatar_bytes(subject)
         avatar_phash: str | None = None
         avatar_embedding: list[float] | None = None
         if avatar_bytes is not None:
@@ -293,7 +293,15 @@ class MediaService:
             try:
                 avatar_phash, avatar_embedding = await asyncio.to_thread(self._hash_avatar, avatar_bytes, embedder)
             except InvalidImageError:
+                avatar_failed = True
                 self.log.info("account_profile_avatar_invalid_image", subject_id=str(subject.subject_id))
+            except Exception as error:
+                avatar_failed = True
+                self.log.info(
+                    "account_profile_avatar_embed_failed",
+                    subject_id=str(subject.subject_id),
+                    error_type=type(error).__name__,
+                )
         bio_embedding: list[float] | None = None
         if subject.bio:
             sentence_embedder = self._sentence_embedder or get_sentence_embedder(self._settings)
@@ -307,18 +315,23 @@ class MediaService:
                 )
         await asyncio.to_thread(self._store_profile_embeddings, subject, avatar_phash, avatar_embedding, bio_embedding)
         if self._publish_account_embedded is not None:
+            avatar_present = bool(subject.avatar_object_key or subject.avatar_url)
+            bio_present = bool(subject.bio)
             event = AccountEmbeddedEvent(
                 account_id=None if subject.official else subject.subject_id,
                 official_account_id=subject.subject_id if subject.official else None,
-                avatar_ready=avatar_phash is not None and avatar_embedding is not None,
-                bio_ready=bio_embedding is not None,
+                avatar_ready=not avatar_present
+                or (not avatar_failed and avatar_phash is not None and avatar_embedding is not None),
+                bio_ready=not bio_present or bio_embedding is not None,
             )
             await self._publish_account_embedded(event)
 
-    async def _obtain_avatar_bytes(self, subject: _ProfileSubject) -> bytes | None:
+    async def _obtain_avatar_bytes(self, subject: _ProfileSubject) -> tuple[bytes | None, bool]:
+        """Return (bytes, failed); failed is True only when a present avatar could not be obtained."""
+
         if subject.avatar_object_key:
             try:
-                return await asyncio.to_thread(
+                data = await asyncio.to_thread(
                     self._storage.get_bytes, self._storage.media_bucket, subject.avatar_object_key
                 )
             except Exception as error:
@@ -327,7 +340,8 @@ class MediaService:
                     subject_id=str(subject.subject_id),
                     error_type=type(error).__name__,
                 )
-                return None
+                return None, True
+            return data, False
         if subject.avatar_url:
             try:
                 fetched = await self._fetcher.fetch(subject.avatar_url, max_bytes=self._settings.media_max_image_bytes)
@@ -337,16 +351,16 @@ class MediaService:
                     subject_id=str(subject.subject_id),
                     error_type=type(error).__name__,
                 )
-                return None
+                return None, True
             if fetched.status >= 400:
                 self.log.info(
                     "account_profile_avatar_fetch_failed",
                     subject_id=str(subject.subject_id),
                     status=fetched.status,
                 )
-                return None
-            return fetched.body
-        return None
+                return None, True
+            return fetched.body, False
+        return None, False
 
     @staticmethod
     def _hash_avatar(data: bytes, embedder: MediaEmbedder) -> tuple[str, list[float]]:

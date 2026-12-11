@@ -16,7 +16,13 @@ from aegis.common.models.enums import AliasKind, DetectionScope, DiscoveredVia, 
 from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP, OfficialAccount, VipAlias
 from aegis.pipeline.analysis import AnalysisWorker
-from aegis.pipeline.impersonation import finalize_row, phash_similarity, refresh_vip_components, vip_advisory_lock
+from aegis.pipeline.impersonation import (
+    finalize_account,
+    finalize_row,
+    phash_similarity,
+    refresh_vip_components,
+    vip_advisory_lock,
+)
 from aegis.pipeline.incidents import detector_scores
 
 DB_REQUIRED = pytest.mark.skipif(
@@ -180,6 +186,61 @@ def test_partial_finalize_with_lowered_threshold(db_session: Session) -> None:
         assert detection.score == pytest.approx(0.65)
         assert detection.details["state"] == "partial"
         assert detection.details["components"]["avatar"] == 0.0
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_finalize_account_avatar_failure_partial_then_upgrade(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        vip, _official, account, _row = db.setup()
+        account.avatar_embedding = None
+        account.avatar_phash = None
+        db_session.flush()
+        emitted = finalize_account(db_session, account.id, avatar_ready=False, bio_ready=True)
+        assert emitted == 1
+        stored = db_session.get(AccountVipScore, (account.id, vip.id))
+        assert stored is not None
+        assert stored.state is ScoreState.PARTIAL
+        assert stored.score == pytest.approx(0.75)
+        assert stored.components["avatar"] == 0.0
+        assert stored.components["bio"] == 1.0
+        detections = _detections(db_session, account.id)
+        assert len(detections) == 1
+        assert detections[0].details["state"] == "partial"
+
+        account.avatar_embedding = AVATAR
+        account.avatar_phash = "f" * 16
+        db_session.flush()
+        emitted = finalize_account(db_session, account.id, avatar_ready=True, bio_ready=True)
+        assert emitted == 1
+        db_session.refresh(stored)
+        assert stored.state is ScoreState.SCORED
+        assert stored.score == pytest.approx(1.0)
+        detections = _detections(db_session, account.id)
+        assert len(detections) == 1
+        assert detections[0].score == pytest.approx(1.0)
+        assert detections[0].details["state"] == "scored"
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_finalize_account_no_avatar_url_scores_not_partial(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        vip, _official, account, _row = db.setup()
+        account.avatar_url = None
+        account.avatar_embedding = None
+        account.avatar_phash = None
+        db_session.flush()
+        finalize_account(db_session, account.id, avatar_ready=True, bio_ready=True)
+        stored = db_session.get(AccountVipScore, (account.id, vip.id))
+        assert stored is not None
+        assert stored.state is ScoreState.SCORED
+        assert stored.components["avatar"] == 0.0
+        assert stored.score == pytest.approx(0.75)
     finally:
         db.cleanup()
 

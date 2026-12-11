@@ -214,9 +214,18 @@ def finalize_row(
     row: AccountVipScore,
     *,
     partial: bool = False,
+    avatar_ready: bool = True,
+    bio_ready: bool = True,
     now: datetime | None = None,
 ) -> Detection | None:
-    """Finalize one pending row; the conditional UPDATE claims it exactly once."""
+    """Finalize one pending or partial row; the conditional UPDATE claims it exactly once.
+
+    ``partial=True`` is the timeout path and zeroes both embedding
+    components. The embedded-event path passes per-component readiness
+    instead: a component whose fetch/embed failed scores 0 while a ready
+    component is computed from stored embeddings, and any unreadiness
+    leaves the row ``partial`` so a later ready event upgrades it.
+    """
 
     account = session.get(Account, row.account_id)
     vip = session.get(VIP, row.vip_id)
@@ -224,20 +233,21 @@ def finalize_row(
         return None
     context = load_vip_context(session, vip)
     if is_official_account(account, context):
-        claim = session.execute(
+        session.execute(
             update(AccountVipScore)
             .where(
                 AccountVipScore.account_id == row.account_id,
                 AccountVipScore.vip_id == row.vip_id,
-                AccountVipScore.state == ScoreState.PENDING_EMBEDDINGS,
+                AccountVipScore.state.in_([ScoreState.PENDING_EMBEDDINGS, ScoreState.PARTIAL]),
             )
             .values(state=ScoreState.SCREENED_OUT, components={"official_exclusion": True}, pending_since=None)
         )
         session.flush()
         return None
     stored = dict(row.components or {})
-    avatar = 0.0 if partial else avatar_component(session, account, vip.id)
-    bio = 0.0 if partial else bio_component(session, account, vip.id)
+    is_partial = partial or not avatar_ready or not bio_ready
+    avatar = 0.0 if partial or not avatar_ready else avatar_component(session, account, vip.id)
+    bio = 0.0 if partial or not bio_ready else bio_component(session, account, vip.id)
     components: dict[str, Any] = {
         "handle": float(stored.get("handle", 0.0) or 0.0),
         "display_name": float(stored.get("display_name", 0.0) or 0.0),
@@ -249,7 +259,7 @@ def finalize_row(
     }
     discount = _parody_discount(account)
     score = _combined_score(components, discount)
-    new_state = ScoreState.PARTIAL if partial else ScoreState.SCORED
+    new_state = ScoreState.PARTIAL if is_partial else ScoreState.SCORED
     claim = cast(
         CursorResult[Any],
         session.execute(
@@ -257,7 +267,7 @@ def finalize_row(
             .where(
                 AccountVipScore.account_id == row.account_id,
                 AccountVipScore.vip_id == row.vip_id,
-                AccountVipScore.state == ScoreState.PENDING_EMBEDDINGS,
+                AccountVipScore.state.in_([ScoreState.PENDING_EMBEDDINGS, ScoreState.PARTIAL]),
             )
             .values(
                 state=new_state,
@@ -282,20 +292,33 @@ def finalize_row(
     return detection
 
 
-def finalize_account(session: Session, account_id: uuid.UUID) -> int:
-    """Finalize every pending row for an account; returns detections emitted."""
+def finalize_account(
+    session: Session,
+    account_id: uuid.UUID,
+    *,
+    avatar_ready: bool = True,
+    bio_ready: bool = True,
+) -> int:
+    """Finalize every pending or partial row for an account; returns detections emitted.
+
+    The embedded event's readiness flags drive partial state: any
+    unreadiness leaves rows ``partial`` (failed components score 0), and
+    a later ready event claims the partial rows and upgrades them.
+    Legitimately absent components arrive ready from the media worker,
+    so they score normally rather than partial.
+    """
 
     rows = list(
         session.execute(
             select(AccountVipScore).where(
                 AccountVipScore.account_id == account_id,
-                AccountVipScore.state == ScoreState.PENDING_EMBEDDINGS,
+                AccountVipScore.state.in_([ScoreState.PENDING_EMBEDDINGS, ScoreState.PARTIAL]),
             )
         ).scalars()
     )
     emitted = 0
     for row in rows:
-        if finalize_row(session, row) is not None:
+        if finalize_row(session, row, avatar_ready=avatar_ready, bio_ready=bio_ready) is not None:
             emitted += 1
     session.flush()
     return emitted

@@ -120,8 +120,8 @@ class MiniLmEmbedder:
         if self._model is not None:
             return
         module = importlib.import_module("sentence_transformers")
-        cache_dir = self._models_dir / SENTENCE_CACHE_DIR_NAME
-        self._model = module.SentenceTransformer(SENTENCE_MODEL_NAME, cache_dir=str(cache_dir))
+        cache_folder = self._models_dir / SENTENCE_CACHE_DIR_NAME
+        self._model = module.SentenceTransformer(SENTENCE_MODEL_NAME, cache_folder=str(cache_folder))
 
     def embed(self, text: str) -> list[float]:
         self._ensure_loaded()

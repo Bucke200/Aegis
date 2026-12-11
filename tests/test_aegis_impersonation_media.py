@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import sys
+import types
 import uuid
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -331,6 +334,76 @@ async def test_broker_account_embedded_publishes_on_events_accounts(pg_engine) -
             assert payload["account_id"] == str(account_id)
             assert payload["bio_ready"] is True
             await message.ack()
+    finally:
+        with Session(pg_engine) as session:
+            _cleanup(session, account_ids, [])
+
+
+def test_sentence_embedder_lazy_loader_passes_cache_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aegis.pipeline.embedding import SENTENCE_MODEL_NAME, MiniLmEmbedder
+
+    recorded: dict[str, Any] = {}
+
+    class _Vector:
+        def tolist(self) -> list[float]:
+            return [3.0, 4.0] + [0.0] * 382
+
+    class FakeSentenceTransformer:
+        def __init__(self, model: str, cache_folder: str | None = None, **kwargs: Any) -> None:
+            if kwargs:
+                raise TypeError(f"unexpected SentenceTransformer kwargs: {sorted(kwargs)}")
+            recorded["model"] = model
+            recorded["cache_folder"] = cache_folder
+            recorded["kwargs"] = kwargs
+
+        def encode(self, text: str, show_progress_bar: bool = False) -> _Vector:
+            return _Vector()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        types.SimpleNamespace(SentenceTransformer=FakeSentenceTransformer),
+    )
+
+    embedder = MiniLmEmbedder(models_dir=tmp_path)
+    vector = embedder.embed("a bio")
+
+    assert recorded["model"] == SENTENCE_MODEL_NAME
+    assert recorded["cache_folder"] == str(tmp_path / "sentence-embedding")
+    assert recorded["kwargs"] == {}
+    assert vector[:2] == pytest.approx([0.6, 0.8])
+
+
+@DB_REQUIRED
+async def test_no_avatar_or_bio_is_legitimately_ready(pg_engine) -> None:
+    account_ids: list[uuid.UUID] = []
+    with Session(pg_engine) as session:
+        account = Account(
+            source=Source.X,
+            platform_account_id=f"media-{uuid.uuid4().hex[:8]}",
+            handle="bare_suspect",
+            bio=None,
+            avatar_url=None,
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+        )
+        session.add(account)
+        session.commit()
+        account_ids.append(account.id)
+        account_id = account.id
+    published: list[AccountEmbeddedEvent] = []
+    service = _service(pg_engine, FakeFetcher(), FakeStorage(), published)
+    try:
+        await service.handle(
+            {"schema": 1, "kind": "account_profile", "account_id": str(account_id), "url": "", "media_type": "image"}
+        )
+        assert len(published) == 1
+        assert published[0].avatar_ready is True
+        assert published[0].bio_ready is True
+        with Session(pg_engine) as session:
+            row = session.get(Account, account_id)
+            assert row is not None
+            assert row.avatar_embedding is None
+            assert row.bio_embedding is None
     finally:
         with Session(pg_engine) as session:
             _cleanup(session, account_ids, [])
