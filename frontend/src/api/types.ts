@@ -150,6 +150,7 @@ export interface Incident {
   assignee_id: string | null
   campaign_id: string | null
   outcome: IncidentOutcome | null
+  source_removed?: boolean
   below_threshold: boolean
   merged_into_id: string | null
   created_at: string
@@ -355,6 +356,82 @@ export interface AlertRuleCreate {
 }
 
 export type AlertRuleUpdate = Partial<AlertRuleCreate>
+
+export type CaptureStatus = 'queued' | 'running' | 'succeeded' | 'partial' | 'failed'
+export type CaptureTrigger = 'created' | 'rescored' | 'item_attached' | 'recapture'
+
+export interface EvidenceManifest {
+  incident_id: string
+  version: number
+  manifest_sha256: string
+  prev_manifest_sha256: string | null
+  created_at: string
+}
+
+export interface EvidenceCapture {
+  id: string
+  incident_id: string
+  request_id: string
+  trigger: CaptureTrigger
+  status: CaptureStatus
+  attempts: number
+  last_error: string | null
+  manifest_version: number | null
+  requested_at: string
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface EvidenceDetail {
+  incident_id: string
+  artifacts: EvidenceArtifact[]
+  manifests: EvidenceManifest[]
+  captures: EvidenceCapture[]
+}
+
+export type SubmissionKind = 'post' | 'profile' | 'unknown'
+export type SubmissionStatus = 'queued' | 'fetched' | 'published' | 'needs_text' | 'failed'
+
+export interface Submission {
+  id: string
+  url: string
+  normalized_url: string
+  kind: SubmissionKind
+  submitted_by: string
+  vip_id: string | null
+  note: string | null
+  analyst_text: string | null
+  status: SubmissionStatus
+  extractor: string | null
+  error: string | null
+  item_dedup_key: string | null
+  account_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface SubmissionDetail {
+  submission: Submission
+  item: ItemSummary | null
+  incident: Incident | null
+  account: AccountSummary | null
+}
+
+export type SourceHealthStatus = 'healthy' | 'degraded' | 'auth_failed' | 'stale'
+
+export interface SourceHealth {
+  source: Source
+  status: SourceHealthStatus
+  last_item_at: string | null
+  last_error: string | null
+  consecutive_failures: number
+  checked_at: string
+}
+
+export interface Domain {
+  vip_id: string
+  domain: string
+}
 
 export interface SocketEvent {
   type: 'ready' | 'created' | 'updated' | 'merged'
