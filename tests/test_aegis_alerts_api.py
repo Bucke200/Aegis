@@ -676,7 +676,25 @@ def test_slack_user_id_admin_patch_and_me(client: TestClient, context: dict[str,
     assert set_again.status_code == 200
     nulled = client.patch("/auth/me", json={"slack_user_id": None}, headers=_auth(context, "analyst"))
     assert nulled.status_code == 200
-    assert nulled.json()["user"]["slack_user_id"] is None
+    assert nulled.json()["user"]["slack_user_id"] == "UME0000002"
+
+    admin_cleared = client.patch(f"/users/{analyst_id}", json={"slack_user_id": ""}, headers=_auth(context, "admin"))
+    assert admin_cleared.status_code == 200, admin_cleared.text
+    assert admin_cleared.json()["slack_user_id"] is None
+    with Session(pg_engine) as session:
+        stored = session.get(User, uuid.UUID(analyst_id))
+        assert stored is not None
+        assert stored.slack_user_id is None
+
+    admin_untouched = client.patch(
+        f"/users/{analyst_id}", json={"display_name": "Analyst B"}, headers=_auth(context, "admin")
+    )
+    assert admin_untouched.status_code == 200, admin_untouched.text
+    assert admin_untouched.json()["slack_user_id"] is None
+    with Session(pg_engine) as session:
+        stored = session.get(User, uuid.UUID(analyst_id))
+        assert stored is not None
+        assert stored.slack_user_id is None
 
     lead_me = client.get("/auth/me", headers=_auth(context, "lead"))
     assert lead_me.json()["user"]["slack_user_id"] is None

@@ -177,10 +177,14 @@ def update_me(
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ) -> schemas.MeResponse:
-    """Set or clear the caller's own Slack user ID for DM delivery and ack mapping."""
+    """Set or clear the caller's own Slack user ID for DM delivery and ack mapping.
+
+    An empty string clears the stored ID; an absent or null field leaves it
+    untouched.
+    """
 
     if "slack_user_id" in payload.model_fields_set:
-        value = payload.slack_user_id if payload.slack_user_id is not None else ""
+        value = schemas.slack_user_id_change(payload.slack_user_id, supplied=True)
         UserService(session).update_user(user.id, slack_user_id=value, actor_id=user.id)
         session.flush()
     return _me_response(session, user)

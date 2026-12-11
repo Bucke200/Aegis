@@ -141,6 +141,13 @@ class UserService:
         slack_user_id: str | None = None,
         actor_id: uuid.UUID | None = None,
     ) -> User:
+        """Update a user.
+
+        ``slack_user_id`` is ``None`` when the caller supplies nothing (the
+        stored ID is left untouched) and an empty string when the caller
+        explicitly clears it (the stored ID becomes NULL).
+        """
+
         user = self.get_user(user_id)
         changes: dict[str, Any] = {}
         slack_user_id_changed_to: str | None = None

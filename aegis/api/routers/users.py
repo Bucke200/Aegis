@@ -77,7 +77,10 @@ def update_user(
         display_name=payload.display_name,
         role=payload.role,
         is_active=payload.is_active,
-        slack_user_id=payload.slack_user_id,
+        slack_user_id=schemas.slack_user_id_change(
+            payload.slack_user_id,
+            supplied="slack_user_id" in payload.model_fields_set,
+        ),
         actor_id=actor.id,
     )
     return schemas.UserRead.model_validate(user)

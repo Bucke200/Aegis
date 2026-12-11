@@ -404,6 +404,30 @@ def validate_slack_user_id(value: str | None) -> str | None:
     return stripped
 
 
+def slack_user_id_change(value: str | None, *, supplied: bool) -> str | None:
+    """The Slack user ID change carried by a request body.
+
+    ``None`` leaves the stored ID untouched, whether the field was absent or
+    explicitly null. An empty string is the explicit clear value and nulls
+    the stored ID. Both PATCH paths use this representation.
+    """
+
+    if not supplied:
+        return None
+    return value
+
+
+def normalize_slack_user_id_input(value: str | None) -> str | None:
+    """Validate a Slack user ID, keeping a blank string as the clear value."""
+
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    return validate_slack_user_id(stripped)
+
+
 class UserCreate(BaseModel):
     email: str
     password: str = Field(min_length=8)
@@ -420,7 +444,7 @@ class UserUpdate(BaseModel):
     @field_validator("slack_user_id")
     @classmethod
     def _validate_slack_user_id(cls, value: str | None) -> str | None:
-        return validate_slack_user_id(value)
+        return normalize_slack_user_id_input(value)
 
 
 class UserRead(BaseModel):
@@ -459,7 +483,7 @@ class MeUpdate(BaseModel):
     @field_validator("slack_user_id")
     @classmethod
     def _validate_slack_user_id(cls, value: str | None) -> str | None:
-        return validate_slack_user_id(value)
+        return normalize_slack_user_id_input(value)
 
 
 class SubmissionCreate(BaseModel):
