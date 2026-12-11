@@ -100,7 +100,9 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync --frozen --group capture
+      - name: Install Playwright Chromium for the host proxy tests
+        run: uv run playwright install --with-deps chromium
       - name: Build the capture image
         run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test build capture
       - name: Start the slice stack
