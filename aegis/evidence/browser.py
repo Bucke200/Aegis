@@ -115,6 +115,7 @@ class PlaywrightRenderer:
             if page_height > self._max_screenshot_height:
                 screenshot = await page.screenshot(
                     type="png",
+                    full_page=True,
                     clip={
                         "x": 0,
                         "y": 0,
