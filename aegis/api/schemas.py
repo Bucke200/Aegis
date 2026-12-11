@@ -439,7 +439,10 @@ class UserUpdate(BaseModel):
     display_name: str | None = None
     role: UserRole | None = None
     is_active: bool | None = None
-    slack_user_id: str | None = None
+    slack_user_id: str | None = Field(
+        default=None,
+        description="Omit or null to leave unchanged; empty string clears the Slack user ID",
+    )
 
     @field_validator("slack_user_id")
     @classmethod
@@ -478,7 +481,10 @@ class MeResponse(BaseModel):
 
 
 class MeUpdate(BaseModel):
-    slack_user_id: str | None = None
+    slack_user_id: str | None = Field(
+        default=None,
+        description="Omit or null to leave unchanged; empty string clears the Slack user ID",
+    )
 
     @field_validator("slack_user_id")
     @classmethod
