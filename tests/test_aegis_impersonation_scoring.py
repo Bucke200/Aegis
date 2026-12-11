@@ -284,6 +284,150 @@ def test_account_embedded_consumer_finalizes_committed_rows(pg_engine) -> None:
             db.cleanup()
 
 
+def test_recompute_strategy_map() -> None:
+    from aegis.pipeline.analysis import recompute_strategy
+
+    assert recompute_strategy("vip.alias_added", None) == "batch"
+    assert recompute_strategy("vip.alias_removed", None) == "batch"
+    assert recompute_strategy("vip.official_account_added", None) == "batch"
+    assert recompute_strategy("vip.reference_media_added", None) == "batch"
+    assert recompute_strategy("vip.updated", ["impersonation_threshold"]) == "threshold"
+    assert recompute_strategy("vip.updated", ["sensitivity"]) == "threshold"
+    assert recompute_strategy("vip.updated", ["impersonation_threshold", "sensitivity"]) == "threshold"
+    assert recompute_strategy("vip.updated", ["name"]) == "batch"
+    assert recompute_strategy("vip.updated", None) == "batch"
+    assert recompute_strategy("vip.created", None) == "none"
+    assert recompute_strategy("vip.domain_added", None) == "none"
+    assert recompute_strategy("vip.context_keyword_added", None) == "none"
+    assert recompute_strategy("vip.fingerprint_added", None) == "none"
+    assert recompute_strategy("vip.monitoring_paused", ["monitoring_active"]) == "none"
+
+
+@DB_REQUIRED
+def test_threshold_only_recompute_emits_for_crossers(pg_engine) -> None:
+    with Session(pg_engine) as session:
+        db = _Db(session)
+        vip, _official, account, row = db.setup(threshold=0.70)
+        row.state = ScoreState.PARTIAL
+        row.score = 0.65
+        row.components = {"handle": 1.0, "display_name": 1.0, "metadata": 1.0, "avatar": 0.0, "bio": 0.0}
+        row.pending_since = None
+        row.vip_config_version = 1
+        vip.impersonation_threshold = 0.60
+        vip.config_version = 2
+        vip_id = vip.id
+        account_id = account.id
+        session.commit()
+
+    published: list = []
+
+    async def publish(job) -> None:
+        published.append(job)
+
+    worker = AnalysisWorker(publish_media_job=publish)
+    payload = {
+        "schema": 1,
+        "vip_id": str(vip_id),
+        "config_version": 2,
+        "change": "vip.updated",
+        "changed_fields": ["impersonation_threshold"],
+    }
+    try:
+        asyncio.run(worker.handle_config_recompute(payload))
+        with Session(pg_engine) as session:
+            detections = _detections(session, account_id)
+            assert len(detections) == 1
+            assert detections[0].score == pytest.approx(0.65)
+            assert detections[0].details["threshold"] == 0.60
+            stored = session.get(AccountVipScore, (account_id, vip_id))
+            assert stored is not None
+            assert stored.vip_config_version == 2
+        asyncio.run(worker.handle_config_recompute(payload))
+        with Session(pg_engine) as session:
+            assert len(_detections(session, account_id)) == 1
+    finally:
+        with Session(pg_engine) as session:
+            db.cleanup()
+
+
+@DB_REQUIRED
+def test_batch_recompute_and_official_job_first(pg_engine) -> None:
+    with Session(pg_engine) as session:
+        db = _Db(session)
+        vip, official, account, row = db.setup()
+        row.state = ScoreState.SCORED
+        row.score = 1.0
+        row.pending_since = None
+        row.vip_config_version = 1
+        account.handle = "zzzzqqqq"
+        account.display_name = "Zzz Qqq"
+        official.avatar_embedding = None
+        official.bio_embedding = None
+        vip.config_version = 2
+        vip_id = vip.id
+        account_id = account.id
+        official_id = official.id
+        session.commit()
+
+    published: list = []
+
+    async def publish(job) -> None:
+        published.append(job)
+
+    worker = AnalysisWorker(publish_media_job=publish)
+    payload = {"schema": 1, "vip_id": str(vip_id), "config_version": 2, "change": "vip.alias_added"}
+    try:
+        asyncio.run(worker.handle_config_recompute(payload))
+        assert published
+        assert published[0].official_account_id == official_id
+        with Session(pg_engine) as session:
+            stored = session.get(AccountVipScore, (account_id, vip_id))
+            assert stored is not None
+            assert stored.vip_config_version == 2
+            assert stored.components["handle"] < 0.5
+    finally:
+        with Session(pg_engine) as session:
+            db.cleanup()
+
+
+@DB_REQUIRED
+def test_lock_contention_skips_batch_then_recovers(pg_engine) -> None:
+    with Session(pg_engine) as session:
+        db = _Db(session)
+        vip, _official, account, row = db.setup()
+        row.state = ScoreState.SCORED
+        row.score = 0.65
+        row.vip_config_version = 1
+        vip.config_version = 2
+        vip_id = vip.id
+        account_id = account.id
+        session.commit()
+
+    published: list = []
+
+    async def publish(job) -> None:
+        published.append(job)
+
+    worker = AnalysisWorker(publish_media_job=publish)
+    payload = {"schema": 1, "vip_id": str(vip_id), "config_version": 2, "change": "vip.alias_added"}
+    try:
+        with vip_advisory_lock(vip_id) as acquired:
+            assert acquired is True
+            asyncio.run(worker.handle_config_recompute(payload))
+            with Session(pg_engine) as session:
+                stored = session.get(AccountVipScore, (account_id, vip_id))
+                assert stored is not None
+                assert stored.vip_config_version == 1
+        asyncio.run(worker.handle_config_recompute(payload))
+        with Session(pg_engine) as session:
+            stored = session.get(AccountVipScore, (account_id, vip_id))
+            assert stored is not None
+            assert stored.vip_config_version == 2
+    finally:
+        with Session(pg_engine) as session:
+            db.cleanup()
+
+
 @DB_REQUIRED
 def test_vip_advisory_lock_try_acquire(pg_engine) -> None:
     vip_id = uuid.uuid4()

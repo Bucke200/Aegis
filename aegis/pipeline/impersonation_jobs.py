@@ -27,7 +27,7 @@ from aegis.common.models.collected import AccountVipScore
 from aegis.common.models.enums import ScoreState
 from aegis.common.models.reference import VIP
 from aegis.common.topology import MEDIA_ANALYZE
-from aegis.pipeline.impersonation import finalize_row, recompute_row, vip_advisory_lock
+from aegis.pipeline.impersonation import batch_recompute_vip, finalize_row, vip_advisory_lock
 
 PublishJob = Callable[[MediaJob], Awaitable[None]]
 
@@ -85,27 +85,8 @@ def _lagging_vip_ids(session: Session) -> list[uuid.UUID]:
 
 
 def _recompute_lagging_rows(vip_id: uuid.UUID) -> list[MediaJob]:
-    jobs: list[MediaJob] = []
     with session_scope() as session:
-        vip = session.get(VIP, vip_id)
-        if vip is None:
-            return jobs
-        rows = list(
-            session.execute(
-                select(AccountVipScore).where(
-                    AccountVipScore.vip_id == vip_id,
-                    or_(
-                        AccountVipScore.vip_config_version.is_(None),
-                        AccountVipScore.vip_config_version < vip.config_version,
-                    ),
-                )
-            ).scalars()
-        )
-        for row in rows:
-            job = recompute_row(session, row)
-            if job is not None:
-                jobs.append(job)
-    return jobs
+        return batch_recompute_vip(session, vip_id)
 
 
 async def _publish_jobs(jobs: list[MediaJob], publish_job: PublishJob | None) -> None:

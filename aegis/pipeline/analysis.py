@@ -68,7 +68,13 @@ from aegis.detectors.persistence import upsert_detection
 from aegis.detectors.solicitation import SOLICITATION_MODEL_VERSION, solicitation_draft
 from aegis.detectors.text import DetectionDraft, run_stage1
 from aegis.detectors.toxicity import ToxicityScorer, get_toxicity_scorer
-from aegis.pipeline.impersonation import finalize_account, refresh_vip_components, vip_advisory_lock
+from aegis.pipeline.impersonation import (
+    batch_recompute_vip,
+    finalize_account,
+    reevaluate_vip_threshold,
+    refresh_vip_components,
+    vip_advisory_lock,
+)
 from aegis.pipeline.incidents import (
     IncidentBuild,
     detector_scores,
@@ -601,6 +607,58 @@ class AnalysisWorker:
             with session_scope() as session:
                 return refresh_vip_components(session, vip_id)
 
+    async def handle_config_recompute(self, payload: dict[str, Any]) -> None:
+        """Recompute impersonation scores for a VIP config change; never raises.
+
+        The hourly sweeper recovers any event this handler skips or fails.
+        """
+
+        log = get_logger("analysis-worker")
+        try:
+            event = parse_config_changed(payload)
+        except Exception as error:
+            log.warning("config_recompute_ignored_unparsed", error=str(error))
+            return
+        strategy = recompute_strategy(event.change, event.changed_fields)
+        if strategy == "none":
+            log.info(
+                "config_recompute_noop",
+                vip_id=str(event.vip_id),
+                config_version=event.config_version,
+                change=event.change,
+            )
+            return
+        try:
+            if strategy == "batch":
+                jobs = await asyncio.to_thread(self._batch_recompute_vip, event.vip_id)
+                await self._publish_account_profile_jobs(jobs)
+            else:
+                await asyncio.to_thread(self._threshold_reevaluate_vip, event.vip_id)
+        except Exception as error:
+            log.warning(
+                "config_recompute_failed",
+                vip_id=str(event.vip_id),
+                config_version=event.config_version,
+                change=event.change,
+                error_type=type(error).__name__,
+            )
+
+    @staticmethod
+    def _batch_recompute_vip(vip_id: uuid.UUID) -> list[MediaJob]:
+        with vip_advisory_lock(vip_id) as acquired:
+            if not acquired:
+                return []
+            with session_scope() as session:
+                return batch_recompute_vip(session, vip_id)
+
+    @staticmethod
+    def _threshold_reevaluate_vip(vip_id: uuid.UUID) -> int:
+        with vip_advisory_lock(vip_id) as acquired:
+            if not acquired:
+                return 0
+            with session_scope() as session:
+                return reevaluate_vip_threshold(session, vip_id)
+
     @staticmethod
     async def _await_task_to_completion(task: asyncio.Task[Any]) -> None:
         """Await ``task`` shielded until it is done, absorbing caller cancellations.
@@ -764,21 +822,22 @@ def invalidate_cache_from_payload(cache: VipConfigCache, payload: dict[str, Any]
         clear_prescreen_cache()
 
 
-async def handle_config_recompute(payload: dict[str, Any]) -> None:
-    """Temporary no-op for ``config.recompute`` until WP-25 replaces it; never raises."""
+def recompute_strategy(change: str, changed_fields: list[str] | None) -> str:
+    """Map a config change to its impersonation recompute strategy."""
 
-    log = get_logger("analysis-worker")
-    try:
-        event = parse_config_changed(payload)
-    except Exception as error:
-        log.warning("config_recompute_ignored_unparsed", error=str(error))
-        return
-    log.info(
-        "config_recompute_ignored",
-        vip_id=str(event.vip_id),
-        config_version=event.config_version,
-        change=event.change,
-    )
+    if change.startswith(("vip.alias_", "vip.official_account_", "vip.reference_media_")):
+        return "batch"
+    if change == "vip.updated":
+        if changed_fields is not None and set(changed_fields) <= {"impersonation_threshold", "sensitivity"}:
+            return "threshold"
+        return "batch"
+    return "none"
+
+
+async def handle_config_recompute(payload: dict[str, Any]) -> None:
+    """Module-level ``config.recompute`` handler without a media publisher."""
+
+    await AnalysisWorker().handle_config_recompute(payload)
 
 
 async def start_config_invalidation_consumer(
@@ -869,7 +928,7 @@ async def run_worker() -> None:
         await start_config_invalidation_consumer(channel, topology.config, worker.vip_config_cache)
         consumer = QueueConsumer(channel, ITEMS_NORMALIZED, handle)
         media_analyzed_consumer = QueueConsumer(channel, MEDIA_ANALYZED, handle_media_analyzed)
-        recompute_consumer = QueueConsumer(channel, CONFIG_RECOMPUTE, handle_config_recompute)
+        recompute_consumer = QueueConsumer(channel, CONFIG_RECOMPUTE, worker.handle_config_recompute)
         embedded_consumer = QueueConsumer(channel, ACCOUNT_EMBEDDED, worker.handle_account_embedded)
         await consumer.start()
         await media_analyzed_consumer.start()

@@ -24,10 +24,10 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from aegis.common.db import get_engine
-from aegis.common.events import MediaJob
+from aegis.common.events import MediaJob, MediaJobKind
 from aegis.common.logging import get_logger
 from aegis.common.models.collected import Account, AccountVipScore
-from aegis.common.models.enums import DetectionScope, ReferenceMediaKind, ScoreState
+from aegis.common.models.enums import DetectionScope, MediaType, ReferenceMediaKind, ScoreState
 from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP, OfficialAccount, ReferenceMedia
 from aegis.detectors.impersonation.prescreen import (
@@ -390,6 +390,71 @@ def recompute_row(session: Session, row: AccountVipScore, *, now: datetime | Non
     _emit_detection(session, account, vip, row, score=score, components=components, discount=discount, state=new_state)
     session.flush()
     return None
+
+
+def official_profile_job(official: OfficialAccount) -> MediaJob:
+    return MediaJob(
+        kind=MediaJobKind.ACCOUNT_PROFILE,
+        official_account_id=official.id,
+        url="",
+        media_type=MediaType.IMAGE,
+    )
+
+
+def batch_recompute_vip(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
+    """Stale-and-batch recompute for one VIP; caller holds the advisory lock.
+
+    Official embedding jobs come first for officials still missing
+    embeddings, then every row behind the current config version is
+    recomputed live from stored embeddings.
+    """
+
+    vip = session.get(VIP, vip_id)
+    if vip is None:
+        return []
+    jobs: list[MediaJob] = []
+    officials = session.execute(select(OfficialAccount).where(OfficialAccount.vip_id == vip_id)).scalars()
+    for official in officials:
+        if official.avatar_embedding is None or official.bio_embedding is None:
+            jobs.append(official_profile_job(official))
+    rows = list(
+        session.execute(
+            select(AccountVipScore).where(
+                AccountVipScore.vip_id == vip_id,
+                (AccountVipScore.vip_config_version.is_(None))
+                | (AccountVipScore.vip_config_version < vip.config_version),
+            )
+        ).scalars()
+    )
+    for row in rows:
+        job = recompute_row(session, row)
+        if job is not None:
+            jobs.append(job)
+    session.flush()
+    return jobs
+
+
+def reevaluate_vip_threshold(session: Session, vip_id: uuid.UUID) -> int:
+    """Threshold-only re-evaluation; caller holds the advisory lock."""
+
+    vip = session.get(VIP, vip_id)
+    if vip is None:
+        return 0
+    rows = list(
+        session.execute(
+            select(AccountVipScore).where(
+                AccountVipScore.vip_id == vip_id,
+                AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL]),
+                (AccountVipScore.vip_config_version.is_(None))
+                | (AccountVipScore.vip_config_version < vip.config_version),
+            )
+        ).scalars()
+    )
+    for row in rows:
+        reevaluate_threshold(session, row)
+        row.vip_config_version = vip.config_version
+    session.flush()
+    return len(rows)
 
 
 def refresh_vip_components(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
