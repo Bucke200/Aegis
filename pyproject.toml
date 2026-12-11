@@ -67,7 +67,7 @@ analysis = [
     "confusable-homoglyphs>=3.3,<4",
 ]
 media = [
-    "clamd>=1.0,<2",
+    "filetype>=1.2,<2",
     "imagehash>=4.3,<5",
     "open-clip-torch>=2.29,<3",
     "paddleocr>=2.9,<3",
@@ -87,6 +87,7 @@ dev = [
     "respx>=0.22,<1",
     "pytest-timeout>=2.4.0",
     "aiosmtpd>=1.4.6",
+    "filetype>=1.2,<2",
 ]
 
 [tool.hatch.build.targets.wheel]
