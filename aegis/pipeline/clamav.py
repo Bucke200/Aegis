@@ -60,12 +60,12 @@ class ClamAvClient:
                         writer.write(chunk)
                     writer.write(struct.pack("!I", 0))
                     await writer.drain()
-                    response = await reader.readline()
+                    response = await reader.readuntil(b"\x00")
                 finally:
                     writer.close()
                     with contextlib.suppress(OSError):
                         await writer.wait_closed()
-        except (OSError, TimeoutError) as error:
+        except (OSError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
             raise ClamUnavailableError(f"clamav unavailable: {error}") from error
         return self._parse_response(response)
 
