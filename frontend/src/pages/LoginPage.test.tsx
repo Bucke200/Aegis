@@ -25,6 +25,7 @@ const meResponse: MeResponse = {
     display_name: 'Analyst',
     role: 'analyst',
     mfa_enabled: true,
+    slack_user_id: null,
     is_active: true,
     created_at: '2026-10-05T12:00:00Z',
   },

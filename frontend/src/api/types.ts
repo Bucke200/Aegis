@@ -17,6 +17,12 @@ export type IncidentEventType =
   | 'merged_into'
   | 'campaign_linked'
 export type UserRole = 'admin' | 'lead' | 'analyst' | 'viewer'
+export type AlertKind = 'immediate' | 'digest' | 'escalation' | 'assignment'
+export type AlertChannel = 'email' | 'slack'
+export type AlertDeliveryStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'acknowledged'
+export type AlertDeliveryKind = 'initial' | 'update' | 'escalation' | 'digest' | 'assignment'
+export type AlertScope = 'vip' | 'user'
+export type DigestInterval = 'hourly' | 'daily'
 export type Source =
   | 'replay'
   | 'manual'
@@ -68,6 +74,8 @@ export const SOURCES: Source[] = [
 export const LANGUAGES = ['en', 'hi', 'hi-Latn']
 export const ALIAS_KINDS: AliasKind[] = ['name', 'nickname', 'transliteration', 'handle', 'hashtag']
 export const FINGERPRINT_KINDS: FingerprintKind[] = ['phone', 'email', 'address_token', 'other']
+export const ALERT_KINDS: AlertKind[] = ['immediate', 'digest', 'escalation', 'assignment']
+export const ALERT_CHANNELS: AlertChannel[] = ['email', 'slack']
 
 export interface TokenResponse {
   access_token: string
@@ -84,6 +92,7 @@ export interface UserSummary {
 
 export interface UserRead extends UserSummary {
   mfa_enabled: boolean
+  slack_user_id: string | null
   is_active: boolean
   created_at: string
 }
@@ -271,6 +280,81 @@ export interface Fingerprint {
   salt_id: string
   created_at: string
 }
+
+export interface AlertDelivery {
+  id: string
+  channel: AlertChannel
+  status: AlertDeliveryStatus
+  kind: AlertDeliveryKind | null
+  attempts: number
+  sent_at: string | null
+}
+
+export interface Alert {
+  id: string
+  rule_id: string | null
+  incident_ids: string[]
+  group_key: string
+  vip_id: string | null
+  user_id: string | null
+  severity: Severity | null
+  threat_type: string | null
+  kind: AlertKind | null
+  window_ends_at: string | null
+  created_at: string
+  acknowledged_at: string | null
+  acknowledged_by: string | null
+  escalated_at: string | null
+  digest_sent_at: string | null
+  deliveries: AlertDelivery[]
+}
+
+export interface AlertRuleRecipient {
+  channel: AlertChannel
+  address: string
+}
+
+export interface QuietHours {
+  start: string
+  end: string
+}
+
+export interface AlertRule {
+  id: string
+  scope: AlertScope
+  scope_id: string | null
+  min_severity: Severity
+  channels: string[]
+  quiet_hours: QuietHours | null
+  escalation_after: number | null
+  secondary_recipient: string | null
+  name: string
+  enabled: boolean
+  recipients: AlertRuleRecipient[]
+  digest_severities: string[]
+  digest_interval: DigestInterval | null
+  timezone: string
+  created_by: string | null
+  created_at: string
+}
+
+export interface AlertRuleCreate {
+  name: string
+  scope: AlertScope
+  scope_id: string
+  min_severity: Severity
+  channels: AlertChannel[]
+  quiet_hours: QuietHours | null
+  escalation_after: number | null
+  secondary_recipient: string | null
+  enabled: boolean
+  recipients: AlertRuleRecipient[]
+  digest_severities: Severity[]
+  digest_interval: DigestInterval | null
+  timezone: string
+}
+
+export type AlertRuleUpdate = Partial<AlertRuleCreate>
 
 export interface SocketEvent {
   type: 'ready' | 'created' | 'updated' | 'merged'
