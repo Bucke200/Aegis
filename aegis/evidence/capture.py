@@ -435,6 +435,39 @@ def validate_capture_egress(settings: Settings, logger: Any = None) -> None:
     )
 
 
+def validate_capture_sandbox(settings: Settings, logger: Any = None) -> None:
+    """Refuse a disabled Chromium sandbox in production.
+
+    ``capture_chromium_sandbox`` defaults to on. Turning it off is
+    allowed outside production (for example on CI runners that cannot
+    create unprivileged user namespaces) with a loud warning, but
+    production startup refuses it outright.
+    """
+
+    if settings.capture_chromium_sandbox:
+        return
+    active_log = logger if logger is not None else get_logger(__name__)
+    if settings.is_production:
+        active_log.error(
+            "capture_chromium_sandbox_disabled_in_production",
+            environment=settings.environment,
+        )
+        raise SystemExit(
+            "the Chromium sandbox must stay enabled in production: set AEGIS_CAPTURE_CHROMIUM_SANDBOX=true"
+        )
+    active_log.warning(
+        "chromium_sandbox_disabled",
+        environment=settings.environment,
+    )
+
+
+def validate_capture_startup(settings: Settings, logger: Any = None) -> None:
+    """Run every fail-closed capture startup check before consuming."""
+
+    validate_capture_egress(settings, logger=logger)
+    validate_capture_sandbox(settings, logger=logger)
+
+
 class CaptureService:
     """Consumes capture requests and records evidence through the WP-07 store."""
 
@@ -705,7 +738,7 @@ async def run_capture_worker(service: CaptureService | None = None, renderer: Pa
     configure_logging()
     log = get_logger("capture")
     settings = get_settings()
-    validate_capture_egress(settings, logger=log)
+    validate_capture_startup(settings, logger=log)
     active_renderer: PageRenderer = renderer if renderer is not None else PlaywrightRenderer(settings)
     if isinstance(active_renderer, PlaywrightRenderer):
         await active_renderer.start()

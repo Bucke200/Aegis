@@ -90,6 +90,10 @@ jobs:
       AEGIS_TEST_RABBITMQ_URL: amqp://aegis:aegis123@localhost:5672/
       AEGIS_MINIO_ENDPOINT: localhost:9000
       AEGIS_CAPTURE_EGRESS_PROXY: http://localhost:3128
+      # Sandbox off only here: GH runners cannot create unprivileged user
+      # namespaces (AppArmor), so sandboxed Chromium cannot launch. The
+      # production default stays on and production startup refuses off.
+      AEGIS_CAPTURE_CHROMIUM_SANDBOX: "false"
       CAPTURE_TEST_PROXY_URL: http://localhost:3128
       CAPTURE_TEST_PRIVATE_URL: http://private-target/
       CAPTURE_TEST_PUBLIC_URL: http://fixture-web/

@@ -125,6 +125,7 @@ class Settings(BaseSettings):
     capture_max_screenshot_height: int = 8000
     capture_media_max_bytes: int = 25_000_000
     capture_html_max_bytes: int = 10_000_000
+    capture_chromium_sandbox: bool = True
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod

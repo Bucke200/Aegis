@@ -174,6 +174,20 @@ async def test_playwright_launch_enables_chromium_sandbox(monkeypatch: pytest.Mo
         await renderer.close()
 
 
+async def test_playwright_launch_honours_disabled_chromium_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _FakeHarness()
+    harness.install(monkeypatch)
+    renderer = PlaywrightRenderer(
+        Settings(capture_egress_proxy="", capture_allow_direct_egress=True, capture_chromium_sandbox=False)
+    )
+
+    await renderer.start()
+    try:
+        assert harness.launch_kwargs["chromium_sandbox"] is False
+    finally:
+        await renderer.close()
+
+
 async def test_playwright_new_context_uses_configured_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     harness = _FakeHarness()
     harness.install(monkeypatch)

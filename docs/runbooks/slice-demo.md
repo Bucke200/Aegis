@@ -176,6 +176,12 @@ incident through the same pipeline. The API equivalent is
   `AEGIS_LLM_PROVIDER`, `AEGIS_LLM_MODEL`, `AEGIS_LLM_API_KEY` and
   `AEGIS_LLM_BASE_URL` for the analysis subprocess unless
   `AEGIS_LLM_PROVIDER` is already set) and needs no Ollama.
+- Chromium sandbox: local Docker Desktop/WSL runs keep the sandbox on
+  (the default, `AEGIS_CAPTURE_CHROMIUM_SANDBOX=true`). Only the CI
+  test overlay and the nightly slice job set it to `false`, because
+  GitHub-hosted runners cannot create unprivileged user namespaces
+  (AppArmor) and sandboxed Chromium cannot launch there; production
+  capture startup refuses to run with the sandbox disabled.
 
 ## 9. Tear down
 
