@@ -163,6 +163,7 @@ class EvidenceKind(StrEnum):
     HTML = "html"
     MEDIA = "media"
     ACCOUNT_SNAPSHOT = "account_snapshot"
+    AVATAR = "avatar"
 
 
 class CustodyTargetType(StrEnum):

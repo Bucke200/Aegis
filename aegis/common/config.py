@@ -114,6 +114,9 @@ class Settings(BaseSettings):
     slack_api_base_url: str = "https://slack.com"
     alert_default_escalation_minutes: int = 10
     alert_delivery_max_attempts: int = 6
+    capture_timeout_seconds: int = 30
+    capture_max_screenshot_height: int = 8000
+    capture_media_max_bytes: int = 25_000_000
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod
