@@ -279,6 +279,7 @@ def _service(
     scanner: Any,
     settings: Settings | None = None,
     embedder: Any = None,
+    publish_media_analyzed: Any = None,
 ) -> MediaService:
     return MediaService(
         fetcher=fetcher,
@@ -287,6 +288,7 @@ def _service(
         settings=settings or Settings(),
         session_factory=lambda: Session(pg_engine),
         embedder=embedder,
+        publish_media_analyzed=publish_media_analyzed,
     )
 
 
@@ -1106,10 +1108,20 @@ async def test_image_job_stores_phash_dhash_and_embedding(db_session: Session, p
     storage = FakeStorage()
     fetcher = FakeFetcher({MEDIA_URL: _fetch_result(body, content_type="image/png")})
     embedder = FakeEmbedder()
+    published: list[Any] = []
+
+    async def publish(event: Any) -> None:
+        published.append(event)
+
     try:
         async with fake_clamd() as server:
             service = _service(
-                pg_engine, fetcher=fetcher, storage=storage, scanner=_clam_client(server.port), embedder=embedder
+                pg_engine,
+                fetcher=fetcher,
+                storage=storage,
+                scanner=_clam_client(server.port),
+                embedder=embedder,
+                publish_media_analyzed=publish,
             )
             await service.handle(_job(item.id))
         sha = sha256_hex(body)
@@ -1122,6 +1134,12 @@ async def test_image_job_stores_phash_dhash_and_embedding(db_session: Session, p
         assert list(rows[0].embedding)[:3] == pytest.approx([1.0, 0.0, 0.0])
         assert len(list(rows[0].embedding)) == 512
         assert embedder.calls == [body]
+        assert len(published) == 1
+        assert published[0].item_id == item.id
+        assert published[0].schema_version == 1
+        assert published[0].vip_links == []
+        assert published[0].repurposed == []
+        assert published[0].ocr_text is None
     finally:
         _cleanup(db_session, item)
 
@@ -1131,6 +1149,11 @@ async def test_video_job_leaves_fingerprint_null(db_session: Session, pg_engine:
     account, item = _create_item(db_session)
     storage = FakeStorage()
     fetcher = FakeFetcher({MEDIA_URL: _fetch_result(MP4_BYTES, content_type="video/mp4")})
+    published: list[Any] = []
+
+    async def publish(event: Any) -> None:
+        published.append(event)
+
     try:
         async with fake_clamd() as server:
             service = _service(
@@ -1139,6 +1162,7 @@ async def test_video_job_leaves_fingerprint_null(db_session: Session, pg_engine:
                 storage=storage,
                 scanner=_clam_client(server.port),
                 embedder=ExplodingEmbedder(),
+                publish_media_analyzed=publish,
             )
             await service.handle(_job(item.id, media_type="video"))
         rows = _media_rows(pg_engine, sha256_hex(MP4_BYTES))
@@ -1147,5 +1171,6 @@ async def test_video_job_leaves_fingerprint_null(db_session: Session, pg_engine:
         assert rows[0].phash is None
         assert rows[0].dhash is None
         assert rows[0].embedding is None
+        assert published == []
     finally:
         _cleanup(db_session, item)
