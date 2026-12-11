@@ -1265,6 +1265,40 @@ async def test_search_retry_after_inf_is_capped_and_health_records_bounded_reset
     assert context.breaker("github").current_state == "closed"
 
 
+@pytest.mark.parametrize(
+    ("status", "headers"),
+    [
+        (429, {"retry-after": "inf"}),
+        (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "inf"}),
+        (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1000000000000000000"}),
+    ],
+)
+async def test_second_poll_after_nonfinite_reset_attempts_search_again(status: int, headers: dict[str, str]) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    clock = FakeClock()
+    context = _context(store, producer=FakeProducer(), clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        route = _search_route(
+            router,
+            "sample query",
+            [],
+            side_effect=[
+                httpx.Response(status, headers=headers, json={"message": "limited"}),
+                httpx.Response(200, json={"total_count": 0, "incomplete_results": False, "items": []}),
+            ],
+        )
+        with pytest.raises(CollectorRateLimitError):
+            await collector.poll(context)
+        assert len(route.calls) == 1
+
+        assert await collector.poll(context) == 0
+
+    assert len(route.calls) == 2
+    assert clock.sleeps == []
+
+
 async def test_all_queries_500_raises_generic_and_records_health_failure() -> None:
     store: dict[tuple[str, str], Any] = {}
     clock = FakeClock()

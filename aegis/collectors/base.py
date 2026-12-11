@@ -133,6 +133,10 @@ class TokenBucket:
     the waits of one ``acquire`` call are capped in total by
     ``total_max_wait_seconds`` so a far-future reset cannot keep a poll
     waiting forever: the call raises ``CollectorRateLimitError`` instead.
+    Reset values whose computed wait is non-finite or longer than a day
+    are ignored when fed, so a poisoned header cannot wedge the bucket;
+    when an ``acquire`` exhausts its total wait budget anyway, the stored
+    reset is cleared before raising so the next ``acquire`` starts clean.
     """
 
     def __init__(
@@ -164,20 +168,33 @@ class TokenBucket:
         self._reset_at: float | None = None
 
     def update_from_headers(self, headers: Mapping[str, str]) -> None:
-        """Record any rate-limit reset carried by ``headers``."""
+        """Record any rate-limit reset carried by ``headers``.
+
+        Resets whose computed wait is non-finite or longer than a day are
+        ignored (an unsafe ``Retry-After`` falls through to the reset
+        header), so collectors may feed raw headers without wedging the
+        bucket on ``inf`` or far-future values.
+        """
 
         lowered = {key.lower(): value for key, value in headers.items()}
         retry_after = lowered.get("retry-after")
         if retry_after is not None:
             reset_at = self._retry_after_reset_at(retry_after.strip())
-            if reset_at is not None:
+            if reset_at is not None and self._wait_is_acceptable(reset_at):
                 self._reset_at = reset_at
                 return
         reset = lowered.get("x-ratelimit-reset")
         if reset is not None:
             with suppress(ValueError):
                 value = float(reset)
-                self._reset_at = value if value > 1e9 else self._clock() + value
+                now = self._clock()
+                candidate = value if value > 1e9 else now + value
+                if math.isfinite(candidate - now) and candidate - now <= _MAX_RETRY_AFTER_SECONDS:
+                    self._reset_at = candidate
+
+    def _wait_is_acceptable(self, reset_at: float) -> bool:
+        wait = reset_at - self._clock()
+        return math.isfinite(wait) and wait <= _MAX_RETRY_AFTER_SECONDS
 
     def _retry_after_reset_at(self, value: str) -> float | None:
         try:
@@ -192,7 +209,10 @@ class TokenBucket:
             return None
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=UTC)
-        return moment.timestamp()
+        try:
+            return moment.timestamp()
+        except (OverflowError, OSError):
+            return None
 
     async def acquire(self) -> None:
         """Wait until one token is available and consume it.
@@ -217,6 +237,7 @@ class TokenBucket:
     async def _wait(self, wait: float, started_at: float) -> None:
         remaining = self.total_max_wait_seconds - (self._clock() - started_at)
         if wait > remaining:
+            self._reset_at = None
             raise CollectorRateLimitError("rate limit wait budget exceeded", retry_after=wait)
         await self._sleep(wait)
 

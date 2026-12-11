@@ -248,6 +248,56 @@ def _retry_after_delta(headers: Mapping[str, str], now_epoch: float) -> float | 
     return None
 
 
+def _delta_is_bucket_safe(delta: float) -> bool:
+    return math.isfinite(delta) and 0.0 <= delta <= _MAX_RETRY_AFTER_SECONDS
+
+
+def _retry_after_header_is_bucket_safe(raw: str, now_epoch: float) -> bool:
+    try:
+        seconds = float(raw.strip())
+    except ValueError:
+        try:
+            moment = parsedate_to_datetime(raw.strip())
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        try:
+            delta = moment.timestamp() - now_epoch
+        except (OverflowError, OSError):
+            return False
+        return _delta_is_bucket_safe(delta)
+    return _delta_is_bucket_safe(seconds)
+
+
+def _reset_header_is_bucket_safe(raw: str, now_epoch: float) -> bool:
+    try:
+        value = float(raw)
+    except ValueError:
+        return False
+    delta = value - now_epoch if value > 1e9 else value
+    return _delta_is_bucket_safe(delta)
+
+
+def _bucket_safe_headers(headers: Mapping[str, str], now_epoch: float) -> dict[str, str]:
+    """Copy ``headers`` without unsafe rate-limit reset values.
+
+    ``Retry-After`` and ``X-RateLimit-Reset`` entries that are non-finite,
+    unparseable, or more than a day out are dropped so they are never fed
+    to the bucket; finite in-range values are fed unchanged.
+    """
+
+    safe = dict(headers)
+    keys = {key.lower(): key for key in headers}
+    retry_key = keys.get("retry-after")
+    if retry_key is not None and not _retry_after_header_is_bucket_safe(safe[retry_key], now_epoch):
+        del safe[retry_key]
+    reset_key = keys.get("x-ratelimit-reset")
+    if reset_key is not None and not _reset_header_is_bucket_safe(safe[reset_key], now_epoch):
+        del safe[reset_key]
+    return safe
+
+
 def _hit_identity(hit: dict[str, Any]) -> _HitIdentity | None:
     sha = _text(hit.get("sha"))
     path = _text(hit.get("path")) or _text(hit.get("name"))
@@ -614,7 +664,10 @@ class GithubCollector(Collector):
 
         Successful responses are never fed to the bucket: they carry
         ``x-ratelimit-*`` headers whose reset time the bucket would treat as
-        a hard cooldown even while tokens remain.
+        a hard cooldown even while tokens remain. Rate-limit responses feed
+        only bucket-safe headers (see ``_bucket_safe_headers``); the
+        ``retry_after`` reported on the raised error is still computed
+        (capped) from the raw headers.
         """
 
         status = response.status_code
@@ -628,7 +681,7 @@ class GithubCollector(Collector):
         remaining_zero = response.headers.get("x-ratelimit-remaining") == "0"
         if status == 429 or has_retry_after or (status == 403 and remaining_zero):
             if feed_bucket:
-                self._bucket.update_from_headers(response.headers)
+                self._bucket.update_from_headers(_bucket_safe_headers(response.headers, self._clock().timestamp()))
             retry_after = _retry_after_delta(response.headers, self._clock().timestamp())
             suffix = f" (retry after {retry_after:g}s)" if retry_after is not None else ""
             raise CollectorRateLimitError(f"github {action} rate limited{suffix}", retry_after=retry_after)

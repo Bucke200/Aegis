@@ -468,7 +468,7 @@ async def test_token_bucket_raises_when_total_wait_budget_is_exhausted() -> None
         now[0] += seconds
 
     bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep, max_wait=60.0, total_max_wait_seconds=120.0)
-    bucket.update_from_headers({"X-RateLimit-Reset": "100000"})
+    bucket.update_from_headers({"X-RateLimit-Reset": "80000"})
     with pytest.raises(CollectorRateLimitError) as excinfo:
         await bucket.acquire()
     assert excinfo.value.retry_after == 60.0
@@ -476,7 +476,31 @@ async def test_token_bucket_raises_when_total_wait_budget_is_exhausted() -> None
     assert len(sleeps) <= 2
 
 
-async def test_token_bucket_raises_on_infinite_reset() -> None:
+async def test_token_bucket_ignores_nonfinite_and_far_future_resets() -> None:
+    header_sets = [
+        {"X-RateLimit-Reset": "inf"},
+        {"retry-after": "inf"},
+        {"X-RateLimit-Reset": "1000000000000000000"},
+        {"retry-after": "nan"},
+    ]
+    for headers in header_sets:
+        now = [1000.0]
+        sleeps: list[float] = []
+
+        async def fake_sleep(seconds: float, _now: list[float] = now, _sleeps: list[float] = sleeps) -> None:
+            _sleeps.append(seconds)
+            _now[0] += seconds
+
+        bucket = TokenBucket(
+            5, 1.0, clock=lambda _now=now: _now[0], sleep=fake_sleep, max_wait=60.0, total_max_wait_seconds=120.0
+        )
+        bucket.update_from_headers(headers)
+        await bucket.acquire()
+        await bucket.acquire()
+        assert sleeps == []
+
+
+async def test_token_bucket_clears_reset_after_budget_exhaustion() -> None:
     now = [1000.0]
     sleeps: list[float] = []
 
@@ -485,11 +509,13 @@ async def test_token_bucket_raises_on_infinite_reset() -> None:
         now[0] += seconds
 
     bucket = TokenBucket(5, 1.0, clock=lambda: now[0], sleep=fake_sleep, max_wait=60.0, total_max_wait_seconds=120.0)
-    bucket.update_from_headers({"X-RateLimit-Reset": "inf"})
+    bucket.update_from_headers({"X-RateLimit-Reset": "80000"})
     with pytest.raises(CollectorRateLimitError):
         await bucket.acquire()
-    assert len(sleeps) <= 2
-    assert sum(sleeps) <= 120.0
+    assert sleeps == [60.0, 60.0]
+
+    await bucket.acquire()
+    assert sleeps == [60.0, 60.0]
 
 
 async def test_token_bucket_small_wait_stays_within_budget() -> None:
