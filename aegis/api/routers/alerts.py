@@ -273,14 +273,35 @@ def update_rule(
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ) -> schemas.AlertRuleRead:
-    """Update a manageable rule; scope fields are immutable."""
+    """Update a manageable rule; the scope may only move to a scope the caller manages."""
 
     rule = _manageable_rule(session, user, rule_id)
     supplied = payload.model_fields_set
-    if rule.scope is AlertScope.USER and payload.recipients:
-        raise HTTPException(422, "user-scope rules use the owner's default recipients")
+    effective_scope = payload.scope if "scope" in supplied and payload.scope is not None else rule.scope
+    effective_scope_id = rule.scope_id
+    if "scope_id" in supplied and payload.scope_id is not None:
+        effective_scope_id = payload.scope_id
+    scope_moved = effective_scope is not rule.scope or effective_scope_id != rule.scope_id
+    if scope_moved:
+        if effective_scope_id is None:
+            raise HTTPException(422, "scope_id is required when the scope changes")
+        if effective_scope is AlertScope.VIP:
+            _check_vip_rule_manageable(session, user, effective_scope_id)
+        else:
+            _check_user_rule_manageable(session, user, effective_scope_id)
+    effective_secondary = payload.secondary_recipient if "secondary_recipient" in supplied else rule.secondary_recipient
+    if effective_scope is AlertScope.USER:
+        if payload.recipients:
+            raise HTTPException(422, "user-scope rules use the owner's default recipients")
+        if effective_secondary:
+            raise HTTPException(422, "user-scope rules escalate to the owner's default recipients")
     if "name" in supplied and payload.name is not None:
         rule.name = payload.name
+    if scope_moved:
+        rule.scope = effective_scope
+        rule.scope_id = effective_scope_id
+        if effective_scope is AlertScope.USER:
+            rule.recipients = []
     if "min_severity" in supplied and payload.min_severity is not None:
         rule.min_severity = payload.min_severity
     if "channels" in supplied and payload.channels is not None:

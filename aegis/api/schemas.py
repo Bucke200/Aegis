@@ -594,6 +594,8 @@ def _validate_secondary_recipient(value: str | None) -> str | None:
     if value is None:
         return None
     candidate = value.strip()
+    if not candidate:
+        return None
     prefix, separator, address = candidate.partition(":")
     if not separator or prefix.strip().lower() not in {"email", "slack"} or not address.strip():
         raise ValueError("secondary_recipient must be email:<address> or slack:<id>")
@@ -675,13 +677,20 @@ class AlertRuleCreate(BaseModel):
 
     @model_validator(mode="after")
     def _user_scope_recipients(self) -> AlertRuleCreate:
-        if self.scope is AlertScope.USER and self.recipients:
-            raise ValueError("user-scope rules use the owner's default recipients")
+        """User-scope rules notify the owner only, so they carry no addresses."""
+
+        if self.scope is AlertScope.USER:
+            if self.recipients:
+                raise ValueError("user-scope rules use the owner's default recipients")
+            if self.secondary_recipient:
+                raise ValueError("user-scope rules escalate to the owner's default recipients")
         return self
 
 
 class AlertRuleUpdate(BaseModel):
     name: str | None = None
+    scope: AlertScope | None = None
+    scope_id: uuid.UUID | None = None
     min_severity: Severity | None = None
     channels: list[AlertChannel] | None = None
     quiet_hours: dict[str, Any] | None = None

@@ -459,7 +459,13 @@ def test_rule_create_happy_and_denials(client: TestClient, context: dict[str, An
     assert admin_created.status_code == 201
     created_ids.append(admin_created.json()["id"])
 
-    own = _rule_payload(context["vip_a"], scope="user", scope_id=str(context["user_ids"]["analyst"]), recipients=[])
+    own = _rule_payload(
+        context["vip_a"],
+        scope="user",
+        scope_id=str(context["user_ids"]["analyst"]),
+        recipients=[],
+        secondary_recipient=None,
+    )
     own_created = client.post("/alerts/rules", json=own, headers=_auth(context, "analyst"))
     assert own_created.status_code == 201
     created_ids.append(own_created.json()["id"])
@@ -471,7 +477,11 @@ def test_rule_create_happy_and_denials(client: TestClient, context: dict[str, An
     assert lead_out.status_code == 403
 
     foreign_user = _rule_payload(
-        context["vip_a"], scope="user", scope_id=str(context["user_ids"]["lead"]), recipients=[]
+        context["vip_a"],
+        scope="user",
+        scope_id=str(context["user_ids"]["lead"]),
+        recipients=[],
+        secondary_recipient=None,
     )
     foreign = client.post("/alerts/rules", json=foreign_user, headers=_auth(context, "analyst"))
     assert foreign.status_code == 403
@@ -511,10 +521,78 @@ def test_rule_validation(client: TestClient, context: dict[str, Any]) -> None:
     assert negative_escalation.status_code == 422
     user_recipients = client.post(
         "/alerts/rules",
-        json=_rule_payload(context["vip_a"], scope="user", scope_id=str(context["user_ids"]["analyst"])),
+        json=_rule_payload(
+            context["vip_a"],
+            scope="user",
+            scope_id=str(context["user_ids"]["analyst"]),
+            secondary_recipient=None,
+        ),
         headers=_auth(context, "admin"),
     )
     assert user_recipients.status_code == 422
+
+
+@DB_REQUIRED
+def test_user_scope_rule_rejects_secondary_recipient(client: TestClient, context: dict[str, Any]) -> None:
+    payload = _rule_payload(
+        context["vip_a"],
+        scope="user",
+        scope_id=str(context["user_ids"]["analyst"]),
+        recipients=[],
+    )
+    assert payload["secondary_recipient"] == "email:secondary@example.test"
+    created = client.post("/alerts/rules", json=payload, headers=_auth(context, "analyst"))
+    assert created.status_code == 422, created.text
+
+    own_rule = str(context["rules"]["analyst_user"])
+    patched = client.patch(
+        f"/alerts/rules/{own_rule}",
+        json={"secondary_recipient": "email:secondary@example.test"},
+        headers=_auth(context, "analyst"),
+    )
+    assert patched.status_code == 422, patched.text
+
+    cleared = client.patch(
+        f"/alerts/rules/{own_rule}",
+        json={"secondary_recipient": ""},
+        headers=_auth(context, "analyst"),
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["secondary_recipient"] is None
+
+
+@DB_REQUIRED
+def test_rule_scope_change_to_user_needs_cleared_secondary(client: TestClient, context: dict[str, Any]) -> None:
+    vip_a_rule = str(context["rules"]["vip_a"])
+    seeded = client.patch(
+        f"/alerts/rules/{vip_a_rule}",
+        json={"secondary_recipient": "email:secondary@example.test"},
+        headers=_auth(context, "lead"),
+    )
+    assert seeded.status_code == 200, seeded.text
+    assert seeded.json()["secondary_recipient"] == "email:secondary@example.test"
+
+    blocked = client.patch(
+        f"/alerts/rules/{vip_a_rule}",
+        json={"scope": "user", "scope_id": str(context["user_ids"]["analyst"])},
+        headers=_auth(context, "admin"),
+    )
+    assert blocked.status_code == 422, blocked.text
+
+    moved = client.patch(
+        f"/alerts/rules/{vip_a_rule}",
+        json={
+            "scope": "user",
+            "scope_id": str(context["user_ids"]["analyst"]),
+            "secondary_recipient": "",
+        },
+        headers=_auth(context, "admin"),
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["scope"] == "user"
+    assert moved.json()["scope_id"] == str(context["user_ids"]["analyst"])
+    assert moved.json()["secondary_recipient"] is None
+    assert moved.json()["recipients"] == []
 
 
 @DB_REQUIRED
