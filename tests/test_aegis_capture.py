@@ -165,6 +165,7 @@ async def test_item_matrix_collects_all_artifacts() -> None:
         fetcher=fetcher,
         avatar_resolver=FakeAvatarResolver(None),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy="http://egress-proxy:3128",
     )
 
@@ -189,6 +190,7 @@ async def test_item_page_failure_is_partial_with_other_artifacts() -> None:
         fetcher=FakeFetcher(),
         avatar_resolver=FakeAvatarResolver(None),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy=None,
     )
 
@@ -196,7 +198,7 @@ async def test_item_page_failure_is_partial_with_other_artifacts() -> None:
     assert any("page_capture_failed" in error for error in collected.errors)
 
 
-async def test_html_overflow_skips_html_with_note() -> None:
+async def test_html_over_the_cap_fails_the_page_capture() -> None:
     collected = await collect_artifacts(
         subject_type=IncidentSubject.ITEM,
         trigger=CaptureTrigger.CREATED,
@@ -204,13 +206,34 @@ async def test_html_overflow_skips_html_with_note() -> None:
         renderer=FakeRenderer(html="<html>" + "x" * 100 + "</html>"),
         fetcher=FakeFetcher(),
         avatar_resolver=FakeAvatarResolver(None),
-        media_max_bytes=10,
+        media_max_bytes=25_000_000,
+        html_max_bytes=100,
         fetcher_proxy=None,
     )
 
     assert EvidenceKind.HTML not in _kinds(collected.artifacts)
+    assert EvidenceKind.SCREENSHOT not in _kinds(collected.artifacts)
+    assert any("page_capture_failed" in error for error in collected.errors)
+    assert any("over the 100 byte cap" in error for error in collected.errors)
+
+
+async def test_html_at_the_cap_is_stored() -> None:
+    html = "<html>" + "x" * 100 + "</html>"
+    collected = await collect_artifacts(
+        subject_type=IncidentSubject.ITEM,
+        trigger=CaptureTrigger.CREATED,
+        data=_item_data(),
+        renderer=FakeRenderer(html=html),
+        fetcher=FakeFetcher(),
+        avatar_resolver=FakeAvatarResolver(None),
+        media_max_bytes=25_000_000,
+        html_max_bytes=len(html.encode()),
+        fetcher_proxy=None,
+    )
+
+    assert EvidenceKind.HTML in _kinds(collected.artifacts)
     assert EvidenceKind.SCREENSHOT in _kinds(collected.artifacts)
-    assert "html_too_large" in collected.errors
+    assert collected.errors == []
 
 
 async def test_media_fetch_failure_recorded_and_other_media_skipped_types_ignored() -> None:
@@ -237,6 +260,7 @@ async def test_media_fetch_failure_recorded_and_other_media_skipped_types_ignore
         fetcher=fetcher,
         avatar_resolver=FakeAvatarResolver(None),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy=None,
     )
 
@@ -263,6 +287,7 @@ async def test_account_matrix_uses_profile_template_and_avatar() -> None:
         fetcher=FakeFetcher(),
         avatar_resolver=FakeAvatarResolver(AVATAR_URL),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy=None,
     )
 
@@ -294,6 +319,7 @@ async def test_account_unknown_source_skips_page_and_succeeds_with_avatar() -> N
         fetcher=FakeFetcher(),
         avatar_resolver=FakeAvatarResolver(AVATAR_URL),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy=None,
     )
 
@@ -319,6 +345,7 @@ async def test_account_unresolvable_avatar_is_noted() -> None:
         fetcher=FakeFetcher(),
         avatar_resolver=FakeAvatarResolver(None),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy=None,
     )
 
@@ -336,6 +363,7 @@ async def test_account_item_attached_captures_item_page_set() -> None:
         fetcher=FakeFetcher(),
         avatar_resolver=FakeAvatarResolver(None),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy=None,
     )
 
@@ -362,6 +390,7 @@ async def test_collect_with_no_artifacts_signals_all_failed() -> None:
         fetcher=FakeFetcher(),
         avatar_resolver=FakeAvatarResolver(None),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy=None,
     )
 
@@ -507,6 +536,7 @@ async def test_svg_media_skipped_and_png_stored() -> None:
         fetcher=fetcher,
         avatar_resolver=FakeAvatarResolver(None),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy=None,
     )
 
@@ -547,6 +577,7 @@ async def test_avatar_svg_rejected_by_image_allowlist() -> None:
         fetcher=fetcher,
         avatar_resolver=FakeAvatarResolver(avatar_url),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy=None,
     )
 
@@ -574,6 +605,7 @@ async def test_media_candidate_list_capped_at_twenty() -> None:
         fetcher=fetcher,
         avatar_resolver=FakeAvatarResolver(None),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy=None,
     )
 
@@ -606,6 +638,7 @@ async def test_media_deadline_skips_remaining_media() -> None:
         fetcher=fetcher,
         avatar_resolver=FakeAvatarResolver(None),
         media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
         fetcher_proxy=None,
         capture_deadline=time.monotonic() - 1,
     )
@@ -1011,9 +1044,13 @@ async def test_account_capture_persists_avatar(db_session: Session, pg_engine: E
 
 def test_locked_capture_row_reselects_after_concurrent_insert(db_session: Session, pg_engine: Engine) -> None:
     account = _make_account(db_session)
+    vip = VIP(name=f"fixture-vip-{uuid.uuid4().hex[:8]}")
+    db_session.add(vip)
+    db_session.flush()
     incident = Incident(
         subject_type=IncidentSubject.ACCOUNT,
         account_id=account.id,
+        subject_vip_id=vip.id,
         source=Source.TELEGRAM,
     )
     db_session.add(incident)
@@ -1064,4 +1101,4 @@ def test_locked_capture_row_reselects_after_concurrent_insert(db_session: Sessio
     finally:
         session1.rollback()
         session1.close()
-        _cleanup(db_session, incident.id, None, account.id)
+        _cleanup(db_session, incident.id, None, account.id, vip.id)

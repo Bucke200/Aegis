@@ -44,7 +44,7 @@ from aegis.common.outbox import INCIDENT_UPDATED, enqueue
 from aegis.common.safe_fetch import FetchResult, SafeFetcher
 from aegis.common.storage import ObjectStorage
 from aegis.common.topology import EVIDENCE_CAPTURE, declare_topology
-from aegis.evidence.browser import PageCaptureResult, PageRenderer, PlaywrightRenderer
+from aegis.evidence.browser import PageCaptureError, PageCaptureResult, PageRenderer, PlaywrightRenderer
 from aegis.evidence.store import store_artifact, write_manifest_version
 
 PROFILE_URL_TEMPLATES: dict[str, str] = {
@@ -187,6 +187,7 @@ async def collect_artifacts(
     fetcher: MediaFetcher,
     avatar_resolver: AvatarResolver,
     media_max_bytes: int,
+    html_max_bytes: int,
     fetcher_proxy: str | None,
     capture_deadline: float | None = None,
 ) -> CollectedCapture:
@@ -205,7 +206,7 @@ async def collect_artifacts(
                 ArtifactToStore(EvidenceKind.RAW, canonical_json_bytes(dict(data.item_raw)), "application/json")
             )
         if data.item_url:
-            page_url = await _collect_page(data.item_url, renderer, media_max_bytes, artifacts, errors)
+            page_url = await _collect_page(data.item_url, renderer, html_max_bytes, artifacts, errors)
             if page_url is not None:
                 source_url = page_url
         else:
@@ -239,7 +240,7 @@ async def collect_artifacts(
         source_url = profile_url
         known_source = data.account_source is not None and data.account_source.lower() in PROFILE_URL_TEMPLATES
         if profile_url is not None:
-            page_url = await _collect_page(profile_url, renderer, media_max_bytes, artifacts, errors)
+            page_url = await _collect_page(profile_url, renderer, html_max_bytes, artifacts, errors)
             if page_url is not None:
                 source_url = page_url
         elif known_source:
@@ -277,21 +278,29 @@ async def collect_artifacts(
 async def _collect_page(
     url: str,
     renderer: PageRenderer,
-    media_max_bytes: int,
+    html_max_bytes: int,
     artifacts: list[ArtifactToStore],
     errors: list[str],
 ) -> str | None:
+    """Capture one page and store its screenshot and HTML artifacts.
+
+    The renderer probes the page size before reading the content, but that
+    probe is best effort: page scripts can shadow ``outerHTML`` and a fake or
+    replaced renderer can return anything. The byte check here is the
+    authoritative cap, and an oversized page fails like the probe path (no
+    screenshot and no HTML artifact for that page).
+    """
+
     try:
         result: PageCaptureResult = await renderer.capture_page(url)
+        html_bytes = result.html.encode()
+        if len(html_bytes) > html_max_bytes:
+            raise PageCaptureError(f"captured HTML is {len(html_bytes)} bytes, over the {html_max_bytes} byte cap")
     except Exception as exc:
         errors.append(f"page_capture_failed: {exc}")
         return None
     artifacts.append(ArtifactToStore(EvidenceKind.SCREENSHOT, result.screenshot, "image/png"))
-    html_bytes = result.html.encode()
-    if len(html_bytes) <= media_max_bytes:
-        artifacts.append(ArtifactToStore(EvidenceKind.HTML, html_bytes, "text/html"))
-    else:
-        errors.append("html_too_large")
+    artifacts.append(ArtifactToStore(EvidenceKind.HTML, html_bytes, "text/html"))
     return result.final_url or url
 
 
@@ -463,6 +472,7 @@ class CaptureService:
             fetcher=self._fetcher,
             avatar_resolver=self._avatar_resolver,
             media_max_bytes=self._settings.capture_media_max_bytes,
+            html_max_bytes=self._settings.capture_html_max_bytes,
             fetcher_proxy=self._settings.capture_egress_proxy or None,
             capture_deadline=capture_deadline,
         )
