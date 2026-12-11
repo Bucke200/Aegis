@@ -247,17 +247,20 @@ async def collect_artifacts(
             errors.append("account_handle_missing")
         avatar_url = await avatar_resolver.resolve(data.account_snapshot)
         if avatar_url:
-            await _fetch_artifact(
-                avatar_url,
-                EvidenceKind.AVATAR,
-                ALLOWED_IMAGE_CONTENT_TYPES,
-                fetcher,
-                media_max_bytes,
-                fetcher_proxy,
-                artifacts,
-                errors,
-                label="avatar",
-            )
+            if capture_deadline is not None and time.monotonic() >= capture_deadline:
+                errors.append("avatar_skipped_deadline: 1")
+            else:
+                await _fetch_artifact(
+                    avatar_url,
+                    EvidenceKind.AVATAR,
+                    ALLOWED_IMAGE_CONTENT_TYPES,
+                    fetcher,
+                    media_max_bytes,
+                    fetcher_proxy,
+                    artifacts,
+                    errors,
+                    label="avatar",
+                )
         else:
             errors.append("avatar_unresolvable")
 

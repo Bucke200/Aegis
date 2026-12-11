@@ -648,6 +648,35 @@ async def test_media_deadline_skips_remaining_media() -> None:
     assert EvidenceKind.MEDIA not in _kinds(collected.artifacts)
 
 
+async def test_avatar_deadline_skips_the_avatar_fetch() -> None:
+    data = CaptureSourceData(
+        subject_type=IncidentSubject.ACCOUNT,
+        item_url=None,
+        item_raw=None,
+        account_snapshot=_snapshot(),
+        account_source="github",
+        account_handle="fixture-user",
+    )
+    fetcher = FakeFetcher()
+
+    collected = await collect_artifacts(
+        subject_type=IncidentSubject.ACCOUNT,
+        trigger=CaptureTrigger.CREATED,
+        data=data,
+        renderer=FakeRenderer(),
+        fetcher=fetcher,
+        avatar_resolver=FakeAvatarResolver(AVATAR_URL),
+        media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
+        fetcher_proxy=None,
+        capture_deadline=time.monotonic() - 1,
+    )
+
+    assert fetcher.calls == []
+    assert EvidenceKind.AVATAR not in _kinds(collected.artifacts)
+    assert "avatar_skipped_deadline: 1" in collected.errors
+
+
 def test_profile_url_templates() -> None:
     assert profile_url_for_source("telegram", "@alice") == "https://t.me/alice"
     assert profile_url_for_source("github", "alice-dev") == "https://github.com/alice-dev"
@@ -759,12 +788,17 @@ def _service(
     fetcher: FakeFetcher,
     storage: FakeStorage,
     resolver: FakeAvatarResolver | None = None,
+    timeout_seconds: int = 30,
 ) -> CaptureService:
     return CaptureService(
         renderer=renderer,
         fetcher=fetcher,
         storage=cast(Any, storage),
-        settings=Settings(capture_media_max_bytes=25_000_000, capture_egress_proxy=""),
+        settings=Settings(
+            capture_media_max_bytes=25_000_000,
+            capture_egress_proxy="",
+            capture_timeout_seconds=timeout_seconds,
+        ),
         avatar_resolver=resolver or FakeAvatarResolver(None),
         session_factory=lambda: Session(pg_engine),
     )
@@ -1038,6 +1072,56 @@ async def test_account_capture_persists_avatar(db_session: Session, pg_engine: E
             EvidenceKind.AVATAR,
             EvidenceKind.ACCOUNT_SNAPSHOT,
         }
+    finally:
+        _cleanup(db_session, incident.id, None, account.id, vip.id)
+
+
+async def test_account_capture_with_expired_deadline_skips_the_avatar(db_session: Session, pg_engine: Engine) -> None:
+    storage = FakeStorage()
+    account = _make_account(db_session)
+    vip = VIP(name=f"fixture-vip-{uuid.uuid4().hex[:8]}")
+    db_session.add(vip)
+    db_session.flush()
+    incident = Incident(
+        subject_type=IncidentSubject.ACCOUNT,
+        account_id=account.id,
+        subject_vip_id=vip.id,
+        source=Source.TELEGRAM,
+    )
+    db_session.add(incident)
+    db_session.commit()
+    fetcher = FakeFetcher()
+    try:
+        service = _service(
+            pg_engine,
+            FakeRenderer(),
+            fetcher,
+            storage,
+            resolver=FakeAvatarResolver(AVATAR_URL),
+            timeout_seconds=0,
+        )
+        request = CaptureRequest(
+            incident_id=incident.id,
+            subject_type=IncidentSubject.ACCOUNT,
+            account_id=account.id,
+            trigger=CaptureTrigger.CREATED,
+        )
+        await service.handle(request.model_dump(mode="json", by_alias=True))
+
+        db_session.expire_all()
+        capture = db_session.execute(
+            select(EvidenceCapture).where(EvidenceCapture.request_id == request.request_id)
+        ).scalar_one()
+        assert capture.status is CaptureStatus.PARTIAL
+        assert capture.last_error is not None
+        assert "avatar_skipped_deadline" in capture.last_error
+        assert fetcher.calls == []
+        artifacts = (
+            db_session.execute(select(EvidenceArtifact).where(EvidenceArtifact.incident_id == incident.id))
+            .scalars()
+            .all()
+        )
+        assert EvidenceKind.AVATAR not in {artifact.kind for artifact in artifacts}
     finally:
         _cleanup(db_session, incident.id, None, account.id, vip.id)
 
