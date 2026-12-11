@@ -20,15 +20,16 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.orm import Session
 
 from aegis.common.events import MediaAnalyzedEvent, MediaVipLink, RepurposedMediaRef
 from aegis.common.models.collected import Item, ItemVip, Media
 from aegis.common.models.enums import DetectionScope, InputVariant, MatchSource, Source
+from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import ReferenceMedia
 from aegis.detectors.persistence import upsert_detection
 from aegis.detectors.text import DetectionDraft
@@ -164,10 +165,16 @@ def _ref_candidates(session: Session, media: Media) -> list[tuple[ReferenceMedia
     return sorted(candidates.values(), key=lambda pair: str(pair[0].id))
 
 
-def _prior_candidates(session: Session, media: Media) -> list[tuple[Media, _Candidate]]:
+def _is_own_row_excluded(row: Media, media: Media, current_item_id: uuid.UUID) -> bool:
+    return row.id == media.id and (row.first_seen_item_id or row.item_id) == current_item_id
+
+
+def _prior_candidates(session: Session, media: Media, current_item_id: uuid.UUID) -> list[tuple[Media, _Candidate]]:
     candidates: dict[uuid.UUID, tuple[Media, _Candidate]] = {}
-    phash_rows = session.execute(select(Media).where(Media.id != media.id).where(Media.phash.is_not(None))).scalars()
+    phash_rows = session.execute(select(Media).where(Media.phash.is_not(None))).scalars()
     for row in phash_rows:
+        if _is_own_row_excluded(row, media, current_item_id):
+            continue
         distance = hamming_distance(media.phash, row.phash)
         if distance is not None and distance <= PHASH_HAMMING_MAX:
             candidates[row.id] = (row, _Candidate(phash_distance=distance))
@@ -175,12 +182,13 @@ def _prior_candidates(session: Session, media: Media) -> list[tuple[Media, _Cand
         distance_column = Media.embedding.cosine_distance(list(media.embedding))
         rows = session.execute(
             select(Media, distance_column.label("cosine_distance"))
-            .where(Media.id != media.id)
             .where(Media.embedding.is_not(None))
             .where(distance_column <= CLIP_COSINE_DISTANCE_MAX + _COSINE_EPSILON)
             .order_by(distance_column)
         ).all()
         for row, db_distance in rows:
+            if _is_own_row_excluded(row, media, current_item_id):
+                continue
             cosine = cosine_similarity(list(media.embedding), list(row.embedding) if row.embedding else None)
             if cosine is None and db_distance is not None:
                 cosine = 1.0 - float(db_distance)
@@ -204,12 +212,31 @@ def _earlier_vip_id(session: Session, earlier_item: Item | None) -> uuid.UUID | 
     rows = session.execute(
         select(ItemVip.vip_id, ItemVip.match_confidence)
         .where(ItemVip.item_id == earlier_item.id)
-        .order_by(ItemVip.match_confidence.desc(), ItemVip.vip_id)
+        .order_by(
+            case((ItemVip.match_source == MatchSource.MEDIA, 0), else_=1),
+            ItemVip.match_confidence.desc(),
+            ItemVip.vip_id,
+        )
     ).all()
     if not rows:
         return None
     first_vip: uuid.UUID = rows[0][0]
     return first_vip
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _parse_earliest(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return _as_utc(value)
+    if isinstance(value, str) and value:
+        try:
+            return _as_utc(datetime.fromisoformat(value))
+        except ValueError:
+            return None
+    return None
 
 
 def apply_media_matches(
@@ -255,7 +282,7 @@ def apply_media_matches(
     session.flush()
 
     qualifying: list[tuple[Media, _Candidate, float, Item | None]] = []
-    for row, candidate in _prior_candidates(session, media):
+    for row, candidate in _prior_candidates(session, media, item.id):
         confidence = match_confidence(candidate.phash_distance, candidate.cosine)
         if confidence is None:
             continue
@@ -287,21 +314,35 @@ def apply_media_matches(
             "phash_distance": earliest_candidate.phash_distance,
             "cosine": round(earliest_candidate.cosine, 6) if earliest_candidate.cosine is not None else None,
         }
-        upsert_detection(
-            session,
-            DetectionDraft(
-                detector=REPURPOSED_DETECTOR,
-                model_version=REPURPOSED_MODEL_VERSION,
-                score=earliest_confidence,
-                label=None,
-                spans=[],
-                details=details,
-                input_variant=InputVariant.MEDIA,
-            ),
-            scope=DetectionScope.ITEM,
-            item_id=item.id,
-            vip_id=repurposed_vip_id,
+        existing_detection = session.execute(
+            select(Detection).where(
+                Detection.item_id == item.id,
+                Detection.detector == REPURPOSED_DETECTOR,
+                Detection.model_version == REPURPOSED_MODEL_VERSION,
+                Detection.input_variant == InputVariant.MEDIA,
+            )
+        ).scalar_one_or_none()
+        existing_earliest = (
+            _parse_earliest((existing_detection.details or {}).get("earliest_first_seen_at"))
+            if existing_detection is not None
+            else None
         )
+        if existing_earliest is None or existing_earliest >= _as_utc(earliest_row.first_seen_at):
+            upsert_detection(
+                session,
+                DetectionDraft(
+                    detector=REPURPOSED_DETECTOR,
+                    model_version=REPURPOSED_MODEL_VERSION,
+                    score=earliest_confidence,
+                    label=None,
+                    spans=[],
+                    details=details,
+                    input_variant=InputVariant.MEDIA,
+                ),
+                scope=DetectionScope.ITEM,
+                item_id=item.id,
+                vip_id=repurposed_vip_id,
+            )
         repurposed.append(
             RepurposedMediaRef(
                 score=earliest_confidence,

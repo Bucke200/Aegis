@@ -547,6 +547,269 @@ def test_repurposed_source_differs_within_gap_and_null_vip(db_session: Session) 
 
 
 @DB_REQUIRED
+def test_exact_byte_repost_different_source_fires_via_anchor_row(db_session: Session) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        earlier_item = _add_item(db_session, item_ids, source=Source.REPLAY, collected_at=NOW - timedelta(days=1))
+        current_item = _add_item(db_session, item_ids, source=Source.X, collected_at=NOW)
+        anchor = _add_media(
+            db_session,
+            item=earlier_item,
+            label="exact-repost-diff-source-anchor",
+            phash="1" * 16,
+            embedding=_vector(1.0),
+            first_seen_at=NOW - timedelta(days=1),
+        )
+        db_session.flush()
+        result = _apply(db_session, anchor.id, current_item.id)
+        assert len(result.repurposed) == 1
+        assert result.repurposed[0].earliest_media_id == anchor.id
+        assert result.repurposed[0].earliest_item_id == earlier_item.id
+        assert result.repurposed[0].earliest_first_seen_at == NOW - timedelta(days=1)
+        detection = db_session.execute(
+            select(Detection)
+            .where(Detection.item_id == current_item.id)
+            .where(Detection.detector == "repurposed_media")
+        ).scalar_one()
+        assert detection.details["earliest_media_id"] == str(anchor.id)
+        assert detection.details["earliest_item_id"] == str(earlier_item.id)
+        assert detection.details["media_id"] == str(anchor.id)
+        assert detection.details["earliest_first_seen_at"] == (NOW - timedelta(days=1)).isoformat()
+    finally:
+        _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+@DB_REQUIRED
+def test_exact_byte_repost_after_gap_same_source_fires_via_anchor_row(db_session: Session) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        earlier_item = _add_item(db_session, item_ids, source=Source.REPLAY, collected_at=NOW - timedelta(days=10))
+        current_item = _add_item(db_session, item_ids, source=Source.REPLAY, collected_at=NOW)
+        anchor = _add_media(
+            db_session,
+            item=earlier_item,
+            label="exact-repost-after-gap-anchor",
+            phash="2" * 16,
+            embedding=_vector(0.0, 1.0),
+            first_seen_at=NOW - timedelta(days=10),
+        )
+        db_session.flush()
+        result = _apply(db_session, anchor.id, current_item.id)
+        assert len(result.repurposed) == 1
+        assert result.repurposed[0].earliest_item_id == earlier_item.id
+        detection = db_session.execute(
+            select(Detection)
+            .where(Detection.item_id == current_item.id)
+            .where(Detection.detector == "repurposed_media")
+        ).scalar_one()
+        assert detection.details["earliest_source"] == "replay"
+    finally:
+        _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+@DB_REQUIRED
+def test_exact_byte_repost_same_source_within_gap_no_fire_via_anchor_row(db_session: Session) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        earlier_item = _add_item(db_session, item_ids, source=Source.REPLAY, collected_at=NOW - timedelta(hours=1))
+        current_item = _add_item(db_session, item_ids, source=Source.REPLAY, collected_at=NOW)
+        anchor = _add_media(
+            db_session,
+            item=earlier_item,
+            label="exact-repost-within-gap-anchor",
+            phash="3" * 16,
+            embedding=_vector(1.0),
+            first_seen_at=NOW - timedelta(hours=1),
+        )
+        db_session.flush()
+        result = _apply(db_session, anchor.id, current_item.id)
+        assert result.repurposed == []
+        count = db_session.execute(
+            select(func.count()).select_from(Detection).where(Detection.item_id == current_item.id)
+        ).scalar_one()
+        assert count == 0
+    finally:
+        _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+@DB_REQUIRED
+def test_anchor_row_same_item_redelivery_no_self_fire(db_session: Session) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        item = _add_item(db_session, item_ids, source=Source.X, collected_at=NOW)
+        anchor = _add_media(
+            db_session,
+            item=item,
+            label="exact-repost-same-item-anchor",
+            phash="4" * 16,
+            embedding=_vector(1.0),
+            first_seen_at=NOW - timedelta(days=10),
+        )
+        db_session.flush()
+        first = _apply(db_session, anchor.id, item.id)
+        second = _apply(db_session, anchor.id, item.id)
+        assert first.repurposed == []
+        assert second.repurposed == []
+        count = db_session.execute(
+            select(func.count()).select_from(Detection).where(Detection.item_id == item.id)
+        ).scalar_one()
+        assert count == 0
+    finally:
+        _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+@DB_REQUIRED
+def test_repurposed_vip_prefers_earlier_media_link(db_session: Session) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        vip_media = _add_vip(db_session, vip_ids)
+        vip_text = _add_vip(db_session, vip_ids)
+        earlier_item = _add_item(db_session, item_ids, source=Source.REPLAY, collected_at=NOW - timedelta(days=10))
+        db_session.add(
+            ItemVip(
+                item_id=earlier_item.id,
+                vip_id=vip_media.id,
+                match_confidence=0.8,
+                match_source=MatchSource.MEDIA,
+                matched_value="reference/object",
+            )
+        )
+        db_session.add(
+            ItemVip(
+                item_id=earlier_item.id,
+                vip_id=vip_text.id,
+                match_confidence=1.0,
+                match_source=MatchSource.ALIAS,
+                matched_value="some alias",
+            )
+        )
+        _add_media(
+            db_session,
+            item=earlier_item,
+            label="vip-attribution-earlier",
+            phash="5" * 16,
+            embedding=_vector(0.0, 1.0),
+            first_seen_at=NOW - timedelta(days=9),
+        )
+        current_item = _add_item(db_session, item_ids, source=Source.X, collected_at=NOW)
+        current_media = _add_media(
+            db_session,
+            item=current_item,
+            label="vip-attribution-current",
+            phash="5" * 16,
+            embedding=_vector(1.0),
+            first_seen_at=NOW,
+        )
+        db_session.flush()
+        result = _apply(db_session, current_media.id, current_item.id)
+        assert len(result.repurposed) == 1
+        assert result.repurposed[0].vip_id == vip_media.id
+        detection = db_session.execute(
+            select(Detection)
+            .where(Detection.item_id == current_item.id)
+            .where(Detection.detector == "repurposed_media")
+        ).scalar_one()
+        assert detection.vip_id == vip_media.id
+    finally:
+        _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+def _oldest_wins_scenario(
+    db_session: Session, *, vip_ids: list[uuid.UUID], item_ids: list[uuid.UUID], older_first: bool
+) -> tuple[Item, Media, Media]:
+    suffix = uuid.uuid4().hex[:8]
+    earlier_newer = _add_item(db_session, item_ids, source=Source.REPLAY, collected_at=NOW - timedelta(days=10))
+    earlier_older = _add_item(db_session, item_ids, source=Source.REPLAY, collected_at=NOW - timedelta(days=30))
+    current_item = _add_item(db_session, item_ids, source=Source.X, collected_at=NOW)
+    _add_media(
+        db_session,
+        item=earlier_newer,
+        label=f"oldest-newer-prior-{suffix}",
+        phash="6" * 16,
+        embedding=_boundary_vector(0.92),
+        first_seen_at=NOW - timedelta(days=10),
+    )
+    older_prior = _add_media(
+        db_session,
+        item=earlier_older,
+        label=f"oldest-older-prior-{suffix}",
+        phash="7" * 16,
+        embedding=_vector(0.0, 1.0),
+        first_seen_at=NOW - timedelta(days=30),
+    )
+    newer_attachment = _add_media(
+        db_session,
+        item=current_item,
+        label=f"oldest-newer-attachment-{suffix}",
+        phash="6" * 16,
+        embedding=_vector(1.0),
+        first_seen_at=NOW,
+    )
+    older_attachment = _add_media(
+        db_session,
+        item=current_item,
+        label=f"oldest-older-attachment-{suffix}",
+        phash="7" * 16,
+        embedding=_vector(0.0, 1.0),
+        first_seen_at=NOW,
+    )
+    db_session.flush()
+    order = [older_attachment, newer_attachment] if older_first else [newer_attachment, older_attachment]
+    for attachment in order:
+        _apply(db_session, attachment.id, current_item.id)
+    return current_item, older_prior, older_attachment
+
+
+def _assert_oldest_wins_detection(
+    db_session: Session, current_item: Item, older_prior: Media, older_attachment: Media
+) -> None:
+    detections = list(
+        db_session.execute(
+            select(Detection)
+            .where(Detection.item_id == current_item.id)
+            .where(Detection.detector == "repurposed_media")
+        ).scalars()
+    )
+    assert len(detections) == 1
+    detection = detections[0]
+    assert detection.details["earliest_media_id"] == str(older_prior.id)
+    assert detection.details["earliest_first_seen_at"] == (NOW - timedelta(days=30)).isoformat()
+    assert detection.details["media_id"] == str(older_attachment.id)
+    assert detection.score == pytest.approx(1.0)
+
+
+@DB_REQUIRED
+def test_repurposed_oldest_earliest_wins_newer_job_first(db_session: Session) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        current_item, older_prior, older_attachment = _oldest_wins_scenario(
+            db_session, vip_ids=vip_ids, item_ids=item_ids, older_first=False
+        )
+        _assert_oldest_wins_detection(db_session, current_item, older_prior, older_attachment)
+    finally:
+        _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+@DB_REQUIRED
+def test_repurposed_oldest_earliest_wins_older_job_first(db_session: Session) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        current_item, older_prior, older_attachment = _oldest_wins_scenario(
+            db_session, vip_ids=vip_ids, item_ids=item_ids, older_first=True
+        )
+        _assert_oldest_wins_detection(db_session, current_item, older_prior, older_attachment)
+    finally:
+        _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+@DB_REQUIRED
 def test_apply_twice_is_idempotent_one_link_one_detection(db_session: Session) -> None:
     vip_ids: list[uuid.UUID] = []
     item_ids: list[uuid.UUID] = []
