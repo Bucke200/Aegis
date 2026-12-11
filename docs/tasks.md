@@ -281,9 +281,10 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - _Requirements: 6.8, 6.9, 6.10, 10.1, 10.3, 10.4, 10.7, 11.2, 11.4, 12.2, 13.1, 15.5, 15.7_
 
 - [ ] 14. Media analysis
-- [ ] 14.1 Build the media worker and safe download
+- [x] 14.1 Build the media worker and safe download
   - Add the `clamav` Compose service; install `ffmpeg` in the `media` image; add the `models` volume and `make fetch-models` so OpenCLIP, PaddleOCR, and sentence-embedding weights are present at first use
   - Enforce size and type limits, MIME sniffing, ClamAV scanning over TCP, and SHA-256 dedup before storage
+  - Live ClamAV/MinIO proof is `[STACK]`-gated in `tests/test_aegis_media_integration.py` and wired into the nightly slice job; worker logic is proven by the fake-ClamAV tests in `tests/test_aegis_media.py`
   - _Requirements: 7.1, 13.1_
 
 - [ ] 14.2 Implement fingerprinting and matching
