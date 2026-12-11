@@ -34,6 +34,9 @@ from telethon.errors import (
     ChannelPrivateError,
     ChatIdInvalidError,
     FloodWaitError,
+    InviteHashEmptyError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
     PeerIdInvalidError,
     SessionPasswordNeededError,
     UnauthorizedError,
@@ -631,6 +634,41 @@ async def test_private_invite_value_error_disabled_in_cursor() -> None:
     assert client.get_entity_calls == ["invitechan"]
 
 
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        lambda: InviteHashEmptyError(request=None),
+        lambda: InviteHashExpiredError(request=None),
+        lambda: InviteHashInvalidError(request=None),
+    ],
+)
+@pytest.mark.parametrize("target", ["+AbC123hash", "https://t.me/+AbC123hash"])
+async def test_invite_hash_error_disabled_in_cursor(make_error: Any, target: str) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    client = FakeClient({target: make_error()})
+    factory = CountingFactory(client)
+    context = _context(store, producer=FakeProducer())
+    context.targets = [_target(target)]
+    collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
+
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await collector.poll(context)
+    state = context.load_cursor(target)
+    assert state["disabled"] is True
+    assert state["disabled_at"] == FIXED_NOW.isoformat()
+    assert state["disabled_reason"].startswith(
+        ("InviteHashEmptyError:", "InviteHashExpiredError:", "InviteHashInvalidError:")
+    )
+    assert "http" not in state["disabled_reason"].casefold()
+    assert store[("connector_cursors", "telegram")].last_success_at is None
+    assert context.breaker("telegram").current_state == "closed"
+    assert client.get_entity_calls == [target]
+
+    with pytest.raises(RuntimeError, match="all telegram targets disabled"):
+        await collector.poll(context)
+    assert client.get_entity_calls == [target]
+
+
 async def test_all_targets_disabled_degrades_health_without_touching_success(
     caplog: pytest.LogCaptureFixture,
     stdlib_structlog: None,
@@ -797,10 +835,9 @@ async def test_webpage_and_empty_media_are_skipped() -> None:
     [
         lambda: ValueError("Not a valid string"),
         lambda: binascii.Error("Incorrect padding"),
-        lambda: struct.error("unpack requires a buffer of 275 bytes"),
     ],
 )
-async def test_factory_decode_error_is_auth_failure(make_error: Any) -> None:
+async def test_factory_value_error_is_auth_failure(make_error: Any) -> None:
     store: dict[tuple[str, str], Any] = {}
     calls: list[Settings] = []
 
@@ -816,6 +853,68 @@ async def test_factory_decode_error_is_auth_failure(make_error: Any) -> None:
         await collector.run_once(context)
     assert len(calls) == 1
     assert store[("source_health", "telegram")].status is SourceHealthStatus.AUTH_FAILED
+
+
+async def test_custom_factory_struct_error_propagates_as_generic_failure() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    calls: list[Settings] = []
+
+    def factory(settings: Settings) -> FakeClient:
+        calls.append(settings)
+        raise struct.error("unpack requires a buffer of 275 bytes")
+
+    collector = TelegramCollector(client_factory=factory, sleep=FakeSleep(), clock=lambda: FIXED_NOW)
+    context = _context(store, producer=FakeProducer())
+    context.targets = [_target()]
+
+    with pytest.raises(struct.error, match="unpack requires a buffer of 275 bytes"):
+        await collector.run_once(context)
+    assert len(calls) == 1
+    health = store[("source_health", "telegram")]
+    assert health.status is not SourceHealthStatus.AUTH_FAILED
+    assert "unpack requires a buffer of 275 bytes" in health.last_error
+
+
+async def test_iter_struct_error_propagates_as_generic_failure() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    entity = FakeEntity(id=88, username="chan", title="Chan")
+    client = FakeClient(
+        {"chan": entity},
+        {entity.id: [FakeMessage(id=1, message="hi")]},
+        iter_error=struct.error("unpack requires a buffer of 275 bytes"),
+    )
+    context = _context(store, producer=FakeProducer())
+    context.targets = [_target("chan")]
+    collector = _collector(client)
+
+    with pytest.raises(struct.error, match="unpack requires a buffer of 275 bytes"):
+        await collector.run_once(context)
+    health = store[("source_health", "telegram")]
+    assert health.status is not SourceHealthStatus.AUTH_FAILED
+    assert "unpack requires a buffer of 275 bytes" in health.last_error
+
+
+async def test_resolve_struct_error_is_breaker_counted_generic_failure() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    client = FakeClient({"chan": struct.error("unpack requires a buffer of 275 bytes")})
+    context = _context(
+        store,
+        producer=FakeProducer(),
+        settings=_settings(collector_degraded_failure_threshold=2),
+    )
+    context.targets = [_target("chan")]
+    collector = _collector(client)
+
+    with pytest.raises(struct.error, match="unpack requires a buffer of 275 bytes"):
+        await collector.run_once(context)
+    assert context.breaker("telegram").current_state == "closed"
+
+    with pytest.raises(pybreaker.CircuitBreakerError):
+        await collector.run_once(context)
+    assert context.breaker("telegram").current_state == "open"
+    assert client.get_entity_calls == ["chan", "chan"]
+    health = store[("source_health", "telegram")]
+    assert health.status is not SourceHealthStatus.AUTH_FAILED
 
 
 def test_default_client_factory_rejects_malformed_session() -> None:

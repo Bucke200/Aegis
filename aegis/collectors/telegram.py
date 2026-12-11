@@ -39,6 +39,9 @@ from telethon.errors import (
     ChannelPrivateError,
     ChatIdInvalidError,
     FloodWaitError,
+    InviteHashEmptyError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
     PeerIdInvalidError,
     SessionPasswordNeededError,
     UnauthorizedError,
@@ -493,6 +496,9 @@ class TelegramCollector(Collector):
             ChannelInvalidError,
             ChannelPrivateError,
             ChatIdInvalidError,
+            InviteHashEmptyError,
+            InviteHashExpiredError,
+            InviteHashInvalidError,
             PeerIdInvalidError,
             UsernameNotOccupiedError,
             UsernameInvalidError,
@@ -515,13 +521,7 @@ class TelegramCollector(Collector):
                 f"telegram flood wait of {seconds} seconds",
                 retry_after=wait,
             ) from error
-        except (
-            ApiIdInvalidError,
-            AuthKeyError,
-            struct.error,
-            UnauthorizedError,
-            SessionPasswordNeededError,
-        ) as error:
+        except (ApiIdInvalidError, AuthKeyError, UnauthorizedError, SessionPasswordNeededError) as error:
             raise CollectorAuthError(str(error)) from error
 
     def _to_item(self, message: MessageLike, *, entity: EntityLike, target_name: str) -> ItemV1 | None:
