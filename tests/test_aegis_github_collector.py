@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import socket
 import uuid
@@ -817,7 +818,7 @@ async def test_blob_permanent_status_is_skipped_and_recorded(status: int) -> Non
     ]
 
 
-async def test_blob_500_is_skipped_without_recording_and_refetched_next_poll() -> None:
+async def test_blob_500_is_skipped_without_recording_and_refetched_at_next_due_poll() -> None:
     store: dict[tuple[str, str], Any] = {}
     producer = FakeProducer()
     clock = FakeClock()
@@ -852,6 +853,154 @@ async def test_blob_500_is_skipped_without_recording_and_refetched_next_poll() -
         "Sample-Owner/sample-repo:ok.txt@good01",
         "Sample-Owner/sample-repo:flaky.txt@flaky1",
     ]
+
+
+@pytest.mark.parametrize("first_blob_outcome", ["status500", "transport"])
+async def test_blob_transient_only_retries_at_next_collector_poll(first_blob_outcome: str) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    hit = _hit(sha="flaky1", path="flaky.txt")
+    context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+    first_outcome: Any = (
+        httpx.Response(500, json={"message": "boom"})
+        if first_blob_outcome == "status500"
+        else httpx.ConnectError("boom")
+    )
+    poll_interval = _settings().collector_poll_interval_seconds_github
+
+    with respx.mock(assert_all_called=False) as router:
+        search_route = _search_route(router, "sample query", [hit])
+        blob_route = _blob_status_route(
+            router,
+            hit,
+            side_effect=[first_outcome, httpx.Response(200, json=_blob_payload(b"recovered\n", sha="flaky1"))],
+        )
+        with pytest.raises(RuntimeError, match="all github queries failed"):
+            await collector.poll(context)
+        assert producer.messages == []
+        assert context.load_cursor("sample query") == {}
+        assert len(blob_route.calls) == 1
+
+        clock.advance(poll_interval)
+        assert await collector.poll(context) == 1
+
+    assert len(search_route.calls) == 2
+    assert len(blob_route.calls) == 2
+    assert _payloads(producer)[0].content.text == "recovered\n"
+    state = context.load_cursor("sample query")
+    assert state["recent_platform_ids"] == ["Sample-Owner/sample-repo:flaky.txt@flaky1"]
+    assert state["last_run_at"] == (FIXED_NOW + timedelta(seconds=poll_interval)).isoformat()
+
+
+async def test_blob_circuit_breaker_error_propagates_without_saving_last_run_at() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    first_hit = _hit(sha="aaa111", path="one.txt")
+    second_hit = _hit(sha="bbb222", path="two.txt")
+    context = _context(
+        store,
+        producer=producer,
+        settings=_settings(collector_degraded_failure_threshold=1),
+        clock=clock,
+        targets=[_target("sample query")],
+    )
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [first_hit, second_hit])
+        first_route = _blob_status_route(router, first_hit, return_value=httpx.Response(500, json={"message": "boom"}))
+        second_route = _blob_route(router, second_hit, _blob_payload(b"two\n", sha="bbb222"))
+        with pytest.raises(pybreaker.CircuitBreakerError):
+            await collector.run_once(context)
+
+    assert producer.messages == []
+    assert len(first_route.calls) == 1
+    assert len(second_route.calls) == 0
+    assert context.load_cursor("sample query") == {}
+    assert context.breaker("github").current_state == "open"
+    assert store[("source_health", "github")].status is SourceHealthStatus.DEGRADED
+
+
+async def test_blob_403_without_rate_limit_headers_is_permanent_skip() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    hit = _hit(sha="forbid1", path="forbidden.txt")
+    context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [hit])
+        blob_route = _blob_status_route(router, hit, return_value=httpx.Response(403, json={"message": "forbidden"}))
+        assert await collector.poll(context) == 0
+        clock.advance(7 * 3600)
+        assert await collector.poll(context) == 0
+
+    assert len(blob_route.calls) == 1
+    assert producer.messages == []
+    state = context.load_cursor("sample query")
+    assert state["recent_platform_ids"] == ["Sample-Owner/sample-repo:forbidden.txt@forbid1"]
+    assert state["last_run_at"] == (FIXED_NOW + timedelta(hours=7)).isoformat()
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "expected_retry_after"),
+    [
+        (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(FIXED_NOW.timestamp()) + 300)}, 300.0),
+        (403, {"retry-after": "45"}, 45.0),
+        (429, {"retry-after": "30"}, 30.0),
+    ],
+)
+async def test_blob_rate_limit_propagates_without_saving_last_run_at(
+    status: int,
+    headers: dict[str, str],
+    expected_retry_after: float,
+) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    hit = _hit(sha="aaa111")
+    context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [hit])
+        blob_route = _blob_status_route(
+            router, hit, return_value=httpx.Response(status, headers=headers, json={"message": "limited"})
+        )
+        with pytest.raises(CollectorRateLimitError) as excinfo:
+            await collector.poll(context)
+
+    assert excinfo.value.retry_after == expected_retry_after
+    assert len(blob_route.calls) == 1
+    assert producer.messages == []
+    assert context.load_cursor("sample query") == {}
+    assert context.breaker("github").current_state == "closed"
+
+
+async def test_blob_401_single_query_propagates_auth_without_saving_last_run_at() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    hit = _hit(sha="aaa111")
+    context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [hit])
+        blob_route = _blob_status_route(
+            router, hit, return_value=httpx.Response(401, json={"message": "bad credentials"})
+        )
+        with pytest.raises(CollectorAuthError):
+            await collector.poll(context)
+
+    assert len(blob_route.calls) == 1
+    assert producer.messages == []
+    assert context.load_cursor("sample query") == {}
+    assert context.breaker("github").current_state == "closed"
 
 
 async def test_empty_blob_is_skipped_and_recorded_without_refetch() -> None:
@@ -923,6 +1072,196 @@ async def test_query_422_is_isolated_and_other_query_publishes() -> None:
     assert bad_state["last_run_at"] == FIXED_NOW.isoformat()
     assert bad_state["recent_platform_ids"] == []
     assert context.load_cursor("good query")["recent_platform_ids"] == ["Sample-Owner/sample-repo:ok.txt@good01"]
+    assert context.breaker("github").current_state == "closed"
+
+
+async def test_mixed_rate_limit_raises_after_earlier_success_and_stops_queries() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    good = _hit(sha="good01", path="ok.txt")
+    context = _context(
+        store,
+        producer=producer,
+        clock=clock,
+        targets=[_target("first query"), _target("second query"), _target("third query")],
+    )
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        first_route = _search_route(router, "first query", [good])
+        second_route = _search_route(
+            router,
+            "second query",
+            [],
+            response=httpx.Response(403, headers={"retry-after": "60"}, json={"message": "limited"}),
+        )
+        third_route = _search_route(router, "third query", [good])
+        _blob_route(router, good, _blob_payload(b"ok\n", sha="good01"))
+        with pytest.raises(CollectorRateLimitError) as excinfo:
+            await collector.run_once(context)
+
+    assert excinfo.value.retry_after == 60.0
+    assert [item.platform_item_id for item in _payloads(producer)] == ["Sample-Owner/sample-repo:ok.txt@good01"]
+    assert len(first_route.calls) == 1
+    assert len(second_route.calls) == 1
+    assert len(third_route.calls) == 0
+    assert context.load_cursor("first query")["last_run_at"] == FIXED_NOW.isoformat()
+    assert context.load_cursor("second query") == {}
+    row = store[("source_health", "github")]
+    assert row.status is SourceHealthStatus.DEGRADED
+    assert row.last_error is not None
+    assert f"rate limited; reset at {(FIXED_NOW + timedelta(seconds=60)).isoformat()}" in row.last_error
+    assert context.breaker("github").current_state == "closed"
+
+
+async def test_blob_auth_error_aborts_poll_after_earlier_success() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    good = _hit(sha="good01", path="ok.txt")
+    bad_auth_hit = _hit(sha="auth01", path="auth.txt")
+    context = _context(
+        store,
+        producer=producer,
+        clock=clock,
+        targets=[_target("first query"), _target("second query"), _target("third query")],
+    )
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        first_route = _search_route(router, "first query", [good])
+        second_route = _search_route(router, "second query", [bad_auth_hit])
+        third_route = _search_route(router, "third query", [good])
+        _blob_route(router, good, _blob_payload(b"ok\n", sha="good01"))
+        _blob_status_route(router, bad_auth_hit, return_value=httpx.Response(401, json={"message": "bad credentials"}))
+        with pytest.raises(CollectorAuthError):
+            await collector.run_once(context)
+
+    assert [item.platform_item_id for item in _payloads(producer)] == ["Sample-Owner/sample-repo:ok.txt@good01"]
+    assert len(first_route.calls) == 1
+    assert len(second_route.calls) == 1
+    assert len(third_route.calls) == 0
+    assert context.load_cursor("first query")["last_run_at"] == FIXED_NOW.isoformat()
+    assert context.load_cursor("second query") == {}
+    assert store[("source_health", "github")].status is SourceHealthStatus.AUTH_FAILED
+    assert context.breaker("github").current_state == "closed"
+
+
+async def test_search_422_never_opens_breaker_and_good_query_publishes_each_poll() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    hits = [_hit(sha=f"good{i:02d}", path=f"good-{i}.txt") for i in range(3)]
+    context = _context(
+        store,
+        producer=producer,
+        settings=_settings(collector_degraded_failure_threshold=2),
+        clock=clock,
+        targets=[_target("bad query"), _target("good query")],
+    )
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        bad_route = _search_route(
+            router,
+            "bad query",
+            [],
+            side_effect=[httpx.Response(422, json={"message": "validation failed"}) for _ in range(3)],
+        )
+        good_route = _search_route(
+            router,
+            "good query",
+            [],
+            side_effect=[
+                httpx.Response(200, json={"total_count": 1, "incomplete_results": False, "items": [hit]})
+                for hit in hits
+            ],
+        )
+        for hit in hits:
+            _blob_route(router, hit, _blob_payload(b"ok\n", sha=hit["sha"]))
+        for poll_index in range(3):
+            assert await collector.poll(context) == 1
+            assert context.breaker("github").current_state == "closed"
+            assert len(bad_route.calls) == poll_index + 1
+            assert len(good_route.calls) == poll_index + 1
+            assert len(producer.messages) == poll_index + 1
+            if poll_index < 2:
+                clock.advance(7 * 3600)
+
+    assert [item.platform_item_id for item in _payloads(producer)] == [
+        f"Sample-Owner/sample-repo:good-{index}.txt@good{index:02d}" for index in range(3)
+    ]
+    assert context.load_cursor("bad query")["last_run_at"] == (FIXED_NOW + timedelta(hours=14)).isoformat()
+
+
+async def test_cursor_save_failure_does_not_mask_original_query_error() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    clock = FakeClock()
+    context = _context(store, producer=FakeProducer(), clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+    recorder = LogRecorder()
+    collector.log = recorder  # type: ignore[assignment]
+
+    def failing_save(state: dict[str, Any], *, target: str | None = None, touch_success: bool = True) -> None:
+        raise RuntimeError("cursor db down")
+
+    context.save_cursor = failing_save  # type: ignore[method-assign]
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [], response=httpx.Response(500, json={"message": "boom"}))
+        with pytest.raises(RuntimeError, match="status 500"):
+            await collector.poll(context)
+
+    assert any(event == "github_cursor_save_failed" for event, _kwargs in recorder.events)
+    assert context.load_cursor("sample query") == {}
+
+
+async def test_query_failure_log_truncates_query_to_200_chars() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    clock = FakeClock()
+    long_query = "q" * 500
+    context = _context(store, producer=FakeProducer(), clock=clock, targets=[_target(long_query)])
+    collector = _collector(store, clock)
+    recorder = LogRecorder()
+    collector.log = recorder  # type: ignore[assignment]
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, long_query, [], response=httpx.Response(500, json={"message": "boom"}))
+        with pytest.raises(RuntimeError, match="all github queries failed"):
+            await collector.poll(context)
+
+    failure_events = [kwargs for event, kwargs in recorder.events if event == "github_query_failed"]
+    assert len(failure_events) == 1
+    assert failure_events[0]["query"] == long_query[:200]
+    assert len(failure_events[0]["query"]) <= 200
+
+
+async def test_search_retry_after_inf_is_capped_and_health_records_bounded_reset() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    clock = FakeClock()
+    context = _context(store, producer=FakeProducer(), clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(
+            router,
+            "sample query",
+            [],
+            response=httpx.Response(429, headers={"retry-after": "inf"}, json={"message": "limited"}),
+        )
+        with pytest.raises(CollectorRateLimitError) as excinfo:
+            await collector.run_once(context)
+
+    assert excinfo.value.retry_after == 86400.0
+    assert excinfo.value.retry_after is not None
+    assert math.isfinite(excinfo.value.retry_after)
+    assert excinfo.value.retry_after <= 86400.0
+    row = store[("source_health", "github")]
+    assert row.status is SourceHealthStatus.DEGRADED
+    assert row.last_error is not None
+    assert f"rate limited; reset at {(FIXED_NOW + timedelta(seconds=86400)).isoformat()}" in row.last_error
+    assert context.load_cursor("sample query") == {}
     assert context.breaker("github").current_state == "closed"
 
 

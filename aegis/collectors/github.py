@@ -22,12 +22,23 @@ a hard cooldown despite tokens remaining. Items are published through
 move only after the broker confirms each item. A failed query still saves
 ``last_run_at`` (interval gating is search-budget pacing, not success), so
 it retries at the next interval instead of hot-looping; auth, rate-limit,
-and publish failures skip that save so their existing pacing (runner stop,
-bucket reset, broker retry) is unchanged. Per hit, a blob that is gone or
-unprocessable (404/410/422), empty, oversize, non-base64, binary, or not
-UTF-8 is permanently skipped and its platform id recorded, while a
-transient blob failure (5xx or transport) is skipped without recording so
-the next poll refetches it; other hits and queries still proceed.
+circuit-breaker, and publish failures skip that save so their existing
+pacing (runner stop, bucket reset, breaker timeout, broker retry) is
+unchanged. A search-side 422 is a deterministic permanent query failure:
+it raises the breaker-excluded ``CollectorPermanentError`` inside the
+dependency call, fails only that query (``last_run_at`` still saves), and
+can never open the shared breaker against valid queries. Per hit, a blob
+that is gone or unprocessable (404/410/422 or a non-rate-limit 403),
+empty, oversize, non-base64, binary, or not UTF-8 is permanently skipped
+and its platform id recorded, while a transient blob failure (5xx or
+transport) is skipped without recording so the next poll refetches it;
+other hits and queries still proceed. A query whose hits are only
+transient skips (nothing published) does not save ``last_run_at`` and
+counts as failed for the poll, so it retries at the next collector poll
+rather than the next query interval. An auth error from any query aborts
+the poll immediately; a rate-limit error from any query stops launching
+new queries and is raised once the loop ends, even if earlier queries
+already published.
 """
 
 from __future__ import annotations
@@ -35,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import math
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -51,6 +63,7 @@ from aegis.collectors.base import (
     Collector,
     CollectorAuthError,
     CollectorContext,
+    CollectorPermanentError,
     CollectorRateLimitError,
     SessionScopeFactory,
     TokenBucket,
@@ -73,6 +86,8 @@ _PER_PAGE = 100
 _MAX_RECENT_PLATFORM_IDS = 500
 _SEARCH_BUCKET_CAPACITY = 9
 _SEARCH_BUCKET_REFILL_PER_SECOND = 9 / 60
+_MAX_RETRY_AFTER_SECONDS = 86400.0
+_MAX_QUERY_LOG_CHARS = 200
 
 ClientFactory = Callable[[Settings], httpx.AsyncClient]
 Sleep = Callable[[float], Awaitable[None]]
@@ -192,6 +207,12 @@ def _parse_last_run(value: object) -> datetime | None:
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
 
 
+def _capped_retry_after(delta: float) -> float:
+    if math.isnan(delta) or delta == math.inf:
+        return _MAX_RETRY_AFTER_SECONDS
+    return min(max(delta, 0.0), _MAX_RETRY_AFTER_SECONDS)
+
+
 def _retry_after_delta(headers: Mapping[str, str], now_epoch: float) -> float | None:
     lowered = {key.lower(): value for key, value in headers.items()}
     retry_after = lowered.get("retry-after")
@@ -202,7 +223,9 @@ def _retry_after_delta(headers: Mapping[str, str], now_epoch: float) -> float | 
         except ValueError:
             seconds = None
         if seconds is not None:
-            return max(seconds, 0.0) if seconds >= 0 else None
+            if math.isnan(seconds) or seconds == math.inf:
+                return _MAX_RETRY_AFTER_SECONDS
+            return _capped_retry_after(seconds) if seconds >= 0 else None
         try:
             moment = parsedate_to_datetime(raw)
         except (TypeError, ValueError, OverflowError):
@@ -210,14 +233,18 @@ def _retry_after_delta(headers: Mapping[str, str], now_epoch: float) -> float | 
         if moment is not None:
             if moment.tzinfo is None:
                 moment = moment.replace(tzinfo=UTC)
-            return max(moment.timestamp() - now_epoch, 0.0)
+            try:
+                delta = moment.timestamp() - now_epoch
+            except (OverflowError, OSError):
+                return _MAX_RETRY_AFTER_SECONDS
+            return _capped_retry_after(delta)
     reset = lowered.get("x-ratelimit-reset")
     if reset is not None:
         try:
             value = float(reset)
         except ValueError:
             return None
-        return max(value - now_epoch, 0.0) if value > 1e9 else max(value, 0.0)
+        return _capped_retry_after(value - now_epoch if value > 1e9 else value)
     return None
 
 
@@ -302,7 +329,13 @@ class GithubCollector(Collector):
             raise CollectorAuthError("github token is not configured (github_token)")
 
     async def poll(self, context: CollectorContext) -> int:
-        """Poll every derived and extra query once, returning items published."""
+        """Poll every derived and extra query once, returning items published.
+
+        Zero derived queries (no active VIPs, usable aliases, domains, or
+        extra targets) raises ``RuntimeError`` by design: the failure
+        stays visible in source health as degraded rather than passing
+        as a healthy idle poll.
+        """
 
         self.require_configured(context.settings)
         queries = build_queries(self._load_vip_inputs(), context.targets)
@@ -313,23 +346,46 @@ class GithubCollector(Collector):
         succeeded = 0
         failures = 0
         last_error: Exception | None = None
+        rate_limit_error: CollectorRateLimitError | None = None
         client = self._client_factory(context.settings)
         async with client:
             for query in queries:
                 try:
-                    query_published, query_attempted = await self._poll_query(client, context, query)
+                    query_published, query_attempted, transient_skips = await self._poll_query(client, context, query)
                 except asyncio.CancelledError:
                     raise
+                except CollectorAuthError as error:
+                    self.log.error("github_query_failed", query=query[:_MAX_QUERY_LOG_CHARS], error=str(error))
+                    raise
+                except CollectorRateLimitError as error:
+                    attempted += 1
+                    failures += 1
+                    last_error = error
+                    if rate_limit_error is None:
+                        rate_limit_error = error
+                    self.log.error("github_query_failed", query=query[:_MAX_QUERY_LOG_CHARS], error=str(error))
+                    break
                 except Exception as error:
                     attempted += 1
                     failures += 1
                     last_error = error
-                    self.log.error("github_query_failed", query=query, error=str(error))
+                    self.log.error("github_query_failed", query=query[:_MAX_QUERY_LOG_CHARS], error=str(error))
                     continue
                 published += query_published
                 if query_attempted:
                     attempted += 1
+                    if query_published == 0 and transient_skips > 0:
+                        failures += 1
+                        last_error = RuntimeError("github query had only transient blob failures")
+                        self.log.error(
+                            "github_query_failed",
+                            query=query[:_MAX_QUERY_LOG_CHARS],
+                            error=str(last_error),
+                        )
+                        continue
                     succeeded += 1
+            if rate_limit_error is not None:
+                raise rate_limit_error
         if attempted and not succeeded and last_error is not None:
             if isinstance(last_error, (CollectorAuthError, CollectorRateLimitError, pybreaker.CircuitBreakerError)):
                 raise last_error
@@ -376,10 +432,12 @@ class GithubCollector(Collector):
                 for vip_row in vip_rows
             ]
 
-    async def _poll_query(self, client: httpx.AsyncClient, context: CollectorContext, query: str) -> tuple[int, bool]:
+    async def _poll_query(
+        self, client: httpx.AsyncClient, context: CollectorContext, query: str
+    ) -> tuple[int, bool, int]:
         state = context.load_cursor(query)
         if not self._is_due(state, context.settings):
-            return 0, False
+            return 0, False, 0
         recent = _state_platform_ids(state)
         seen = set(recent)
 
@@ -391,6 +449,7 @@ class GithubCollector(Collector):
             state["recent_platform_ids"] = list(recent)
 
         published = 0
+        transient_skips = 0
         save_at_end = True
         try:
             hits = await self._search(client, context, query)
@@ -408,6 +467,8 @@ class GithubCollector(Collector):
                 if outcome.text is None:
                     if outcome.record:
                         record_platform_id(platform_id)
+                    else:
+                        transient_skips += 1
                     continue
                 item = self._to_item(identity, hit=hit, text=outcome.text, query=query)
                 record_platform_id(platform_id)
@@ -420,15 +481,22 @@ class GithubCollector(Collector):
         except asyncio.CancelledError:
             save_at_end = False
             raise
-        except (CollectorAuthError, CollectorRateLimitError):
+        except (CollectorAuthError, CollectorRateLimitError, pybreaker.CircuitBreakerError):
             save_at_end = False
             raise
         finally:
-            if save_at_end:
+            if save_at_end and not (published == 0 and transient_skips > 0):
                 state["recent_platform_ids"] = list(recent)
                 state["last_run_at"] = self._clock().isoformat()
-                context.save_cursor(state, target=query)
-        return published, True
+                try:
+                    context.save_cursor(state, target=query)
+                except Exception as error:
+                    self.log.warning(
+                        "github_cursor_save_failed",
+                        query=query[:_MAX_QUERY_LOG_CHARS],
+                        error=str(error),
+                    )
+        return published, True, transient_skips
 
     def _is_due(self, state: dict[str, Any], settings: Settings) -> bool:
         last_run_at = _parse_last_run(state.get("last_run_at"))
@@ -469,12 +537,22 @@ class GithubCollector(Collector):
             response = await client.get(path)
             if response.status_code in (404, 410, 422):
                 return _BlobFetch(payload=None, permanent_status=response.status_code)
+            if response.status_code == 403:
+                remaining_zero = response.headers.get("x-ratelimit-remaining") == "0"
+                has_retry_after = "retry-after" in response.headers
+                if not remaining_zero and not has_retry_after:
+                    return _BlobFetch(payload=None, permanent_status=403)
             self._check_response(response, action="blob fetch", feed_bucket=False)
             return _BlobFetch(payload=response.json())
 
         try:
             fetched = await context.call_dependency("github", call)
-        except (CollectorAuthError, CollectorRateLimitError, asyncio.CancelledError):
+        except (
+            CollectorAuthError,
+            CollectorRateLimitError,
+            pybreaker.CircuitBreakerError,
+            asyncio.CancelledError,
+        ):
             raise
         except Exception as error:
             self.log.warning(
@@ -544,6 +622,8 @@ class GithubCollector(Collector):
             return
         if status == 401:
             raise CollectorAuthError("github authentication failed")
+        if status == 422 and action == "search":
+            raise CollectorPermanentError(f"github {action} failed with status 422")
         has_retry_after = "retry-after" in response.headers
         remaining_zero = response.headers.get("x-ratelimit-remaining") == "0"
         if status == 429 or has_retry_after or (status == 403 and remaining_zero):
