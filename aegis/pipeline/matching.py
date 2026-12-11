@@ -10,8 +10,9 @@ invented. Second, the default repurposed-media gap of 72 hours
 gap is configurable.
 
 Matching runs inside the caller's transaction. Reference matches insert
-``item_vips`` rows only when absent and never overwrite an existing (text)
-link. Repurposed matches upsert one ``repurposed_media`` detection through the
+``item_vips`` rows only when absent, upgrade an existing media link's
+confidence when a stronger match arrives, and never overwrite a text link.
+Repurposed matches upsert one ``repurposed_media`` detection through the
 usual unique key with ``input_variant = media``, so a redelivered job has the
 same effect again rather than a second link or a second detection row.
 """
@@ -260,7 +261,11 @@ def apply_media_matches(
     vip_links: list[MediaVipLink] = []
     for vip_id in sorted(best_by_vip, key=str):
         confidence, ref = best_by_vip[vip_id]
-        if session.get(ItemVip, (item.id, vip_id)) is not None:
+        existing_link = session.get(ItemVip, (item.id, vip_id))
+        if existing_link is not None:
+            if existing_link.match_source == MatchSource.MEDIA and confidence > existing_link.match_confidence:
+                existing_link.match_confidence = confidence
+                existing_link.matched_value = ref.object_key
             continue
         session.add(
             ItemVip(

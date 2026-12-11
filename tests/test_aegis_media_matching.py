@@ -402,6 +402,57 @@ def test_reference_match_never_overwrites_text_link(db_session: Session) -> None
 
 
 @DB_REQUIRED
+def test_media_link_confidence_upgrades_on_stronger_match(db_session: Session) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        vip = _add_vip(db_session, vip_ids)
+        item = _add_item(db_session, item_ids)
+        reference = _add_reference(db_session, vip=vip, label="ref-upgrade", phash="a" * 16, embedding=_vector(1.0))
+        first_media = _add_media(
+            db_session,
+            item=item,
+            label="current-upgrade-phash-only",
+            phash="a" * 16,
+            embedding=_vector(0.0, 1.0),
+            first_seen_at=NOW,
+        )
+        second_media = _add_media(
+            db_session,
+            item=item,
+            label="current-upgrade-clip-exact",
+            phash="f" * 16,
+            embedding=_vector(1.0),
+            first_seen_at=NOW,
+        )
+        db_session.flush()
+        first = _apply(db_session, first_media.id, item.id)
+        assert len(first.vip_links) == 1
+        assert first.vip_links[0].match_confidence == pytest.approx(0.6)
+        link = db_session.get(ItemVip, (item.id, vip.id))
+        assert link is not None
+        assert link.match_source is MatchSource.MEDIA
+        assert link.match_confidence == pytest.approx(0.6)
+        assert link.matched_value == reference.object_key
+
+        _apply(db_session, second_media.id, item.id)
+        db_session.expire_all()
+        upgraded = db_session.get(ItemVip, (item.id, vip.id))
+        assert upgraded is not None
+        assert upgraded.match_source is MatchSource.MEDIA
+        assert upgraded.match_confidence == pytest.approx(1.0)
+        assert upgraded.matched_value == reference.object_key
+
+        _apply(db_session, first_media.id, item.id)
+        db_session.expire_all()
+        unchanged = db_session.get(ItemVip, (item.id, vip.id))
+        assert unchanged is not None
+        assert unchanged.match_confidence == pytest.approx(1.0)
+    finally:
+        _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+@DB_REQUIRED
 def test_repurposed_earliest_occurrence_wins_with_details(db_session: Session) -> None:
     vip_ids: list[uuid.UUID] = []
     item_ids: list[uuid.UUID] = []
