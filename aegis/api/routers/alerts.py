@@ -354,10 +354,17 @@ def delete_rule(
 
 
 def _slack_ack_denial_reason(session: Session, user: User, alert: Alert) -> str | None:
-    """Why a mapped Slack user's acknowledgement is refused, if it is."""
+    """Why a mapped Slack user's acknowledgement is refused, if it is.
+
+    A mapped but deactivated account is denied rather than treated as
+    unmapped: the mapping exists, so the acknowledgement is attributable and
+    must not fall back to the null-actor path.
+    """
 
     if user.role not in (UserRole.ADMIN, UserRole.LEAD, UserRole.ANALYST):
         return "role"
+    if not user.is_active:
+        return "inactive_user"
     if not alert_visible(session, user, alert):
         return "scope"
     return None
@@ -398,11 +405,7 @@ async def slack_interactions(
     if slack_user_id is not None:
         mapped_users = list(
             session.execute(
-                select(User)
-                .where(User.slack_user_id == slack_user_id)
-                .where(User.is_active.is_(True))
-                .order_by(User.id)
-                .limit(2)
+                select(User).where(User.slack_user_id == slack_user_id).order_by(User.id).limit(2)
             ).scalars()
         )
         if len(mapped_users) > 1:
@@ -503,13 +506,20 @@ def _slack_message_target(payload: dict[str, Any]) -> tuple[str | None, str | No
 
 
 def _stored_rendered(session: Session, alert: Alert) -> dict[str, Any]:
+    """The render of the latest sent Slack delivery for the alert.
+
+    Only sent deliveries carry a delivered message, so a pending delivery
+    (an update still in the queue) never replaces the acknowledged text.
+    """
+
     delivery = (
         session.execute(
             select(AlertDelivery)
             .where(AlertDelivery.alert_id == alert.id)
             .where(AlertDelivery.channel == AlertChannel.SLACK)
+            .where(AlertDelivery.status == AlertDeliveryStatus.SENT)
             .where(AlertDelivery.rendered.is_not(None))
-            .order_by(AlertDelivery.sent_at.desc(), AlertDelivery.id.desc())
+            .order_by(AlertDelivery.sent_at.desc().nulls_last(), AlertDelivery.id.desc())
         )
         .scalars()
         .first()

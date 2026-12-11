@@ -149,6 +149,15 @@ def context(pg_engine: Engine) -> Iterator[dict[str, Any]]:
         )
         unscoped.slack_user_id = "U0UNSCOPED"
         created["analyst_unscoped"] = unscoped
+        inactive = users.create_user(
+            email=f"ack-inactive-{suffix}@example.test",
+            password="password",
+            role=UserRole.ANALYST,
+            display_name="Inactive Analyst",
+        )
+        inactive.slack_user_id = "U0INACTIVE"
+        inactive.is_active = False
+        created["analyst_inactive"] = inactive
         fixture.user_ids.extend(user.id for user in created.values())
         vip_a = VIP(name=f"Ack Vip A {suffix}")
         vip_b = VIP(name=f"Ack Vip B {suffix}")
@@ -157,6 +166,7 @@ def context(pg_engine: Engine) -> Iterator[dict[str, Any]]:
         fixture.vip_ids.extend([vip_a.id, vip_b.id])
         users.set_scope(created["analyst"].id, vip_a.id)
         users.set_scope(created["lead"].id, vip_a.id)
+        users.set_scope(created["analyst_inactive"].id, vip_a.id)
         alerts: dict[str, Alert] = {}
         for key, vip in (("a", vip_a), ("b", vip_b)):
             alert = Alert(
@@ -454,6 +464,57 @@ def test_slack_mapped_scoped_lead_can_acknowledge(
     audits = _ack_audit_rows(pg_engine, alert_id)
     assert len(audits) == 1
     context["fixture"].audit_ids.extend(audit.id for audit in audits)
+
+
+@DB_REQUIRED
+def test_slack_mapped_inactive_user_cannot_acknowledge(
+    client: TestClient,
+    context: dict[str, Any],
+    pg_engine: Engine,
+    fake_slack: FakeSlackChannel,
+    slack_secret_env: None,
+) -> None:
+    alert_id = context["alert_a"]
+    response = _slack_post(client, alert_id, "U0INACTIVE")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True}
+    assert _load_alert(pg_engine, alert_id).acknowledged_at is None
+    assert fake_slack.updates == []
+    denials = _denial_audit_rows(pg_engine, alert_id)
+    assert len(denials) == 1
+    assert denials[0].details["reason"] == "inactive_user"
+    assert denials[0].details["slack_user_id"] == "U0INACTIVE"
+    assert denials[0].actor_id == context["user_ids"]["analyst_inactive"]
+    assert _ack_audit_rows(pg_engine, alert_id) == []
+    context["fixture"].audit_ids.extend(audit.id for audit in denials)
+
+
+@DB_REQUIRED
+def test_slack_ack_update_uses_the_sent_render(
+    client: TestClient,
+    context: dict[str, Any],
+    pg_engine: Engine,
+    fake_slack: FakeSlackChannel,
+    slack_secret_env: None,
+) -> None:
+    alert_id = context["alert_a"]
+    with Session(pg_engine) as session:
+        session.add(
+            AlertDelivery(
+                alert_id=alert_id,
+                channel=AlertChannel.SLACK,
+                recipient="C123456",
+                kind=AlertDeliveryKind.UPDATE,
+                status=AlertDeliveryStatus.PENDING,
+                rendered={"title": "pending update", "alert_id": str(alert_id)},
+            )
+        )
+        session.commit()
+
+    response = _slack_post(client, alert_id, "U_ANALYST")
+    assert response.status_code == 200, response.text
+    assert fake_slack.updates
+    assert fake_slack.updates[0]["rendered"]["title"] == "[critical] threat"
 
 
 @DB_REQUIRED
