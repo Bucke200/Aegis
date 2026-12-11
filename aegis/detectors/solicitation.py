@@ -6,7 +6,11 @@ effect on account incidents in WP-26. Patterns cover UPI handles against a
 maintained suffix list (so ordinary emails do not match), crypto wallet
 formats, bank account plus IFSC, an OTP/PIN/password lexicon in English,
 Hindi, and Hinglish, and links to domains outside a linked VIP's official
-domain list.
+domain list. A host is official when it equals a VIP domain or is a
+subdomain of it (``host == domain or host.endswith("." + domain)``, both
+canonicalised), so ``www.``/``blog.`` subdomains of an official domain
+are not solicitation while lookalikes such as ``example.com.evil.com``
+and ``evil-example.com`` are.
 """
 
 from __future__ import annotations
@@ -168,7 +172,17 @@ def detect_solicitation_patterns(
     non_official_by_vip: dict[str, list[str]] = {}
     if hosts and vip_domains:
         for vip_id, domains in vip_domains.items():
-            misses = [host for host in hosts if host not in domains]
+            canonical_domains: set[str] = set()
+            for domain in domains:
+                try:
+                    canonical_domains.add(canonical_domain(domain))
+                except ValueError:
+                    canonical_domains.add(domain.strip().lower().rstrip("."))
+            misses = [
+                host
+                for host in hosts
+                if not any(host == domain or host.endswith(f".{domain}") for domain in canonical_domains)
+            ]
             if misses:
                 non_official_by_vip[str(vip_id)] = misses
     if non_official_by_vip:

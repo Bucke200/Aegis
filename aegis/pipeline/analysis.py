@@ -797,6 +797,17 @@ class AnalysisWorker:
         )
         for draft in result.detections:
             upsert_detection(session, draft, scope=DetectionScope.ITEM, item_id=item.id)
+        vip_domains: dict[uuid.UUID, frozenset[str]] = {}
+        domain_rows = session.execute(
+            select(VipDomain).where(VipDomain.vip_id.in_([link.vip_id for link in links]))
+        ).scalars()
+        grouped_domains: dict[uuid.UUID, set[str]] = {link.vip_id: set() for link in links}
+        for row in domain_rows:
+            grouped_domains.setdefault(row.vip_id, set()).add(row.domain)
+        vip_domains = {vip_id: frozenset(domains) for vip_id, domains in grouped_domains.items()}
+        pattern_draft = solicitation_draft(ocr_text, vip_domains, input_variant=InputVariant.OCR_TEXT)
+        if pattern_draft is not None:
+            upsert_detection(session, pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
         aggregate_sha256 = sha256_hex(ocr_text.encode("utf-8"))
         stage2_rows = session.execute(
             select(Detection).where(
