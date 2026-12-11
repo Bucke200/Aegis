@@ -6,13 +6,15 @@ import hashlib
 import json
 import subprocess
 import sys
+import time
 import uuid
+import warnings
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
 from aegis.evidence.manifest import build_manifest, canonical_manifest_bytes
-from aegis.evidence.verify import VerifyCategory, main, verify_export
+from aegis.evidence.verify import MAX_FAILURES, VerifyCategory, _one_line, main, verify_export
 
 INCIDENT_ID = uuid.uuid4()
 SOURCE_URL = "https://example.invalid/post/1"
@@ -131,6 +133,43 @@ def _categories(report) -> set[VerifyCategory]:
     return {failure.category for failure in report.failures}
 
 
+def _local_data_start(payload: bytearray, info: zipfile.ZipInfo) -> int:
+    offset = info.header_offset
+    assert bytes(payload[offset : offset + 4]) == b"PK\x03\x04"
+    filename_len = int.from_bytes(payload[offset + 26 : offset + 28], "little")
+    extra_len = int.from_bytes(payload[offset + 28 : offset + 30], "little")
+    return offset + 30 + filename_len + extra_len
+
+
+def _flip_entry_bytes(zip_path: Path, entry: str) -> None:
+    payload = bytearray(zip_path.read_bytes())
+    with zipfile.ZipFile(zip_path) as archive:
+        info = archive.getinfo(entry)
+    data_start = _local_data_start(payload, info)
+    for index in range(data_start, min(data_start + info.compress_size, data_start + 16)):
+        payload[index] ^= 0xFF
+    zip_path.write_bytes(bytes(payload))
+
+
+def _patch_compression_method(zip_path: Path, entry: str, method: int) -> None:
+    payload = bytearray(zip_path.read_bytes())
+    with zipfile.ZipFile(zip_path) as archive:
+        info = archive.getinfo(entry)
+    payload[info.header_offset + 8 : info.header_offset + 10] = method.to_bytes(2, "little")
+    index = 0
+    while True:
+        index = payload.find(b"PK\x01\x02", index)
+        if index < 0:
+            break
+        filename_len = int.from_bytes(payload[index + 28 : index + 30], "little")
+        filename = bytes(payload[index + 46 : index + 46 + filename_len]).decode()
+        local_offset = int.from_bytes(payload[index + 42 : index + 46], "little")
+        if filename == entry and local_offset == info.header_offset:
+            payload[index + 10 : index + 12] = method.to_bytes(2, "little")
+        index += 4
+    zip_path.write_bytes(bytes(payload))
+
+
 def test_round_trip_passes(tmp_path: Path) -> None:
     path = _valid_zip(tmp_path / "export.zip")
     report = verify_export(path)
@@ -201,3 +240,157 @@ def test_hostile_zip_fails_cleanly(tmp_path: Path) -> None:
     assert main([str(path)]) != 0
     assert not (tmp_path / "evil.txt").exists()
     assert not (tmp_path.parent / "evil.txt").exists()
+
+
+def test_huge_manifest_version_is_invalid_without_looping(tmp_path: Path) -> None:
+    path = tmp_path / "huge-version.zip"
+    metadata = {
+        "incident_id": str(INCIDENT_ID),
+        "manifests": [
+            {
+                "version": 10**9,
+                "manifest_sha256": "0" * 64,
+                "prev_manifest_sha256": None,
+                "entry": "manifests/v1000000000.json",
+            }
+        ],
+        "artifacts": [],
+    }
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("summary.pdf", b"%PDF-fake")
+        archive.writestr("VERIFY.md", "# verify\n")
+        archive.writestr("export.json", json.dumps(metadata))
+    started = time.monotonic()
+    report = verify_export(path)
+    elapsed = time.monotonic() - started
+    assert elapsed < 2
+    assert not report.ok
+    assert VerifyCategory.INVALID in _categories(report)
+    assert any("out of range" in failure.message for failure in report.failures)
+    assert main([str(path)]) == 2
+
+
+def test_manifest_version_gap_is_chain_broken_naming_missing_version(tmp_path: Path) -> None:
+    path = tmp_path / "gap.zip"
+    first = _artifact("screenshot", b"shot-one")
+    manifest_one = build_manifest(
+        incident_id=INCIDENT_ID,
+        version=1,
+        prev_manifest_sha256=None,
+        source_url=SOURCE_URL,
+        captured_at=datetime(2026, 10, 13, 12, 0, 0, tzinfo=UTC),
+        artifacts=[first],
+    )
+    bytes_one = canonical_manifest_bytes(manifest_one)
+    manifest_three = build_manifest(
+        incident_id=INCIDENT_ID,
+        version=3,
+        prev_manifest_sha256=_sha(bytes_one),
+        source_url=SOURCE_URL,
+        captured_at=datetime(2026, 10, 13, 12, 10, 0, tzinfo=UTC),
+        artifacts=[first],
+    )
+    bytes_three = canonical_manifest_bytes(manifest_three)
+    metadata = {
+        "incident_id": str(INCIDENT_ID),
+        "manifests": [
+            {
+                "version": 1,
+                "manifest_sha256": _sha(bytes_one),
+                "prev_manifest_sha256": None,
+                "entry": "manifests/v1.json",
+            },
+            {
+                "version": 3,
+                "manifest_sha256": _sha(bytes_three),
+                "prev_manifest_sha256": _sha(bytes_one),
+                "entry": "manifests/v3.json",
+            },
+        ],
+        "artifacts": [
+            {
+                "kind": "screenshot",
+                "sha256": first["sha256"],
+                "size": first["size"],
+                "entry": _entries("screenshot", str(first["sha256"])),
+            }
+        ],
+    }
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("summary.pdf", b"%PDF-fake")
+        archive.writestr("VERIFY.md", "# verify\n")
+        archive.writestr(_entries("screenshot", str(first["sha256"])), first["_data"])
+        archive.writestr("manifests/v1.json", bytes_one)
+        archive.writestr("manifests/v3.json", bytes_three)
+        archive.writestr("export.json", json.dumps(metadata))
+    report = verify_export(path)
+    assert not report.ok
+    assert _categories(report) == {VerifyCategory.CHAIN_BROKEN}
+    assert any(
+        failure.category is VerifyCategory.CHAIN_BROKEN and failure.location == "manifests/v2.json"
+        for failure in report.failures
+    )
+
+
+def test_failure_cap_truncates_many_failures(tmp_path: Path) -> None:
+    path = tmp_path / "many-failures.zip"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with zipfile.ZipFile(path, "w") as archive:
+            for index in range(300):
+                archive.writestr(f"dup-{index}.txt", b"one")
+                archive.writestr(f"dup-{index}.txt", b"two")
+            archive.writestr("export.json", b"{}")
+    report = verify_export(path)
+    assert not report.ok
+    assert len(report.failures) <= MAX_FAILURES + 1
+    assert "truncated" in report.failures[-1].message
+
+
+def test_corrupt_deflate_entry_is_invalid_not_a_crash(tmp_path: Path) -> None:
+    source = _valid_zip(tmp_path / "stored.zip")
+    path = tmp_path / "corrupt.zip"
+    with (
+        zipfile.ZipFile(source) as source_archive,
+        zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive,
+    ):
+        for name in source_archive.namelist():
+            archive.writestr(name, source_archive.read(name))
+    assert verify_export(path).ok
+    _flip_entry_bytes(path, "manifests/v1.json")
+    report = verify_export(path)
+    assert not report.ok
+    assert VerifyCategory.INVALID in _categories(report)
+    assert any(failure.location == "manifests/v1.json" for failure in report.failures)
+    assert main([str(path)]) == 2
+
+
+def test_unsupported_compression_entry_is_invalid_not_a_crash(tmp_path: Path) -> None:
+    path = _valid_zip(tmp_path / "method99.zip")
+    _patch_compression_method(path, "manifests/v1.json", 99)
+    report = verify_export(path)
+    assert not report.ok
+    assert VerifyCategory.INVALID in _categories(report)
+    assert any(
+        failure.category is VerifyCategory.INVALID and failure.location == "manifests/v1.json"
+        for failure in report.failures
+    )
+    assert main([str(path)]) == 2
+
+
+def test_control_characters_in_entry_names_never_reach_output(tmp_path: Path, capsys) -> None:
+    path = tmp_path / "esc.zip"
+    name = "evil\x1b[31mname.txt"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(name, b"one")
+            archive.writestr(name, b"two")
+            archive.writestr("export.json", b"{}")
+    report = verify_export(path)
+    assert "\x1b" not in report.render()
+    assert main([str(path)]) != 0
+    output = capsys.readouterr().out
+    assert "\x1b" not in output
+    assert "evil" in output
+    assert _one_line("a\x1b\x00\x7f\x85b\r\n\t c") == "a b c"

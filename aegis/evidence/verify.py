@@ -4,6 +4,11 @@ The verifier never extracts entries to filesystem paths taken from the ZIP:
 entries are only looked up by the names the export format defines and hashed
 as streams, with per-entry and total size caps, so a hostile archive fails
 cleanly instead of exhausting memory or escaping the target directory.
+Manifest versions above ``MAX_ENTRIES`` are rejected as out of range without
+allocating per-version state, gap checks walk the sorted present versions
+only, and collected failures are capped at ``MAX_FAILURES`` plus one
+truncated marker, so an attacker-controlled version number or entry count
+cannot turn verification into unbounded work or output.
 """
 
 from __future__ import annotations
@@ -23,7 +28,9 @@ MAX_ENTRY_BYTES = 256 * 1024 * 1024
 MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_TEXT_ENTRY_BYTES = 16 * 1024 * 1024
 MAX_ENTRIES = 10_000
+MAX_FAILURES = 100
 _CHUNK_BYTES = 64 * 1024
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _KIND_RE = re.compile(r"\A[a-z][a-z0-9_]*\Z")
 _MANIFEST_RE = re.compile(r"\Amanifests/v([0-9]+)\.json\Z")
@@ -53,27 +60,38 @@ class VerifyReport:
     failures: list[VerifyFailure] = field(default_factory=list)
     manifest_count: int = 0
     artifact_count: int = 0
+    failures_truncated_logged: bool = False
 
     @property
     def ok(self) -> bool:
         return not self.failures
 
     def add(self, category: VerifyCategory, location: str, message: str) -> None:
+        if self.failures_truncated_logged:
+            return
+        if len(self.failures) >= MAX_FAILURES:
+            self.failures.append(
+                VerifyFailure(
+                    category=VerifyCategory.INVALID,
+                    location="<zip>",
+                    message=f"failure list truncated after {MAX_FAILURES} failures; further failures suppressed",
+                )
+            )
+            self.failures_truncated_logged = True
+            return
         self.failures.append(VerifyFailure(category=category, location=location, message=message))
 
     def render(self) -> str:
         if self.ok:
-            return (
-                f"OK: {self.zip_path} verified ({self.manifest_count} manifest(s), {self.artifact_count} artifact(s))"
-            )
-        lines = [f"FAIL: {self.zip_path}"]
+            return f"OK: {_one_line(self.zip_path)} verified ({self.manifest_count} manifest(s), {self.artifact_count} artifact(s))"
+        lines = [f"FAIL: {_one_line(self.zip_path)}"]
         lines.extend(f"  {failure.line()}" for failure in self.failures)
         return "\n".join(lines)
 
 
 def _one_line(value: object) -> str:
-    text = str(value).replace("\r", " ").replace("\n", " ")
-    return text[:300]
+    text = _CONTROL_CHARS_RE.sub(" ", str(value))
+    return " ".join(text.split())[:300]
 
 
 def _is_sha256(value: object) -> bool:
@@ -96,7 +114,7 @@ def verify_export(zip_path: str | Path) -> VerifyReport:
         return report
     try:
         archive = zipfile.ZipFile(path)
-    except (OSError, zipfile.BadZipFile) as exc:
+    except Exception as exc:
         report.add(VerifyCategory.INVALID, str(path), f"not a readable ZIP archive: {exc}")
         return report
 
@@ -151,11 +169,8 @@ def verify_export(zip_path: str | Path) -> VerifyReport:
                             )
                             return None
                         chunks.append(chunk)
-            except RuntimeError as exc:
+            except Exception as exc:
                 report.add(VerifyCategory.INVALID, name, f"entry cannot be read: {exc}")
-                return None
-            except (zipfile.BadZipFile, EOFError, OSError) as exc:
-                report.add(VerifyCategory.TAMPERED, name, f"entry failed its integrity check: {exc}")
                 return None
             return b"".join(chunks)
 
@@ -203,11 +218,8 @@ def verify_export(zip_path: str | Path) -> VerifyReport:
                             )
                             return None
                         digest.update(chunk)
-            except RuntimeError as exc:
+            except Exception as exc:
                 report.add(VerifyCategory.INVALID, name, f"entry cannot be read: {exc}")
-                return None
-            except (zipfile.BadZipFile, EOFError, OSError) as exc:
-                report.add(VerifyCategory.TAMPERED, name, f"entry failed its integrity check: {exc}")
                 return None
             return digest.hexdigest(), total
 
@@ -216,7 +228,7 @@ def verify_export(zip_path: str | Path) -> VerifyReport:
             return report
         try:
             export_data = json.loads(export_bytes)
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, ValueError):
             report.add(VerifyCategory.INVALID, "export.json", "export.json is not valid JSON")
             return report
         if not isinstance(export_data, dict):
@@ -251,13 +263,34 @@ def verify_export(zip_path: str | Path) -> VerifyReport:
             records[version] = raw
         if not records:
             return report
-        for expected_version in range(1, max(records) + 1):
-            if expected_version not in records:
+        sorted_versions = sorted(records)
+        max_version = sorted_versions[-1]
+        if max_version > MAX_ENTRIES:
+            report.add(
+                VerifyCategory.INVALID,
+                "export.json",
+                f"manifest version out of range: version {max_version} exceeds the maximum of {MAX_ENTRIES}",
+            )
+            return report
+
+        def add_missing_versions(start: int, stop: int) -> bool:
+            for missing_version in range(start, stop):
                 report.add(
                     VerifyCategory.CHAIN_BROKEN,
-                    f"manifests/v{expected_version}.json",
+                    f"manifests/v{missing_version}.json",
                     "manifest version is missing from the recorded chain",
                 )
+                if report.failures_truncated_logged:
+                    return True
+            return False
+
+        truncated = sorted_versions[0] != 1 and add_missing_versions(1, sorted_versions[0])
+        if not truncated:
+            for previous_version, current_version in zip(sorted_versions, sorted_versions[1:], strict=False):
+                if current_version != previous_version + 1 and add_missing_versions(
+                    previous_version + 1, current_version
+                ):
+                    break
 
         manifest_hashes: dict[int, str] = {}
         parsed_manifests: dict[int, dict[str, Any]] = {}
@@ -288,7 +321,7 @@ def verify_export(zip_path: str | Path) -> VerifyReport:
                 )
             try:
                 parsed = json.loads(data)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, ValueError):
                 report.add(VerifyCategory.INVALID, entry, "manifest is not valid JSON")
                 continue
             if not isinstance(parsed, dict):
@@ -339,7 +372,14 @@ def verify_export(zip_path: str | Path) -> VerifyReport:
 
         for name in sorted(name_set):
             match = _MANIFEST_RE.match(name)
-            if match is not None and int(match.group(1)) not in records:
+            if match is None:
+                continue
+            try:
+                entry_version = int(match.group(1))
+            except ValueError:
+                report.add(VerifyCategory.INVALID, name, "manifest entry name has an invalid version")
+                continue
+            if entry_version not in records:
                 report.add(
                     VerifyCategory.TAMPERED,
                     name,
