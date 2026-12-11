@@ -1434,7 +1434,7 @@ async def test_all_queries_500_raises_generic_and_records_health_failure() -> No
     assert context.load_cursor("second query")["last_run_at"] == FIXED_NOW.isoformat()
 
 
-async def test_zero_queries_raises_outside_breaker_and_makes_no_http_calls() -> None:
+async def test_zero_queries_is_healthy_idle_and_resets_failures() -> None:
     store: dict[tuple[str, str], Any] = {}
     clock = FakeClock()
     factory_calls: list[Settings] = []
@@ -1445,15 +1445,46 @@ async def test_zero_queries_raises_outside_breaker_and_makes_no_http_calls() -> 
 
     collector = _collector(store, clock, client_factory=factory)
     context = _context(store, producer=FakeProducer(), clock=clock, targets=[])
+    context.health.record_failure(RuntimeError("previous boom"))
+    assert store[("source_health", "github")].consecutive_failures == 1
 
-    with respx.mock(assert_all_called=False), pytest.raises(RuntimeError, match="no github queries configured"):
-        await collector.run_once(context)
+    with respx.mock(assert_all_called=False):
+        assert await collector.run_once(context) == 0
 
     assert factory_calls == []
     row = store[("source_health", "github")]
-    assert row.consecutive_failures == 1
-    assert row.last_error is not None
-    assert "no github queries configured" in row.last_error
+    assert row.status is SourceHealthStatus.HEALTHY
+    assert row.consecutive_failures == 0
+    assert row.last_error is None
+    assert context.breaker("github").current_state == "closed"
+
+
+async def test_zero_queries_without_token_is_healthy_idle() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    clock = FakeClock()
+    factory_calls: list[Settings] = []
+
+    def factory(settings: Settings) -> httpx.AsyncClient:
+        factory_calls.append(settings)
+        return httpx.AsyncClient(base_url="https://api.github.com")
+
+    collector = _collector(store, clock, client_factory=factory)
+    context = _context(
+        store,
+        producer=FakeProducer(),
+        settings=_settings(github_token=None),
+        clock=clock,
+        targets=[],
+    )
+
+    with respx.mock(assert_all_called=False):
+        assert await collector.run_once(context) == 0
+
+    assert factory_calls == []
+    row = store[("source_health", "github")]
+    assert row.status is SourceHealthStatus.HEALTHY
+    assert row.consecutive_failures == 0
+    assert row.last_error is None
     assert context.breaker("github").current_state == "closed"
 
 

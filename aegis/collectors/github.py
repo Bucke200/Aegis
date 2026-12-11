@@ -384,10 +384,12 @@ class GithubCollector(Collector):
         """Poll every derived and extra query once, returning items published.
 
         Zero derived queries (no active VIPs, usable aliases, domains, or
-        extra targets) raises ``RuntimeError`` by design: the failure
-        stays visible in source health as degraded rather than passing
-        as a healthy idle poll (owner confirmation of this fail-visible
-        choice is still pending). Per-query generic failures are logged
+        extra targets) is a healthy idle no-work poll (owner decision
+        2026-12-11): it returns 0 without constructing a client or
+        calling any dependency, so ``run_once`` records success. The
+        zero-query return runs before the credential check, so an idle
+        deployment needs no token; the token gate applies only when
+        there is work to do. Per-query generic failures are logged
         (``github_query_failed``) and breaker-counted at the moment they
         fail; a single partial generic failure while other queries
         succeed still returns normally and stays healthy by design,
@@ -397,10 +399,11 @@ class GithubCollector(Collector):
         ``CircuitBreakerError`` and the poll surfaces as degraded.
         """
 
-        self.require_configured(context.settings)
         queries = build_queries(self._load_vip_inputs(), context.targets)
         if not queries:
-            raise RuntimeError("no github queries configured")
+            self.log.info("github_no_queries")
+            return 0
+        self.require_configured(context.settings)
         published = 0
         attempted = 0
         succeeded = 0
