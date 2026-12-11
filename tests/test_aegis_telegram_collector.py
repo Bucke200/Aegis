@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import socket
+import sys
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
@@ -806,6 +807,42 @@ async def test_runner_skips_telegram_poll_without_targets() -> None:
     assert client.get_entity_calls == []
 
 
+async def test_runner_skips_registered_telegram_without_targets_or_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    stdlib_structlog: None,
+) -> None:
+    store: dict[tuple[str, str], Any] = {}
+    for variable in ("AEGIS_TELEGRAM_API_ID", "AEGIS_TELEGRAM_API_HASH", "AEGIS_TELEGRAM_SESSION"):
+        monkeypatch.delenv(variable, raising=False)
+    factory_calls: list[Settings] = []
+
+    def counting_factory(settings: Settings) -> FakeClient:
+        factory_calls.append(settings)
+        return FakeClient({})
+
+    monkeypatch.setattr("aegis.collectors.telegram._default_client_factory", counting_factory)
+    collector = get_collector("telegram")
+    assert isinstance(collector, TelegramCollector)
+    poll_calls = 0
+
+    async def counting_poll(ctx: CollectorContext) -> int:
+        nonlocal poll_calls
+        poll_calls += 1
+        return 0
+
+    collector.poll = counting_poll  # type: ignore[method-assign]
+    context = _context(store, producer=FakeProducer(), settings=Settings(_env_file=None))
+
+    assert await run_collector(collector, context, interval_seconds=0, max_polls=2) == 0
+    assert poll_calls == 0
+    assert factory_calls == []
+    assert ("source_health", "telegram") not in store
+    assert store == {}
+    warnings = [record for record in caplog.records if "collector_no_enabled_targets" in record.getMessage()]
+    assert len(warnings) == 1
+
+
 @dataclass
 class FakeLoginSession:
     def save(self) -> str:
@@ -876,6 +913,24 @@ def test_telegram_login_missing_credentials_is_clean(
     assert "Traceback" not in captured.err
     assert "FAKE-SESSION-STRING-FOR-TEST" not in captured.out
     assert factory.calls == []
+
+
+def test_telegram_login_missing_telethon_is_clean(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AEGIS_TELEGRAM_API_ID", "12345")
+    monkeypatch.setenv("AEGIS_TELEGRAM_API_HASH", "test-hash")
+    monkeypatch.setitem(sys.modules, "telethon", None)
+    get_settings.cache_clear()
+    try:
+        assert admin_main(["telegram-login"]) == 2
+    finally:
+        get_settings.cache_clear()
+    captured = capsys.readouterr()
+    assert "telethon is not available in this image" in captured.err
+    assert "Traceback" not in captured.err
+    assert "AEGIS_TELEGRAM_SESSION=" not in captured.out
 
 
 def _cleanup_sources(pg_engine: Any, sources: list[Source]) -> None:

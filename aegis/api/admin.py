@@ -46,14 +46,22 @@ class TelegramLoginClient(Protocol):
 
 TelegramLoginClientFactory = Callable[[Settings], TelegramLoginClient]
 
+_TELETHON_NOT_AVAILABLE = (
+    "telethon is not available in this image; run telegram-login from the "
+    "analysis/collector image (uv sync --group collectors)"
+)
+
 
 def _default_telegram_login_client_factory(settings: Settings) -> TelegramLoginClient:
     if settings.telegram_api_id is None or settings.telegram_api_hash is None:
         raise LookupError("telegram_api_id and telegram_api_hash must be configured to run telegram-login")
     if not settings.telegram_api_hash.get_secret_value():
         raise LookupError("telegram_api_id and telegram_api_hash must be configured to run telegram-login")
-    from telethon import TelegramClient
-    from telethon.sessions import StringSession
+    try:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+    except ImportError as error:
+        raise LookupError(_TELETHON_NOT_AVAILABLE) from error
 
     client = TelegramClient(
         StringSession(),
@@ -225,6 +233,9 @@ def main(
         return _run(args, telegram_client_factory=telegram_client_factory)
     except LookupError as error:
         print(f"error: {error}", file=sys.stderr)
+        return 2
+    except ImportError:
+        print(f"error: {_TELETHON_NOT_AVAILABLE}", file=sys.stderr)
         return 2
     except IntegrityError:
         print("error: operation conflicts with existing data (duplicate target or user)", file=sys.stderr)
