@@ -293,10 +293,11 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Proven by `tests/test_aegis_media_matching.py` and the fork-to-incident test in `tests/test_aegis_media_fork.py` (WP-21)
   - _Requirements: 1.3, 7.1, 7.2_
 
-- [ ] 14.3 Implement OCR and video keyframes
+- [x] 14.3 Implement OCR and video keyframes
   - Run PaddleOCR (English and Devanagari) into `items.ocr_text` and re-run text detection on it, writing detections with `input_variant = ocr_text`
   - Extract ffmpeg scene-change keyframes (capped per video) and analyze them as images
   - Publish `media.analyzed` when an item's media jobs finish so the analysis worker re-scores it (the trigger wired in 8.1)
+  - Proven by `tests/test_aegis_media_ocr.py`, `tests/test_aegis_analysis_ocr.py`, `tests/test_aegis_ocr.py`, and `tests/test_aegis_keyframes.py`, plus the [STACK] video test in `tests/test_aegis_media_integration.py` (WP-22)
   - _Requirements: 7.3, 7.4_
 
 - [ ] 14.4 Integrate reverse image search
