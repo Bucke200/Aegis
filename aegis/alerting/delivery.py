@@ -5,6 +5,11 @@ explicit ``updated_at`` claim timestamp and commits, releasing the row locks
 before any provider call. Sending happens outside a transaction, and each
 delivery is then marked sent or failed in its own transaction.
 
+Every claim stamps its rows with one claim token. The lease refresh and the
+sent and failed updates are conditional on that token, so a delivery that
+another instance has taken over is never sent twice: the refresh reports the
+lost claim and the send is skipped.
+
 A ``sending`` row whose ``updated_at`` is older than the 120 second lease is
 treated as due again, so a worker that dies mid-send does not strand its
 deliveries. The lease comfortably exceeds the maximum channel timeout (30
@@ -65,12 +70,17 @@ def claim_due_deliveries(
     now: datetime,
     limit: int = BATCH_SIZE,
     max_attempts: int | None = None,
-) -> list[AlertDelivery]:
+) -> tuple[uuid.UUID, list[AlertDelivery]]:
     """Lock due deliveries for this transaction, skipping locked rows.
 
     Due means pending with no future ``next_attempt_at``, or ``sending``
     past its lease. Claimed rows are marked ``sending`` with ``updated_at``
     set to ``now`` so a later claimer can reclaim them after the lease.
+
+    The claim stamps every row with one token, returned with the rows. Only
+    the holder of the token may refresh the lease of a row or record the
+    outcome of its send; a reclaim overwrites the token of the previous
+    owner.
 
     Reclaiming a stale ``sending`` row counts as an attempt: the attempt
     counter is incremented, and a row whose attempts reach ``max_attempts``
@@ -79,6 +89,7 @@ def claim_due_deliveries(
     """
 
     budget = max_attempts if max_attempts is not None else get_settings().alert_delivery_max_attempts
+    token = uuid.uuid4()
     cutoff = now - timedelta(seconds=LEASE_SECONDS)
     due_pending = and_(
         AlertDelivery.status == AlertDeliveryStatus.PENDING,
@@ -102,18 +113,21 @@ def claim_due_deliveries(
         if delivery.status is AlertDeliveryStatus.SENDING:
             delivery.attempts += 1
             delivery.updated_at = now
+            delivery.claim_token = token
             if delivery.attempts >= budget:
                 delivery.status = AlertDeliveryStatus.FAILED
                 delivery.next_attempt_at = None
                 delivery.last_error = STALE_SEND_ERROR
+                delivery.claim_token = None
                 continue
         else:
             delivery.status = AlertDeliveryStatus.SENDING
             delivery.updated_at = now
+            delivery.claim_token = token
         claimed.append(delivery)
     if changed:
         session.flush()
-    return claimed
+    return token, claimed
 
 
 def claim_due_batch(
@@ -122,15 +136,15 @@ def claim_due_batch(
     now: datetime,
     limit: int = BATCH_SIZE,
     max_attempts: int | None = None,
-) -> list[uuid.UUID]:
-    """Claim a batch in its own short transaction and return the delivery ids."""
+) -> tuple[uuid.UUID, list[uuid.UUID]]:
+    """Claim a batch in its own short transaction; return the token and the ids."""
 
     session = session_factory()
     try:
-        claimed = claim_due_deliveries(session, now=now, limit=limit, max_attempts=max_attempts)
+        token, claimed = claim_due_deliveries(session, now=now, limit=limit, max_attempts=max_attempts)
         delivery_ids = [delivery.id for delivery in claimed]
         session.commit()
-        return delivery_ids
+        return token, delivery_ids
     except Exception:
         session.rollback()
         raise
@@ -138,11 +152,18 @@ def claim_due_batch(
         session.close()
 
 
-def refresh_lease(session_factory: SessionFactory, delivery_id: uuid.UUID, *, now: datetime) -> bool:
-    """Extend the send lease of one claimed delivery in a short transaction.
+def refresh_lease(
+    session_factory: SessionFactory,
+    delivery_id: uuid.UUID,
+    *,
+    token: uuid.UUID,
+    now: datetime,
+) -> bool:
+    """Extend the send lease of a delivery this claim still owns.
 
-    Returns whether the delivery is still claimed by this worker; a row that
-    another worker has taken over is not sent.
+    The update is conditional on the claim token, so a delivery another
+    instance has taken over is neither refreshed nor sent. Returns whether
+    the claim still owns the delivery.
     """
 
     session = session_factory()
@@ -153,11 +174,12 @@ def refresh_lease(session_factory: SessionFactory, delivery_id: uuid.UUID, *, no
                 update(AlertDelivery)
                 .where(AlertDelivery.id == delivery_id)
                 .where(AlertDelivery.status == AlertDeliveryStatus.SENDING)
+                .where(AlertDelivery.claim_token == token)
                 .values(updated_at=now)
             ),
         )
         session.commit()
-        return result.rowcount > 0
+        return result.rowcount == 1
     except Exception:
         session.rollback()
         raise
@@ -214,53 +236,83 @@ def rendered_for(session: Session, delivery: AlertDelivery, *, dashboard_base_ur
 
 def apply_failure(
     session: Session,
-    delivery: AlertDelivery,
+    delivery_id: uuid.UUID,
+    token: uuid.UUID,
     error: str,
     *,
     now: datetime,
     max_attempts: int,
-) -> None:
-    """Record one failed attempt with backoff, or a terminal failure."""
+) -> tuple[int, AlertDeliveryStatus] | None:
+    """Record one failed attempt with backoff, or a terminal failure.
 
-    delivery.attempts += 1
-    delivery.updated_at = now
-    delivery.last_error = error[:MAX_ERROR_LENGTH]
-    if delivery.attempts >= max_attempts:
-        delivery.status = AlertDeliveryStatus.FAILED
-        delivery.next_attempt_at = None
+    Returns None when the delivery is gone or another instance owns it now,
+    so the recorded status, attempts and backoff are left untouched.
+    """
+
+    row = session.execute(
+        select(AlertDelivery).where(AlertDelivery.id == delivery_id).with_for_update()
+    ).scalar_one_or_none()
+    if row is None or row.claim_token != token:
+        return None
+    row.attempts += 1
+    row.updated_at = now
+    row.last_error = error[:MAX_ERROR_LENGTH]
+    if row.attempts >= max_attempts:
+        row.status = AlertDeliveryStatus.FAILED
+        row.next_attempt_at = None
     else:
-        delivery.status = AlertDeliveryStatus.PENDING
-        index = min(delivery.attempts - 1, len(BACKOFF_SECONDS) - 1)
-        delivery.next_attempt_at = now + timedelta(seconds=BACKOFF_SECONDS[index])
+        row.status = AlertDeliveryStatus.PENDING
+        index = min(row.attempts - 1, len(BACKOFF_SECONDS) - 1)
+        row.next_attempt_at = now + timedelta(seconds=BACKOFF_SECONDS[index])
+    row.claim_token = None
     session.flush()
+    return row.attempts, row.status
 
 
 def mark_sent(
     session: Session,
-    delivery: AlertDelivery,
+    delivery_id: uuid.UUID,
+    token: uuid.UUID,
     reference: Mapping[str, Any],
     *,
     now: datetime,
-) -> None:
-    """Record a successful provider send on a claimed delivery."""
+) -> bool:
+    """Record a successful provider send when this claim still owns the delivery.
 
-    delivery.status = AlertDeliveryStatus.SENT
-    delivery.external_ref = dict(reference)
-    delivery.sent_at = now
-    delivery.updated_at = now
-    delivery.last_error = None
-    delivery.next_attempt_at = None
+    Returns False when another instance owns the delivery now, so the
+    recorded status, attempts and backoff are left untouched.
+    """
+
+    result = cast(
+        CursorResult[Any],
+        session.execute(
+            update(AlertDelivery)
+            .where(AlertDelivery.id == delivery_id)
+            .where(AlertDelivery.claim_token == token)
+            .values(
+                status=AlertDeliveryStatus.SENT,
+                external_ref=dict(reference),
+                sent_at=now,
+                updated_at=now,
+                last_error=None,
+                next_attempt_at=None,
+                claim_token=None,
+            )
+        ),
+    )
     session.flush()
+    return result.rowcount == 1
 
 
 async def process_delivery(
     session: Session,
     delivery: AlertDelivery,
     *,
+    token: uuid.UUID,
     channels: Mapping[AlertChannel, Channel],
     now: datetime,
     dashboard_base_url: str,
-) -> None:
+) -> bool:
     """Send one claimed delivery and mark it sent in the caller's transaction."""
 
     channel = channels.get(delivery.channel)
@@ -275,7 +327,7 @@ async def process_delivery(
         )
     else:
         reference = await channel.send(delivery, rendered)
-    mark_sent(session, delivery, reference, now=now)
+    return mark_sent(session, delivery.id, token, reference, now=now)
 
 
 def _session_factory_from(session_or_factory: Session | SessionFactory) -> SessionFactory:
@@ -316,17 +368,16 @@ def _prepared_delivery(
 def _mark_sent(
     session_factory: SessionFactory,
     delivery_id: uuid.UUID,
+    token: uuid.UUID,
     reference: Mapping[str, Any],
     *,
     now: datetime,
-) -> None:
+) -> bool:
     session = session_factory()
     try:
-        row = session.get(AlertDelivery, delivery_id)
-        if row is None:
-            raise LookupError(f"alert delivery {delivery_id} not found")
-        mark_sent(session, row, reference, now=now)
+        marked = mark_sent(session, delivery_id, token, reference, now=now)
         session.commit()
+        return marked
     except Exception:
         session.rollback()
         raise
@@ -337,6 +388,7 @@ def _mark_sent(
 def _apply_failure(
     session_factory: SessionFactory,
     delivery_id: uuid.UUID,
+    token: uuid.UUID,
     error: str,
     *,
     now: datetime,
@@ -344,11 +396,7 @@ def _apply_failure(
 ) -> tuple[int, AlertDeliveryStatus] | None:
     session = session_factory()
     try:
-        row = session.get(AlertDelivery, delivery_id)
-        if row is None:
-            return None
-        apply_failure(session, row, error, now=now, max_attempts=max_attempts)
-        outcome = (row.attempts, row.status)
+        outcome = apply_failure(session, delivery_id, token, error, now=now, max_attempts=max_attempts)
         session.commit()
         return outcome
     except Exception:
@@ -374,18 +422,19 @@ async def deliver_due(
     session factory; each phase opens fresh sessions from it. ``now`` is the
     claim time of the batch and ``clock`` supplies the completion time of
     each send (the wall clock by default); ``sent_at`` and the failure
-    backoff are computed from that completion time. Return the number of
-    deliveries claimed.
+    backoff are computed from that completion time. A delivery that another
+    instance has taken over is skipped, so one delivery is never sent twice.
+    Return the number of deliveries claimed.
     """
 
     session_factory = _session_factory_from(session_or_factory)
     tick = clock if clock is not None else _utc_now
-    claimed_ids = claim_due_batch(session_factory, now=now, limit=limit, max_attempts=max_attempts)
+    token, claimed_ids = claim_due_batch(session_factory, now=now, limit=limit, max_attempts=max_attempts)
     for delivery_id in claimed_ids:
         transient: AlertDelivery | None = None
         try:
-            if not refresh_lease(session_factory, delivery_id, now=tick()):
-                _log.warning("alert_delivery_lease_lost", delivery_id=str(delivery_id))
+            if not refresh_lease(session_factory, delivery_id, token=token, now=tick()):
+                _log.info("alert_delivery_claim_lost", delivery_id=str(delivery_id))
                 continue
             transient, rendered, previous = _prepared_delivery(
                 session_factory, delivery_id, dashboard_base_url=dashboard_base_url
@@ -406,6 +455,7 @@ async def deliver_due(
                 outcome = _apply_failure(
                     session_factory,
                     delivery_id,
+                    token,
                     f"{type(error).__name__}: {error}",
                     now=tick(),
                     max_attempts=max_attempts,
@@ -417,18 +467,21 @@ async def deliver_due(
                     exc_info=True,
                 )
                 continue
-            if outcome is not None:
-                attempts, status = outcome
-                _log.warning(
-                    "alert_delivery_failed",
-                    delivery_id=str(delivery_id),
-                    channel=transient.channel.value if transient is not None else None,
-                    attempts=attempts,
-                    status=status.value,
-                )
+            if outcome is None:
+                _log.info("alert_delivery_claim_lost", delivery_id=str(delivery_id))
+                continue
+            attempts, status = outcome
+            _log.warning(
+                "alert_delivery_failed",
+                delivery_id=str(delivery_id),
+                channel=transient.channel.value if transient is not None else None,
+                attempts=attempts,
+                status=status.value,
+            )
             continue
         try:
-            _mark_sent(session_factory, delivery_id, reference, now=tick())
+            if not _mark_sent(session_factory, delivery_id, token, reference, now=tick()):
+                _log.info("alert_delivery_claim_lost_after_send", delivery_id=str(delivery_id))
         except Exception:
             _log.warning(
                 "alert_delivery_mark_sent_failed",

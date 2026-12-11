@@ -33,6 +33,10 @@ def upgrade() -> None:
         "alert_deliveries",
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     )
+    op.add_column(
+        "alert_deliveries",
+        sa.Column("claim_token", sa.Uuid(), nullable=True),
+    )
     op.create_index(
         "ix_alert_deliveries_status_next_attempt_at",
         "alert_deliveries",
@@ -71,5 +75,6 @@ def downgrade() -> None:
         "status IN ('pending', 'sent', 'failed', 'acknowledged')",
     )
     op.drop_column("alert_deliveries", "updated_at")
+    op.drop_column("alert_deliveries", "claim_token")
     op.drop_column("alerts", "user_id")
     op.alter_column("alert_deliveries", "alert_id", existing_type=sa.Uuid(), nullable=False)

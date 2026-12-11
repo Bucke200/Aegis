@@ -210,6 +210,7 @@ class AlertDelivery(Base, UUIDPrimaryKeyMixin):
     )
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    claim_token: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     external_ref: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     rendered: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 

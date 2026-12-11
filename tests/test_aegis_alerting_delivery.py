@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -22,7 +23,9 @@ from aegis.alerting.delivery import (
     claim_due_batch,
     claim_due_deliveries,
     deliver_due,
+    mark_sent,
     process_delivery,
+    refresh_lease,
 )
 from aegis.common.models.enums import (
     AlertChannel,
@@ -160,6 +163,46 @@ class SlowChannel:
         return await self.send(delivery, rendered)
 
 
+class GatedChannel:
+    """A channel that advances the clock and blocks successive sends on gates.
+
+    The first ``skip`` sends proceed, and each later send takes the next
+    gate: the gate is entered and the send waits until its release is set.
+    """
+
+    def __init__(
+        self,
+        clock: MutableClock,
+        gates: list[tuple[asyncio.Event, asyncio.Event]],
+        *,
+        skip: int = 0,
+    ) -> None:
+        self.clock = clock
+        self.gates = list(gates)
+        self.skip = skip
+        self.send_calls: list[str] = []
+
+    async def send(self, delivery: AlertDelivery, rendered: Mapping[str, Any]) -> dict[str, Any]:
+        self.send_calls.append(str(delivery.id))
+        self.clock.advance(31)
+        if self.skip > 0:
+            self.skip -= 1
+            return {"message_id": "<fake@example.test>"}
+        if self.gates:
+            entered, release = self.gates.pop(0)
+            entered.set()
+            await release.wait()
+        return {"message_id": "<fake@example.test>"}
+
+    async def send_update(
+        self,
+        delivery: AlertDelivery,
+        rendered: Mapping[str, Any],
+        previous_external_ref: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await self.send(delivery, rendered)
+
+
 def _load(engine: Engine, delivery_id: uuid.UUID) -> AlertDelivery:
     with Session(engine) as session:
         row = session.get(AlertDelivery, delivery_id)
@@ -270,19 +313,20 @@ async def test_two_claimers_never_double_send(pg_engine: Engine) -> None:
         session_a = Session(pg_engine)
         session_b = Session(pg_engine)
         try:
-            claimed_a = claim_due_deliveries(session_a, now=BASE_TIME)
+            token_a, claimed_a = claim_due_deliveries(session_a, now=BASE_TIME)
             assert [claimed.id for claimed in claimed_a] == [delivery_id]
-            claimed_b = claim_due_deliveries(session_b, now=BASE_TIME)
+            token_b, claimed_b = claim_due_deliveries(session_b, now=BASE_TIME)
             assert claimed_b == []
             await process_delivery(
                 session_a,
                 claimed_a[0],
+                token=token_a,
                 channels=channels,
                 now=BASE_TIME,
                 dashboard_base_url="http://localhost:5173",
             )
             session_a.commit()
-            claimed_b_after = claim_due_deliveries(session_b, now=BASE_TIME)
+            _, claimed_b_after = claim_due_deliveries(session_b, now=BASE_TIME)
             assert claimed_b_after == []
             session_b.rollback()
         finally:
@@ -346,7 +390,7 @@ async def test_undue_pending_delivery_is_not_claimed(pg_engine: Engine) -> None:
         with Session(pg_engine) as session:
             claimed = claim_due_deliveries(session, now=BASE_TIME)
             session.rollback()
-        assert claimed == []
+        assert claimed[1] == []
         assert fake.send_calls == []
     finally:
         fixture.cleanup()
@@ -415,11 +459,12 @@ def test_claim_batch_commits_and_releases_locks(pg_engine: Engine) -> None:
             delivery_id = delivery.id
 
         factory = lambda: Session(pg_engine)  # noqa: E731
-        claimed_ids = claim_due_batch(factory, now=BASE_TIME)
+        token, claimed_ids = claim_due_batch(factory, now=BASE_TIME)
         assert claimed_ids == [delivery_id]
         row = _load(pg_engine, delivery_id)
         assert row.status is AlertDeliveryStatus.SENDING
         assert row.updated_at == BASE_TIME
+        assert row.claim_token == token
 
         other = Session(pg_engine)
         try:
@@ -428,7 +473,7 @@ def test_claim_batch_commits_and_releases_locks(pg_engine: Engine) -> None:
             ).scalar_one()
             assert locked.id == delivery_id
             other.rollback()
-            assert claim_due_deliveries(other, now=BASE_TIME) == []
+            assert claim_due_deliveries(other, now=BASE_TIME)[1] == []
             other.rollback()
         finally:
             other.close()
@@ -445,7 +490,14 @@ async def test_mark_sent_crash_redelivers_after_lease(pg_engine: Engine, monkeyp
             session.commit()
             delivery_id = delivery.id
 
-        def failing_mark_sent(session: Session, row: AlertDelivery, reference: object, *, now: datetime) -> None:
+        def failing_mark_sent(
+            session: Session,
+            delivery_id: uuid.UUID,
+            token: uuid.UUID,
+            reference: object,
+            *,
+            now: datetime,
+        ) -> bool:
             raise RuntimeError("mark sent exploded")
 
         fake = FakeChannel()
@@ -513,7 +565,7 @@ async def test_stale_reclaim_fails_after_max_attempts(pg_engine: Engine) -> None
 
         for _ in range(max_attempts):
             with Session(pg_engine) as session:
-                claimed = claim_due_deliveries(session, now=BASE_TIME, max_attempts=max_attempts)
+                _, claimed = claim_due_deliveries(session, now=BASE_TIME, max_attempts=max_attempts)
                 claimed_ids = [row.id for row in claimed]
                 session.commit()
             assert claimed_ids == [delivery_id]
@@ -602,6 +654,107 @@ async def test_lease_refresh_keeps_slow_batch_unreclaimable(pg_engine: Engine) -
         assert await asyncio.wait_for(first, timeout=15) == 5
         assert len(fake.send_calls) == 5
         assert sorted(fake.send_calls) == sorted(str(value) for value in delivery_ids)
+        for delivery_id in delivery_ids:
+            assert _load(pg_engine, delivery_id).status is AlertDeliveryStatus.SENT
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+def test_claim_token_blocks_a_reclaimed_row(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            delivery_ids = [_make_delivery(fixture, session).id for _ in range(3)]
+            session.commit()
+        first_id, second_id, third_id = delivery_ids
+        factory = lambda: Session(pg_engine)  # noqa: E731
+
+        with Session(pg_engine) as session:
+            token_a, claimed = claim_due_deliveries(session, now=BASE_TIME)
+            claimed_ids = [row.id for row in claimed]
+            session.commit()
+        assert sorted(claimed_ids) == sorted(delivery_ids)
+        assert refresh_lease(factory, first_id, token=token_a, now=BASE_TIME + timedelta(seconds=60)) is True
+
+        stale_moment = BASE_TIME + timedelta(seconds=LEASE_SECONDS + 1)
+        with Session(pg_engine) as session:
+            token_b, reclaimed = claim_due_deliveries(session, now=stale_moment)
+            reclaimed_ids = [row.id for row in reclaimed]
+            session.commit()
+        assert token_b != token_a
+        assert sorted(reclaimed_ids) == sorted([second_id, third_id])
+
+        assert refresh_lease(factory, second_id, token=token_a, now=stale_moment) is False
+        with Session(pg_engine) as session:
+            assert (
+                mark_sent(session, second_id, token_a, {"message_id": "<stale@example.test>"}, now=stale_moment)
+                is False
+            )
+            session.commit()
+        row = _load(pg_engine, second_id)
+        assert row.status is AlertDeliveryStatus.SENDING
+        assert row.sent_at is None
+        assert row.external_ref is None
+        assert row.claim_token == token_b
+
+        assert refresh_lease(factory, second_id, token=token_b, now=stale_moment) is True
+    finally:
+        fixture.cleanup()
+
+
+@DB_REQUIRED
+async def test_claim_token_prevents_a_second_send_after_a_reclaim(pg_engine: Engine) -> None:
+    fixture = Fixture(pg_engine)
+    try:
+        with Session(pg_engine) as session:
+            delivery_ids = [_make_delivery(fixture, session).id for _ in range(6)]
+            session.commit()
+
+        clock = MutableClock(BASE_TIME)
+        first_entered = asyncio.Event()
+        first_release = asyncio.Event()
+        second_entered = asyncio.Event()
+        second_release = asyncio.Event()
+        fake = GatedChannel(
+            clock,
+            [(first_entered, first_release), (second_entered, second_release)],
+            skip=4,
+        )
+        factory = lambda: Session(pg_engine)  # noqa: E731
+
+        first = asyncio.create_task(
+            deliver_due(
+                factory,
+                channels={AlertChannel.EMAIL: fake},
+                now=BASE_TIME,
+                max_attempts=6,
+                dashboard_base_url="http://localhost:5173",
+                clock=clock,
+            )
+        )
+        await asyncio.wait_for(first_entered.wait(), timeout=15)
+
+        second = asyncio.create_task(
+            deliver_due(
+                factory,
+                channels={AlertChannel.EMAIL: fake},
+                now=clock(),
+                max_attempts=6,
+                dashboard_base_url="http://localhost:5173",
+                clock=clock,
+            )
+        )
+        await asyncio.wait_for(second_entered.wait(), timeout=15)
+
+        first_release.set()
+        await asyncio.wait_for(first, timeout=15)
+        second_release.set()
+        await asyncio.wait_for(second, timeout=15)
+
+        counts = Counter(fake.send_calls)
+        assert sorted(counts) == sorted(str(value) for value in delivery_ids)
+        assert set(counts.values()) == {1}
         for delivery_id in delivery_ids:
             assert _load(pg_engine, delivery_id).status is AlertDeliveryStatus.SENT
     finally:
