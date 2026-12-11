@@ -96,7 +96,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - _Requirements: 1.1, 1.2, 1.5, 1.6_
 
 - [x] 5.2 Implement reference media upload
-  - Upload reference images and compute pHash/dHash; embeddings are added once 14.2 lands (reuse that module)
+  - Upload reference images — hashes on upload; embeddings computed by media worker for item media and by `aegis-media-backfill` for reference rows (re-run backfill after new reference uploads)
   - Done when: uploaded references have stored hashes and are queryable per VIP
   - _Requirements: 1.3_
 
@@ -115,14 +115,14 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Done when: replaying the same dataset twice creates no new items or incidents
   - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5_
 
-- [ ] 6.2 Build VIP mention resolution and the media fork
+- [x] 6.2 Build VIP mention resolution and the media fork
   - Build an Aho-Corasick automaton from aliases; match original, confusables-normalized, and transliterated text (IndicXlit); match handles and hashtags
   - Apply context-keyword disambiguation for ambiguous aliases; record match confidence per the design's match-confidence table; support multiple VIPs per item
   - Fork **every** item that carries media to `media.analyze`, whether or not the item already has a text VIP link, and consume `media.analyzed` in the analysis worker to run text detection on OCR output and re-score the item
   - Tests: Hinglish and Devanagari variants, homoglyph-obfuscated names, common-name collisions; an item with a VIP-referencing image but no VIP text mention reaches the media worker and gains a `match_source = media` VIP link
   - Done when: mention recall and precision on the golden set meet the agreed targets, and the media fork is exercised end-to-end
   - _Requirements: 4.1, 4.2, 4.3, 4.4_
-  - Note: the media fork and the media-side VIP link (14.2 matching) are closed by WP-21.
+  - Media fork end-to-end (WP-21): a VIP-referencing image with no VIP text mention reaches the media worker and gains a `match_source = media` link.
 
 - [ ] 7. Text threat detection cascade
 - [x] 7.1 Implement Stage 1: lexicons and multilingual toxicity
@@ -287,9 +287,10 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Live ClamAV/MinIO proof is `[STACK]`-gated in `tests/test_aegis_media_integration.py` and wired into the nightly slice job; worker logic is proven by the fake-ClamAV tests in `tests/test_aegis_media.py`
   - _Requirements: 7.1, 13.1_
 
-- [ ] 14.2 Implement fingerprinting and matching
+- [x] 14.2 Implement fingerprinting and matching
   - Compute pHash/dHash and OpenCLIP embeddings stored in pgvector (and backfill reference media from 5.2)
   - Match against reference media and prior media; a reference match writes an `item_vips` link (`match_source = media`), not a detection; track first-seen occurrences; emit `repurposed_media` detections showing the earliest occurrence
+  - Proven by `tests/test_aegis_media_matching.py` and the fork-to-incident test in `tests/test_aegis_media_fork.py` (WP-21)
   - _Requirements: 1.3, 7.1, 7.2_
 
 - [ ] 14.3 Implement OCR and video keyframes

@@ -4,34 +4,45 @@ For every VIP-linked item the worker resolves mentions, runs Stage 1 detection,
 optionally escalates to the Stage 2 LLM (within the shared daily token budget),
 persists every detection, scores the item once per linked VIP, and creates or
 updates its item incident. Stage 1 detections are persisted even when Stage 2
-degrades, so the scorer always has a signal to fall back to.
+degrades, so the scorer always has a signal to fall back to. Every newly
+created item carrying media is forked to ``media.analyze`` (telegram
+``t.me`` permalink media excepted) before the no-VIP-link skip, gated on
+``created`` so engagement re-scores never re-fork;
+the publisher confirms on the channel and ``media.analyze`` is a quorum queue,
+so jobs carry no priority flag. ``media.analyzed`` completions are consumed by
+rebuilding the scoring context from the database and calling the finalizer
+directly with trigger ``media_analyzed`` — no Stage 1/2 re-run (text is
+unchanged until WP-22 OCR) and no re-fork.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 from aio_pika.abc import AbstractChannel, AbstractExchange, AbstractIncomingMessage, AbstractQueue
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aegis.common.config import get_settings
 from aegis.common.db import session_scope
-from aegis.common.events import parse_config_changed
+from aegis.common.events import MediaJob, MediaJobKind, parse_config_changed, parse_media_analyzed
 from aegis.common.llm_budget import BudgetExhaustedError, charge_tokens
 from aegis.common.logging import configure_logging, get_logger
-from aegis.common.messaging import PermanentMessageError, QueueConsumer, broker_channel, decode_message
+from aegis.common.messaging import PermanentMessageError, Producer, QueueConsumer, broker_channel, decode_message
 from aegis.common.models.collected import Account, Item, ItemVip
-from aegis.common.models.enums import DetectionScope
+from aegis.common.models.enums import DetectionScope, MediaType, Source
 from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP
-from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, declare_topology
+from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
 from aegis.detectors.intent import IntentClassifier, OpenAICompatibleClient, run_stage2
 from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
 from aegis.detectors.persistence import upsert_detection
@@ -239,6 +250,63 @@ def finalize_analysis(
     )
 
 
+def _is_telegram_tme_url(source_value: Any, url: str) -> bool:
+    source_str = source_value.value if isinstance(source_value, Source) else str(source_value or "")
+    if source_str.casefold() != Source.TELEGRAM.value:
+        return False
+    hostname = urlparse(url).hostname
+    return hostname is not None and (hostname == "t.me" or hostname.endswith(".t.me"))
+
+
+def media_jobs_from_payload(payload: dict[str, Any]) -> list[MediaJob]:
+    """Build one media job per attachment, gated on a newly created item.
+
+    Engagement re-scores (``created`` false/absent) and the ``media.analyzed``
+    path fork nothing, so a rescore or a media completion can never re-fork.
+    """
+
+    if not payload.get("created"):
+        return []
+    item_id_value = payload.get("item_id")
+    if not item_id_value:
+        raise PermanentMessageError("normalized payload is missing item_id")
+    try:
+        item_id = uuid.UUID(str(item_id_value))
+    except ValueError as error:
+        raise PermanentMessageError(f"normalized payload has invalid item_id: {item_id_value!r}") from error
+    attachments = payload.get("media") or []
+    if not isinstance(attachments, list):
+        raise PermanentMessageError("normalized payload media must be a list")
+    jobs: list[MediaJob] = []
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            raise PermanentMessageError("normalized payload media entries must be objects")
+        url = attachment.get("url")
+        raw_type = attachment.get("type", attachment.get("media_type"))
+        if not isinstance(url, str) or not url or raw_type is None:
+            raise PermanentMessageError("normalized payload media entries require url and type")
+        try:
+            media_type = raw_type if isinstance(raw_type, MediaType) else MediaType(str(raw_type))
+        except ValueError as error:
+            raise PermanentMessageError(f"normalized payload media has invalid type: {raw_type!r}") from error
+        platform_media_id = attachment.get("platform_media_id")
+        if _is_telegram_tme_url(payload.get("source"), url):
+            continue
+        jobs.append(
+            MediaJob(
+                kind=MediaJobKind.ITEM_MEDIA,
+                item_id=item_id,
+                url=url,
+                media_type=media_type,
+                platform_media_id=str(platform_media_id) if platform_media_id is not None else None,
+            )
+        )
+    return jobs
+
+
+PublishMediaJob = Callable[[MediaJob], Awaitable[None]]
+
+
 class AnalysisWorker:
     """Orchestrates prepare -> (Stage 2) -> finalize across short transactions."""
 
@@ -249,13 +317,23 @@ class AnalysisWorker:
         classifier: IntentClassifier | None = None,
         trigger: str = "engagement_reach",
         vip_config_cache: VipConfigCache | None = None,
+        publish_media_job: PublishMediaJob | None = None,
     ) -> None:
         self.toxicity_scorer = toxicity_scorer
         self.classifier = classifier
         self.trigger = trigger
         self.vip_config_cache = vip_config_cache if vip_config_cache is not None else VipConfigCache()
+        self.publish_media_job = publish_media_job
+
+    async def _fork_media(self, payload: dict[str, Any]) -> None:
+        if self.publish_media_job is None:
+            return
+        jobs = media_jobs_from_payload(payload)
+        for job in jobs:
+            await self.publish_media_job(job)
 
     async def handle(self, payload: dict[str, Any]) -> AnalysisOutcome:
+        await self._fork_media(payload)
         context = await asyncio.to_thread(self._prepare, payload)
         if context is None:
             return AnalysisOutcome(
@@ -291,6 +369,32 @@ class AnalysisWorker:
             degraded,
             trigger,
         )
+
+    async def handle_media_analyzed(self, payload: dict[str, Any]) -> AnalysisOutcome:
+        """Re-score from the database after media analysis; never re-forks or re-runs stages."""
+
+        try:
+            event = parse_media_analyzed(payload)
+        except (ValidationError, ValueError) as error:
+            raise PermanentMessageError(f"invalid media analyzed payload: {error}") from error
+        return await asyncio.to_thread(self._finalize_media_analyzed, event.item_id)
+
+    def _finalize_media_analyzed(self, item_id: uuid.UUID) -> AnalysisOutcome:
+        with session_scope() as session:
+            item = _load_item(session, item_id)
+            links = _vip_links(session, item.id)
+            account = session.get(Account, item.account_id) if item.account_id else None
+            context = AnalysisContext(
+                item_id=item.id,
+                text=item.text or "",
+                vip_names=[link.name or str(link.vip_id) for link in links],
+                links=links,
+                followers=account.followers if account and account.followers else 0,
+                engagement_total=_engagement_total(item.engagement),
+                rescore=True,
+                stage1_passes=False,
+            )
+            return finalize_analysis(session, context, trigger="media_analyzed")
 
     def _prepare(self, payload: dict[str, Any]) -> AnalysisContext | None:
         resolver = self.vip_config_cache.get_resolver()
@@ -404,7 +508,7 @@ def build_classifier() -> IntentClassifier | None:
 
 
 async def run_worker() -> None:
-    """Consume ``items.normalized`` until stopped."""
+    """Consume ``items.normalized`` and ``media.analyzed`` until stopped."""
 
     configure_logging()
     log = get_logger("analysis-worker")
@@ -427,12 +531,33 @@ async def run_worker() -> None:
                 degraded=outcome.degraded,
             )
 
+    async def handle_media_analyzed(payload: dict[str, Any]) -> None:
+        outcome = await worker.handle_media_analyzed(payload)
+        log.info(
+            "media_item_rescored",
+            item_id=str(outcome.item_id),
+            incident_id=str(outcome.incident_id) if outcome.incident_id else None,
+            severity=outcome.severity,
+            degraded=outcome.degraded,
+        )
+
     async with broker_channel() as channel:
         topology = await declare_topology(channel)
+        producer = Producer(channel)
+
+        async def publish_media_job(job: MediaJob) -> None:
+            await producer.publish_raw(
+                MEDIA_ANALYZE,
+                json.dumps(job.model_dump(mode="json", by_alias=True)).encode(),
+            )
+
+        worker.publish_media_job = publish_media_job
         await start_config_invalidation_consumer(channel, topology.config, worker.vip_config_cache)
         consumer = QueueConsumer(channel, ITEMS_NORMALIZED, handle)
+        media_analyzed_consumer = QueueConsumer(channel, MEDIA_ANALYZED, handle_media_analyzed)
         recompute_consumer = QueueConsumer(channel, CONFIG_RECOMPUTE, handle_config_recompute)
         await consumer.start()
+        await media_analyzed_consumer.start()
         await recompute_consumer.start()
         log.info("analysis_worker_started")
         await asyncio.Event().wait()

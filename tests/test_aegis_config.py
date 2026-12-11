@@ -67,6 +67,12 @@ def test_get_settings_is_cached() -> None:
     get_settings.cache_clear()
 
 
+def test_repurposed_min_gap_hours_default_and_override(monkeypatch) -> None:
+    assert Settings(_env_file=None).repurposed_min_gap_hours == 72
+    monkeypatch.setenv("AEGIS_REPURPOSED_MIN_GAP_HOURS", "24")
+    assert Settings(_env_file=None).repurposed_min_gap_hours == 24
+
+
 def test_alert_delivery_defaults_load() -> None:
     settings = Settings(_env_file=None)
     assert settings.smtp_starttls is False

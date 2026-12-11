@@ -11,7 +11,9 @@ from aegis.common.events import (
     CaptureTrigger,
     IncidentChange,
     IncidentEvent,
+    MediaAnalyzedEvent,
     parse_incident_event,
+    parse_media_analyzed,
 )
 from aegis.common.models.enums import IncidentStatus, IncidentSubject, Severity
 
@@ -176,3 +178,47 @@ def test_capture_request_payload_is_versioned_and_identified() -> None:
 def test_capture_request_requires_an_incident_and_trigger() -> None:
     with pytest.raises(ValueError, match="trigger"):
         CaptureRequest.model_validate({"schema": 1, "incident_id": str(uuid.uuid4()), "subject_type": "item"})
+
+
+def test_media_analyzed_wp22_style_payload_with_ocr_text_parses_today() -> None:
+    vip_id = uuid.uuid4()
+    earliest_item_id = uuid.uuid4()
+    item_id = uuid.uuid4()
+    payload = {
+        "schema": 1,
+        "item_id": str(item_id),
+        "vip_links": [
+            {"vip_id": str(vip_id), "match_confidence": 0.8, "match_source": "media", "matched_value": "reference/x"}
+        ],
+        "repurposed": [
+            {
+                "score": 0.6,
+                "vip_id": None,
+                "earliest_item_id": str(earliest_item_id),
+                "earliest_first_seen_at": "2026-01-01T00:00:00+00:00",
+                "earliest_source": "replay",
+                "phash_distance": 0,
+                "cosine": None,
+            }
+        ],
+        "ocr_text": "text read from the image by a future OCR stage",
+    }
+
+    event = parse_media_analyzed(payload)
+
+    assert event.schema_version == 1
+    assert event.item_id == item_id
+    assert event.vip_links[0].vip_id == vip_id
+    assert event.vip_links[0].match_confidence == 0.8
+    assert event.repurposed[0].earliest_item_id == earliest_item_id
+    assert event.ocr_text == "text read from the image by a future OCR stage"
+    assert MediaAnalyzedEvent.model_validate(event.model_dump(mode="json", by_alias=True)) == event
+
+
+def test_media_analyzed_defaults_and_rejects_schema_2() -> None:
+    event = parse_media_analyzed({"schema": 1, "item_id": str(uuid.uuid4())})
+    assert event.vip_links == []
+    assert event.repurposed == []
+    assert event.ocr_text is None
+    with pytest.raises(ValueError, match="unsupported media analyzed schema"):
+        parse_media_analyzed({"schema": 2, "item_id": str(uuid.uuid4())})

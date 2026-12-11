@@ -4,16 +4,23 @@ Downloads (or reads pre-stored ``s3://`` objects) fail closed: per-type size
 caps, magic-byte MIME sniffing, and a ClamAV scan must all pass before any
 clean bytes are stored in the media bucket and a ``media`` row is committed.
 The consumer acks only after the handler returns, so the row commit precedes
-the ack. This worker does not publish ``media.analyzed``; completion
-signalling belongs to the fingerprinting/OCR work that follows.
+the ack. Image rows are then fingerprinted and matched in a follow-up
+transaction, and the worker publishes one ``media.analyzed`` event per
+finishing image job (per-job rather than per-item, flagged in WP-21); video
+and file rows log ``fingerprint_deferred`` and publish nothing. Fingerprinting
+deviates from the design's ``imagehash`` naming: it uses
+``aegis.common.images`` (Pillow), because task 5.2 reference rows already store
+pHash/dHash values in that module's 64-bit hex format, so the same format must
+be used on both sides of a match (flagged in WP-21).
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -26,16 +33,26 @@ from sqlalchemy.orm import Session
 
 from aegis.common.config import Settings, get_settings
 from aegis.common.db import get_session_factory
-from aegis.common.events import MediaJob, MediaJobKind, parse_media_job
+from aegis.common.events import MediaAnalyzedEvent, MediaJob, MediaJobKind, parse_media_job
+from aegis.common.images import InvalidImageError, hash_image
 from aegis.common.logging import configure_logging, get_logger
 from aegis.common.media_types import ALLOWED_IMAGE_CONTENT_TYPES, ALLOWED_MEDIA_CONTENT_TYPES
-from aegis.common.messaging import MessageContext, PermanentMessageError, QueueConsumer, RetryPolicy, broker_channel
+from aegis.common.messaging import (
+    MessageContext,
+    PermanentMessageError,
+    Producer,
+    QueueConsumer,
+    RetryPolicy,
+    broker_channel,
+)
 from aegis.common.models.collected import Item, Media
 from aegis.common.models.enums import MediaType
 from aegis.common.safe_fetch import BlockedDestinationError, FetchError, FetchResult, FetchTooLargeError, SafeFetcher
 from aegis.common.storage import MissingObjectError, ObjectStorage, media_object_key, sha256_hex
-from aegis.common.topology import MEDIA_ANALYZE, declare_topology
+from aegis.common.topology import MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
 from aegis.pipeline.clamav import ClamAvClient, ClamScanResult
+from aegis.pipeline.embedding import MediaEmbedder, get_media_embedder
+from aegis.pipeline.matching import apply_media_matches
 
 
 class MediaFetcher(Protocol):
@@ -109,12 +126,16 @@ class MediaService:
         scanner: ClamScanner,
         settings: Settings | None = None,
         session_factory: Callable[[], Session] | None = None,
+        embedder: MediaEmbedder | None = None,
+        publish_media_analyzed: Callable[[MediaAnalyzedEvent], Awaitable[None]] | None = None,
     ) -> None:
         self._fetcher = fetcher
         self._storage = storage
         self._scanner = scanner
         self._settings = settings if settings is not None else get_settings()
         self._session_factory = session_factory or get_session_factory()
+        self._embedder = embedder
+        self._publish_media_analyzed = publish_media_analyzed
         self.log = get_logger(__name__)
 
     async def handle(self, payload: dict[str, Any], context: MessageContext | None = None) -> None:
@@ -175,6 +196,76 @@ class MediaService:
             obtained.prestored_key,
             obtained.source_url,
         )
+        event = await self._fingerprint_after_persist(job, content, sniffed, content_sha256)
+        if event is not None and self._publish_media_analyzed is not None:
+            await self._publish_media_analyzed(event)
+
+    async def _fingerprint_after_persist(
+        self, job: MediaJob, content: bytes, mime_type: str, content_sha256: str
+    ) -> MediaAnalyzedEvent | None:
+        if mime_type not in ALLOWED_IMAGE_CONTENT_TYPES:
+            self.log.info(
+                "fingerprint_deferred",
+                item_id=str(job.item_id),
+                mime_type=mime_type,
+                declared_type=job.media_type.value,
+                platform_media_id=job.platform_media_id,
+            )
+            return None
+        embedder = self._embedder or get_media_embedder(self._settings)
+        try:
+            phash_value, dhash_value, embedding = await asyncio.to_thread(self._hash_and_embed, content, embedder)
+        except InvalidImageError:
+            self.log.info(
+                "fingerprint_invalid_image",
+                item_id=str(job.item_id),
+                mime_type=mime_type,
+                platform_media_id=job.platform_media_id,
+            )
+            return None
+        return await asyncio.to_thread(
+            self._fingerprint_and_match,
+            job,
+            content_sha256,
+            phash_value,
+            dhash_value,
+            embedding,
+        )
+
+    @staticmethod
+    def _hash_and_embed(content: bytes, embedder: MediaEmbedder) -> tuple[str, str, list[float]]:
+        phash_value, dhash_value = hash_image(content)
+        return phash_value, dhash_value, list(embedder.embed(content))
+
+    def _fingerprint_and_match(
+        self,
+        job: MediaJob,
+        content_sha256: str,
+        phash_value: str,
+        dhash_value: str,
+        embedding: list[float],
+    ) -> MediaAnalyzedEvent | None:
+        with self._transaction() as session:
+            row = self._media_by_sha(session, content_sha256, for_update=True)
+            if row is None or job.item_id is None:
+                return None
+            if row.phash is None:
+                row.phash = phash_value
+            if row.dhash is None:
+                row.dhash = dhash_value
+            if row.embedding is None:
+                row.embedding = list(embedding)
+            session.flush()
+            anchor_item = session.get(Item, job.item_id)
+            if anchor_item is None:
+                raise PermanentMessageError(f"item {job.item_id} not found")
+            result = apply_media_matches(
+                session,
+                media=row,
+                item=anchor_item,
+                min_gap_hours=self._settings.repurposed_min_gap_hours,
+            )
+            return MediaAnalyzedEvent(item_id=anchor_item.id, vip_links=result.vip_links, repurposed=result.repurposed)
 
     def _cap_for(self, media_type: MediaType) -> int:
         if media_type is MediaType.IMAGE:
@@ -336,9 +427,19 @@ async def run_media_worker(service: MediaService | None = None) -> None:
             storage=ObjectStorage.from_settings(settings),
             scanner=ClamAvClient(settings),
             settings=settings,
+            embedder=get_media_embedder(settings),
         )
     async with broker_channel() as channel:
         await declare_topology(channel)
+        producer = Producer(channel)
+
+        async def publish_media_analyzed(event: MediaAnalyzedEvent) -> None:
+            await producer.publish_raw(
+                MEDIA_ANALYZED,
+                json.dumps(event.model_dump(mode="json", by_alias=True)).encode(),
+            )
+
+        active_service._publish_media_analyzed = publish_media_analyzed
         await channel.set_qos(prefetch_count=1)
         consumer = QueueConsumer(
             channel,

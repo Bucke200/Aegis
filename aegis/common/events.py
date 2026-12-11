@@ -6,6 +6,13 @@ for the capture service (D-01). Consumers must keep accepting version 1
 incident payloads, which have no ``schema`` key and fewer fields, until every
 producer is upgraded, so ``parse_incident_event`` defaults the missing fields to
 ``None``. Payloads never carry item text or sensitive values.
+
+``MediaAnalyzedEvent`` deviates from the design's literal "when an item's media
+jobs finish" wording: the media worker publishes one event per finishing image
+job instead of one per item. There is no attachment-state schema to know when
+the last job for an item has finished, skipped jobs carry nothing, and each
+event is an idempotent re-score trigger in the analysis worker, so N events for
+an N-media item are safe (flagged in WP-21).
 """
 
 from __future__ import annotations
@@ -22,7 +29,7 @@ from sqlalchemy.orm import Session
 
 from aegis.common.models.collected import Item
 from aegis.common.models.enums import CaptureTrigger as CaptureTrigger
-from aegis.common.models.enums import IncidentStatus, IncidentSubject, MediaType, Severity
+from aegis.common.models.enums import IncidentStatus, IncidentSubject, MatchSource, MediaType, Severity
 from aegis.common.models.incidents import Incident, IncidentVip
 
 
@@ -99,6 +106,51 @@ class MediaJob(BaseModel):
     platform_media_id: str | None = None
     object_key: str | None = None
     content_sha256: str | None = None
+
+
+class MediaVipLink(BaseModel):
+    """A media reference match that linked an item to a VIP in this job."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    vip_id: uuid.UUID
+    match_confidence: float
+    match_source: MatchSource = MatchSource.MEDIA
+    matched_value: str | None = None
+
+
+class RepurposedMediaRef(BaseModel):
+    """The earliest prior occurrence behind a ``repurposed_media`` detection."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    score: float
+    vip_id: uuid.UUID | None = None
+    earliest_media_id: uuid.UUID | None = None
+    earliest_item_id: uuid.UUID | None = None
+    earliest_first_seen_at: datetime | None = None
+    earliest_source: str | None = None
+    phash_distance: int | None = None
+    cosine: float | None = None
+
+
+class MediaAnalyzedEvent(BaseModel):
+    """Schema 1 completion signal for one finishing image job.
+
+    ``ocr_text`` is a slot only in WP-21: WP-22 payloads carrying OCR text parse
+    here today, and the analysis worker must not run text detection on it until
+    WP-22 wires that up. ``vip_links`` and ``repurposed`` describe what the
+    media job's transaction inserted; the analysis worker rebuilds its scoring
+    context from the database rather than trusting these lists.
+    """
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    schema_version: int = Field(default=1, alias="schema")
+    item_id: uuid.UUID
+    vip_links: list[MediaVipLink] = Field(default_factory=list)
+    repurposed: list[RepurposedMediaRef] = Field(default_factory=list)
+    ocr_text: str | None = None
 
 
 class ConfigChangedEvent(BaseModel):
@@ -185,6 +237,15 @@ def parse_media_job(payload: Mapping[str, Any]) -> MediaJob:
     if job.schema_version != 1:
         raise ValueError(f"unsupported media job schema {job.schema_version}")
     return job
+
+
+def parse_media_analyzed(payload: Mapping[str, Any]) -> MediaAnalyzedEvent:
+    """Parse a schema v1 media-analyzed payload, including WP-22 ``ocr_text`` additions."""
+
+    event = MediaAnalyzedEvent.model_validate(dict(payload))
+    if event.schema_version != 1:
+        raise ValueError(f"unsupported media analyzed schema {event.schema_version}")
+    return event
 
 
 def parse_config_changed(payload: Mapping[str, Any]) -> ConfigChangedEvent:
