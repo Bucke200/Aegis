@@ -880,7 +880,9 @@ async def test_blob_transient_only_retries_at_next_collector_poll(first_blob_out
         with pytest.raises(RuntimeError, match="all github queries failed"):
             await collector.poll(context)
         assert producer.messages == []
-        assert context.load_cursor("sample query") == {}
+        state_after_transient = context.load_cursor("sample query")
+        assert state_after_transient["recent_platform_ids"] == []
+        assert "last_run_at" not in state_after_transient
         assert len(blob_route.calls) == 1
 
         clock.advance(poll_interval)
@@ -892,6 +894,81 @@ async def test_blob_transient_only_retries_at_next_collector_poll(first_blob_out
     state = context.load_cursor("sample query")
     assert state["recent_platform_ids"] == ["Sample-Owner/sample-repo:flaky.txt@flaky1"]
     assert state["last_run_at"] == (FIXED_NOW + timedelta(seconds=poll_interval)).isoformat()
+
+
+async def test_mixed_permanent_and_transient_skips_persist_only_permanent_id() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    permanent = _hit(sha="gone01", path="gone.txt")
+    transient = _hit(sha="flaky1", path="flaky.txt")
+    context = _context(store, producer=producer, clock=clock, targets=[_target("sample query")])
+    collector = _collector(store, clock)
+    past_last_run = (FIXED_NOW - timedelta(hours=7)).isoformat()
+    context.save_cursor({"last_run_at": past_last_run, "recent_platform_ids": []}, target="sample query")
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "sample query", [permanent, transient])
+        permanent_route = _blob_status_route(
+            router, permanent, return_value=httpx.Response(404, json={"message": "not found"})
+        )
+        transient_route = _blob_status_route(
+            router,
+            transient,
+            side_effect=[
+                httpx.Response(500, json={"message": "boom"}),
+                httpx.Response(200, json=_blob_payload(b"recovered\n", sha="flaky1")),
+            ],
+        )
+        with pytest.raises(RuntimeError, match="all github queries failed"):
+            await collector.poll(context)
+        state = context.load_cursor("sample query")
+        assert state["recent_platform_ids"] == ["Sample-Owner/sample-repo:gone.txt@gone01"]
+        assert "Sample-Owner/sample-repo:flaky.txt@flaky1" not in state["recent_platform_ids"]
+        assert state["last_run_at"] == past_last_run
+        assert len(permanent_route.calls) == 1
+        assert len(transient_route.calls) == 1
+
+        assert await collector.poll(context) == 1
+
+    assert len(permanent_route.calls) == 1
+    assert len(transient_route.calls) == 2
+    assert [item.platform_item_id for item in _payloads(producer)] == ["Sample-Owner/sample-repo:flaky.txt@flaky1"]
+
+
+async def test_transient_only_run_once_increments_health_failures_without_last_run() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    hit = _hit(sha="flaky1", path="flaky.txt")
+    context = _context(
+        store,
+        producer=producer,
+        settings=_settings(collector_degraded_failure_threshold=2),
+        clock=clock,
+        targets=[_target("sample query")],
+    )
+    collector = _collector(store, clock)
+
+    with respx.mock(assert_all_called=False) as router:
+        search_route = _search_route(router, "sample query", [hit])
+        blob_route = _blob_status_route(router, hit, return_value=httpx.Response(500, json={"message": "boom"}))
+        with pytest.raises(RuntimeError, match="all github queries failed"):
+            await collector.run_once(context)
+        health = store[("source_health", "github")]
+        assert health.consecutive_failures == 1
+        assert health.status is SourceHealthStatus.HEALTHY
+        assert "last_run_at" not in context.load_cursor("sample query")
+
+        with pytest.raises(RuntimeError, match="all github queries failed"):
+            await collector.run_once(context)
+
+    assert len(search_route.calls) == 2
+    assert len(blob_route.calls) == 2
+    health = store[("source_health", "github")]
+    assert health.consecutive_failures == 2
+    assert health.status is SourceHealthStatus.DEGRADED
+    assert "last_run_at" not in context.load_cursor("sample query")
 
 
 async def test_blob_circuit_breaker_error_propagates_without_saving_last_run_at() -> None:
@@ -1072,6 +1149,35 @@ async def test_query_422_is_isolated_and_other_query_publishes() -> None:
     assert bad_state["last_run_at"] == FIXED_NOW.isoformat()
     assert bad_state["recent_platform_ids"] == []
     assert context.load_cursor("good query")["recent_platform_ids"] == ["Sample-Owner/sample-repo:ok.txt@good01"]
+    assert context.breaker("github").current_state == "closed"
+
+
+async def test_mixed_search_500_and_success_returns_and_logs_partial_failure() -> None:
+    store: dict[tuple[str, str], Any] = {}
+    producer = FakeProducer()
+    clock = FakeClock()
+    good = _hit(sha="good01", path="ok.txt")
+    context = _context(
+        store,
+        producer=producer,
+        clock=clock,
+        targets=[_target("bad query"), _target("good query")],
+    )
+    collector = _collector(store, clock)
+    recorder = LogRecorder()
+    collector.log = recorder  # type: ignore[assignment]
+
+    with respx.mock(assert_all_called=False) as router:
+        _search_route(router, "bad query", [], response=httpx.Response(500, json={"message": "boom"}))
+        _search_route(router, "good query", [good])
+        _blob_route(router, good, _blob_payload(b"ok\n", sha="good01"))
+        assert await collector.poll(context) == 1
+
+    assert [item.platform_item_id for item in _payloads(producer)] == ["Sample-Owner/sample-repo:ok.txt@good01"]
+    assert any(
+        event == "github_query_failed" and kwargs.get("query") == "bad query" for event, kwargs in recorder.events
+    )
+    assert context.load_cursor("bad query")["last_run_at"] == FIXED_NOW.isoformat()
     assert context.breaker("github").current_state == "closed"
 
 

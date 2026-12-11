@@ -35,7 +35,9 @@ transport) is skipped without recording so the next poll refetches it;
 other hits and queries still proceed. A query whose hits are only
 transient skips (nothing published) does not save ``last_run_at`` and
 counts as failed for the poll, so it retries at the next collector poll
-rather than the next query interval. An auth error from any query aborts
+rather than the next query interval, but permanent platform ids recorded
+in that same query are still persisted (without touching source success)
+so a later poll does not refetch them. An auth error from any query aborts
 the poll immediately; a rate-limit error from any query stops launching
 new queries and is raised once the loop ends, even if earlier queries
 already published.
@@ -384,7 +386,15 @@ class GithubCollector(Collector):
         Zero derived queries (no active VIPs, usable aliases, domains, or
         extra targets) raises ``RuntimeError`` by design: the failure
         stays visible in source health as degraded rather than passing
-        as a healthy idle poll.
+        as a healthy idle poll (owner confirmation of this fail-visible
+        choice is still pending). Per-query generic failures are logged
+        (``github_query_failed``) and breaker-counted at the moment they
+        fail; a single partial generic failure while other queries
+        succeed still returns normally and stays healthy by design,
+        while persistent consecutive generic failures (no intervening
+        success to reset the breaker's failure count) open the shared
+        breaker, after which dependency calls raise
+        ``CircuitBreakerError`` and the poll surfaces as degraded.
         """
 
         self.require_configured(context.settings)
@@ -490,6 +500,7 @@ class GithubCollector(Collector):
             return 0, False, 0
         recent = _state_platform_ids(state)
         seen = set(recent)
+        previous_last_run_at = state.get("last_run_at")
 
         def record_platform_id(platform_id: str) -> None:
             nonlocal recent
@@ -535,11 +546,18 @@ class GithubCollector(Collector):
             save_at_end = False
             raise
         finally:
-            if save_at_end and not (published == 0 and transient_skips > 0):
+            if save_at_end:
+                transient_only = published == 0 and transient_skips > 0
                 state["recent_platform_ids"] = list(recent)
-                state["last_run_at"] = self._clock().isoformat()
+                if transient_only:
+                    if previous_last_run_at is None:
+                        state.pop("last_run_at", None)
+                    else:
+                        state["last_run_at"] = previous_last_run_at
+                else:
+                    state["last_run_at"] = self._clock().isoformat()
                 try:
-                    context.save_cursor(state, target=query)
+                    context.save_cursor(state, target=query, touch_success=not transient_only)
                 except Exception as error:
                     self.log.warning(
                         "github_cursor_save_failed",
