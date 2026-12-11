@@ -45,13 +45,14 @@ from aegis.common.messaging import PermanentMessageError, Producer, QueueConsume
 from aegis.common.models.collected import Account, Item, ItemVip
 from aegis.common.models.enums import DetectionScope, InputVariant, MediaType, Source
 from aegis.common.models.incidents import Detection
-from aegis.common.models.reference import VIP
+from aegis.common.models.reference import VIP, VipDomain
 from aegis.common.storage import sha256_hex
 from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
 from aegis.detectors.impersonation.prescreen import clear_prescreen_cache, run_prescreen
 from aegis.detectors.intent import INTENT_DETECTOR, IntentClassifier, OpenAICompatibleClient, run_stage2
 from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
 from aegis.detectors.persistence import upsert_detection
+from aegis.detectors.solicitation import SOLICITATION_MODEL_VERSION, solicitation_draft
 from aegis.detectors.text import DetectionDraft, run_stage1
 from aegis.detectors.toxicity import ToxicityScorer, get_toxicity_scorer
 from aegis.pipeline.incidents import (
@@ -211,6 +212,18 @@ def prepare_analysis(
     account_profile_jobs: list[MediaJob] = []
     if account is not None:
         account_profile_jobs = run_prescreen(session, account, [link.vip_id for link in links])
+    vip_domains: dict[uuid.UUID, frozenset[str]] = {}
+    if links:
+        domain_rows = session.execute(
+            select(VipDomain).where(VipDomain.vip_id.in_([link.vip_id for link in links]))
+        ).scalars()
+        grouped: dict[uuid.UUID, set[str]] = {link.vip_id: set() for link in links}
+        for row in domain_rows:
+            grouped.setdefault(row.vip_id, set()).add(row.domain)
+        vip_domains = {vip_id: frozenset(domains) for vip_id, domains in grouped.items()}
+    pattern_draft = solicitation_draft(item.text or "", vip_domains)
+    if pattern_draft is not None:
+        upsert_detection(session, pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
     return AnalysisContext(
         item_id=item.id,
         text=item.text or "",
@@ -234,6 +247,42 @@ def _mark_degraded(session: Session, item_id: uuid.UUID, *, input_variant: Input
     session.flush()
 
 
+def _merge_stage2_solicitation(session: Session, item_id: uuid.UUID, stage2_detection: DetectionDraft) -> None:
+    solicitation = stage2_detection.details.get("solicitation")
+    if solicitation in (None, "none"):
+        return
+    existing = session.execute(
+        select(Detection).where(
+            Detection.item_id == item_id,
+            Detection.detector == "solicitation",
+            Detection.model_version == SOLICITATION_MODEL_VERSION,
+            Detection.input_variant == stage2_detection.input_variant,
+        )
+    ).scalar_one_or_none()
+    spans: list[dict[str, object]] = []
+    details: dict[str, object] = {}
+    if existing is not None:
+        spans.extend(existing.spans or [])
+        details.update(existing.details or {})
+    spans.extend(stage2_detection.spans or [])
+    details["solicitation"] = solicitation
+    details["source"] = "stage2"
+    upsert_detection(
+        session,
+        DetectionDraft(
+            detector="solicitation",
+            model_version=SOLICITATION_MODEL_VERSION,
+            score=1.0,
+            label=str(solicitation),
+            spans=spans,
+            details=details,
+            input_variant=stage2_detection.input_variant,
+        ),
+        scope=DetectionScope.ITEM,
+        item_id=item_id,
+    )
+
+
 def finalize_analysis(
     session: Session,
     context: AnalysisContext,
@@ -248,6 +297,7 @@ def finalize_analysis(
     item = _load_item(session, context.item_id)
     if stage2_detection is not None:
         upsert_detection(session, stage2_detection, scope=DetectionScope.ITEM, item_id=item.id)
+        _merge_stage2_solicitation(session, item.id, stage2_detection)
     if degraded:
         _mark_degraded(session, item.id, input_variant=degraded_variant)
 

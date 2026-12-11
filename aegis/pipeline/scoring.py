@@ -47,6 +47,7 @@ THREAT_CLASS_DETECTORS = frozenset(
         "campaign_member",
     }
 )
+INERT_ITEM_DETECTORS = frozenset({"solicitation"})
 
 
 @dataclass(frozen=True)
@@ -168,7 +169,9 @@ def score_vip(
     threat_class: bool,
 ) -> VipRisk:
     relevant = _detections_for_vip(detections, link.vip_id)
-    detection_score = noisy_or([config.weight_for(d.detector) * d.score for d in relevant])
+    detection_score = noisy_or(
+        [config.weight_for(d.detector) * d.score for d in relevant if d.detector not in INERT_ITEM_DETECTORS]
+    )
     risk = detection_score * reach_multiplier(followers, engagement_total)
     risk *= vip_multiplier(link.sensitivity)
     risk *= mention_multiplier(link.match_confidence)
