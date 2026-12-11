@@ -86,6 +86,7 @@ jobs:
       AEGIS_JWT_SECRET: nightly-integration-secret
       AEGIS_FINGERPRINT_SALT: nightly-fingerprint-salt
       POSTGRES_PORT: "5544"
+      POSTGRES_DB: "aegis_slice"
       AEGIS_TEST_DATABASE_URL: postgresql+psycopg://aegis:aegis123@localhost:5544/aegis_slice
       AEGIS_TEST_RABBITMQ_URL: amqp://aegis:aegis123@localhost:5672/
       AEGIS_MINIO_ENDPOINT: localhost:9000
@@ -112,8 +113,11 @@ jobs:
         run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test build capture
       - name: Start the slice stack
         run: docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test up -d --wait postgres rabbitmq minio minio-init egress-proxy fixture-web private-target capture
+      # POSTGRES_DB=aegis_slice already creates the database on a fresh
+      # volume; createdb stays as the guard for a reused volume and the
+      # `|| true` keeps the already-exists case green.
       - name: Create the slice database
-        run: docker compose -f docker-compose.yml -f docker-compose.test.yml exec -T postgres createdb -U aegis aegis_slice
+        run: docker compose -f docker-compose.yml -f docker-compose.test.yml exec -T postgres createdb -U aegis aegis_slice || true
       - name: Run the slice acceptance and live-proxy capture tests
         run: uv run pytest tests/test_aegis_slice_e2e.py tests/test_aegis_capture_integration.py -v -rs
       - name: Dump infrastructure logs on failure

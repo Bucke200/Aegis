@@ -16,23 +16,47 @@ subcommands and API routes.
 
 ## 1. Configure and bring the stack up
 
+The demo uses the `aegis_slice` database throughout, so the plain stack,
+the full-capture test overlay (§4), and the host-side tools all agree.
+Export both variables in the shell you run the demo from (keep using
+that shell, or re-export in each new shell):
+
 ```bash
 cp -n .env.example .env   # local defaults; keep the change-me secrets local-only
+export POSTGRES_DB=aegis_slice
+export AEGIS_DATABASE_URL=postgresql+psycopg://aegis:aegis123@localhost:5432/aegis_slice
 docker compose --profile capture --profile alerting up -d --build
 ```
+
+Why both exports: `POSTGRES_DB` drives Compose interpolation — the
+Postgres service creates that database on a fresh volume, and the base
+`x-app-base` environment (including the test overlay's `capture`
+override) builds every container `AEGIS_DATABASE_URL` from it
+(container-internal `postgres:5432`). Host-side tools do not read
+`POSTGRES_DB`: `make migrate` is just `uv run alembic upgrade head`,
+Alembic takes its URL from `Settings().database_url`, and
+pydantic-settings gives shell environment variables precedence over
+`.env`. The exported `AEGIS_DATABASE_URL` therefore overrides the
+`.env` host URL (which names the default `aegis` database) for
+`make migrate`, `aegis-admin`, and replay. If you moved Postgres to
+another host port, use that port in the exported host URL instead of
+5432 (see below).
 
 Profiles used: `capture` starts the `capture` service and the
 `egress-proxy` Squid; `alerting` starts Mailpit (SMTP sink on
 `localhost:1025`, UI on `localhost:8025`). The default services
 (Postgres, RabbitMQ, MinIO, API, workers, frontend on
 `localhost:5173`) start either way. If host port 5432 is taken, set
-`POSTGRES_PORT=5433` in `.env` and point `AEGIS_DATABASE_URL` at the
-same port before starting.
+`POSTGRES_PORT=5433` in `.env` and point the exported
+`AEGIS_DATABASE_URL` at the same port before starting.
 
-Apply migrations (the host `uv` environment uses the
-`AEGIS_DATABASE_URL` from `.env`):
+Apply migrations (the host `uv` environment uses the exported
+`AEGIS_DATABASE_URL`):
 
 ```bash
+# Fresh volumes already created aegis_slice via POSTGRES_DB; the guard
+# covers a reused volume created earlier with the default aegis database.
+docker compose exec postgres createdb -U aegis aegis_slice || true
 make migrate
 ```
 
@@ -110,8 +134,22 @@ uv run python -m aegis.collectors.replay \
 that page will be `partial` and the incident page artifacts will be
 missing, while the raw, media-fetch failure and account snapshot are
 still recorded. For a fully successful capture in a demo, run the
-slice stack instead:
-`docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test up -d --build`.)
+slice stack instead, in the same shell as §1 (re-export
+`POSTGRES_DB=aegis_slice` and the `AEGIS_DATABASE_URL` from §1 if you
+opened a new shell, so the database `make migrate` migrated and the
+overlay capture container query the same, migrated `aegis_slice`
+database):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.test.yml --profile capture --profile test up -d --build
+```
+
+Test-overlay only: the egress proxy publishes Squid on loopback
+(`127.0.0.1:3128`) — test-only proxy on loopback; do not expose it
+beyond this machine. The overlay's `fixture_net` is internal: the
+proxy resolves `fixture-web` by name over Docker DNS on that network,
+while capture reaches Postgres, RabbitMQ and MinIO over
+`capture_net` and egress only through the proxy.)
 
 ## 5. Watch the slice happen
 

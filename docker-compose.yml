@@ -321,6 +321,7 @@ services:
     cap_drop:
       - ALL
     mem_limit: 2g
+    shm_size: 512mb
     pids_limit: 512
     security_opt:
       - seccomp=./deploy/capture/seccomp.json

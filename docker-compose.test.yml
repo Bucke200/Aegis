@@ -8,7 +8,7 @@
 # nor Squid's blocked_dst ranges, so a fixture host attached only to
 # fixture_net resolves to a non-blocked address while traffic still
 # flows through the proxy. The capture override also disables the
-# Chromium sandbox and raises /dev/shm: GitHub-hosted runners cannot
+# Chromium sandbox: GitHub-hosted runners cannot
 # create unprivileged user namespaces (AppArmor), which kills the
 # sandboxed Chromium zygote at launch. This applies only in this test
 # overlay (and the nightly CI job); the production default keeps the
@@ -49,7 +49,7 @@ services:
     volumes:
       - ./deploy/egress-proxy/squid.test.conf:/etc/squid/squid.conf:ro
     ports:
-      - "3128:3128"
+      - "127.0.0.1:3128:3128"
     networks:
       - capture_net
       - default
@@ -58,14 +58,14 @@ services:
   capture:
     environment:
       AEGIS_CAPTURE_CHROMIUM_SANDBOX: "false"
-      AEGIS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:-aegis123}@postgres:5432/aegis_slice
+      AEGIS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:-aegis123}@postgres:5432/${POSTGRES_DB:-aegis}
     networks:
       - capture_net
       - fixture_net
-    shm_size: 512mb
 
 networks:
   fixture_net:
+    internal: true
     ipam:
       config:
         - subnet: 203.0.113.0/24
