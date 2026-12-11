@@ -1,0 +1,170 @@
+"""Tests for the impersonation scheduler jobs (WP-25)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+
+from aegis.common.jobs import JOBS
+from aegis.common.models.collected import Account, AccountVipScore
+from aegis.common.models.enums import AliasKind, DiscoveredVia, ScoreState, Source
+from aegis.common.models.incidents import Detection
+from aegis.common.models.reference import VIP, OfficialAccount, VipAlias
+from aegis.common.scheduler import Every, HourlyAt
+from aegis.pipeline.impersonation_jobs import finalize_timed_out_pending, sweep_lagging_vips
+
+DB_REQUIRED = pytest.mark.skipif(
+    not os.environ.get("AEGIS_TEST_DATABASE_URL"),
+    reason="AEGIS_TEST_DATABASE_URL is not set",
+)
+
+NOW = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+AVATAR = [1.0] + [0.0] * 511
+BIO = [1.0] + [0.0] * 383
+
+
+def test_impersonation_jobs_registered() -> None:
+    by_name = {job.name: job for job in JOBS}
+    assert (
+        by_name["impersonation.pending_timeout"].target
+        == "aegis.pipeline.impersonation_jobs.finalize_timed_out_pending"
+    )
+    schedule = by_name["impersonation.pending_timeout"].schedule
+    assert isinstance(schedule, Every)
+    assert schedule.seconds == 60
+    sweep = by_name["impersonation.config_sweep"]
+    assert sweep.target == "aegis.pipeline.impersonation_jobs.sweep_lagging_vips"
+    assert isinstance(sweep.schedule, HourlyAt)
+    assert sweep.schedule.minute == 7
+
+
+class _Db:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+        self.vip_ids: list[uuid.UUID] = []
+        self.account_ids: list[uuid.UUID] = []
+
+    def pending_row(
+        self,
+        *,
+        threshold: float = 0.60,
+        pending_since: datetime,
+        state=ScoreState.PENDING_EMBEDDINGS,
+        row_version: int = 1,
+        vip_version: int = 1,
+    ):
+        suffix = uuid.uuid4().hex[:8]
+        vip = VIP(name="Asha Example", impersonation_threshold=threshold, config_version=vip_version)
+        self.session.add(vip)
+        self.session.flush()
+        self.vip_ids.append(vip.id)
+        self.session.add(VipAlias(vip_id=vip.id, alias="Asha Example", kind=AliasKind.NAME))
+        self.session.add(
+            OfficialAccount(
+                vip_id=vip.id,
+                source=Source.X,
+                platform_account_id=f"official-{suffix}",
+                handle="asha_example",
+                display_name="Asha Example",
+                bio_embedding=BIO,
+                avatar_phash="f" * 16,
+                avatar_embedding=AVATAR,
+                verified_at=NOW,
+            )
+        )
+        account = Account(
+            source=Source.X,
+            platform_account_id=f"suspect-{suffix}",
+            handle="asha_example",
+            display_name="Asha Example",
+            bio="official bio",
+            avatar_embedding=AVATAR,
+            bio_embedding=BIO,
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+            profile_hash=f"hash-{suffix}",
+        )
+        self.session.add(account)
+        self.session.flush()
+        self.account_ids.append(account.id)
+        row = AccountVipScore(
+            account_id=account.id,
+            vip_id=vip.id,
+            state=state,
+            prescreen_score=0.65,
+            score=0.65 if state is not ScoreState.PENDING_EMBEDDINGS else None,
+            components={"handle": 1.0, "display_name": 1.0, "metadata": 1.0, "avatar": 0.0, "bio": 0.0},
+            profile_hash=account.profile_hash,
+            vip_config_version=row_version,
+            pending_since=pending_since if state is ScoreState.PENDING_EMBEDDINGS else None,
+            scored_at=NOW if state is not ScoreState.PENDING_EMBEDDINGS else None,
+        )
+        self.session.add(row)
+        self.session.flush()
+        return vip, account, row
+
+    def cleanup(self) -> None:
+        self.session.rollback()
+        if self.account_ids:
+            self.session.execute(delete(AccountVipScore).where(AccountVipScore.account_id.in_(self.account_ids)))
+            self.session.execute(delete(Account).where(Account.id.in_(self.account_ids)))
+        if self.vip_ids:
+            self.session.execute(delete(VIP).where(VIP.id.in_(self.vip_ids)))
+        self.session.commit()
+
+
+@DB_REQUIRED
+def test_pending_timeout_finalizes_only_aged_rows(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        _vip, account, _row = db.pending_row(pending_since=NOW - timedelta(minutes=11))
+        _vip2, _account2, fresh_row = db.pending_row(pending_since=NOW - timedelta(minutes=2))
+        count = finalize_timed_out_pending(now=NOW, session=db_session)
+        assert count == 1
+        aged = db_session.get(AccountVipScore, (account.id, _row.vip_id))
+        assert aged is not None
+        assert aged.state is ScoreState.PARTIAL
+        assert aged.score == pytest.approx(0.65)
+        db_session.refresh(fresh_row)
+        assert fresh_row.state is ScoreState.PENDING_EMBEDDINGS
+        detections = list(db_session.execute(select(Detection).where(Detection.account_id == account.id)).scalars())
+        assert len(detections) == 1
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_config_sweeper_picks_up_lagging_vip(pg_engine) -> None:
+    with Session(pg_engine) as session:
+        db = _Db(session)
+        vip, account, row = db.pending_row(
+            pending_since=None,
+            state=ScoreState.SCORED,
+            row_version=3,
+            vip_version=5,
+        )
+        vip_id = vip.id
+        account_id = account.id
+        session.commit()
+    published: list = []
+
+    async def publish(job) -> None:
+        published.append(job)
+
+    try:
+        swept = asyncio.run(sweep_lagging_vips(publish_job=publish))
+        assert swept >= 1
+        assert published == []
+        with Session(pg_engine) as session:
+            stored = session.get(AccountVipScore, (account_id, vip_id))
+            assert stored is not None
+            assert stored.vip_config_version == 5
+            assert stored.state is ScoreState.SCORED
+    finally:
+        with Session(pg_engine) as session:
+            db.cleanup()
