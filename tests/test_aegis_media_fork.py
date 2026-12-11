@@ -35,7 +35,7 @@ from aegis.common.models.enums import (
 from aegis.common.models.incidents import Detection, Incident, IncidentEvent
 from aegis.common.models.reference import VIP, ReferenceMedia
 from aegis.common.safe_fetch import FetchResult
-from aegis.common.storage import StoredObject, media_object_key, sha256_hex
+from aegis.common.storage import MissingObjectError, StoredObject, media_object_key, sha256_hex
 from aegis.pipeline.analysis import AnalysisWorker, media_jobs_from_payload
 from aegis.pipeline.media import MediaService
 from aegis.pipeline.normalizer import Normalizer
@@ -444,10 +444,16 @@ class _FakeStorage:
         return StoredObject(bucket=bucket, object_key=object_key, sha256=sha256_hex(data), size=len(data))
 
     def get_bytes(self, bucket: str, object_key: str) -> bytes:
-        return self.objects[(bucket, object_key)]
+        stored = self.objects.get((bucket, object_key))
+        if stored is None:
+            raise MissingObjectError(f"object not found: {bucket}/{object_key}")
+        return stored
 
     def stat_size(self, bucket: str, object_key: str) -> int:
-        return len(self.objects[(bucket, object_key)])
+        stored = self.objects.get((bucket, object_key))
+        if stored is None:
+            raise MissingObjectError(f"object not found: {bucket}/{object_key}")
+        return len(stored)
 
 
 class _CleanScanner:
@@ -462,6 +468,24 @@ class _ForkFakeEmbedder:
     def embed(self, data: bytes) -> list[float]:
         self.calls.append(data)
         return [1.0] + [0.0] * 511
+
+
+class _ForkFakeOcrEngine:
+    def __init__(self) -> None:
+        self.calls: list[bytes] = []
+
+    def recognize(self, data: bytes) -> str:
+        self.calls.append(data)
+        return ""
+
+
+class _ForkFakeFrameExtractor:
+    def __init__(self) -> None:
+        self.calls: list[bytes] = []
+
+    def extract(self, data: bytes) -> list[bytes]:
+        self.calls.append(data)
+        return []
 
 
 @DB_REQUIRED
@@ -559,6 +583,8 @@ async def test_fork_worker_analyzed_incident_end_to_end(db_session: Session, pg_
         assert job.item_id == item_id
         assert job.media_type is MediaType.IMAGE
 
+        ocr_engine = _ForkFakeOcrEngine()
+        frame_extractor = _ForkFakeFrameExtractor()
         media_service = MediaService(
             fetcher=_FakeFetcher(cropped),  # type: ignore[arg-type]
             storage=_FakeStorage(),  # type: ignore[arg-type]
@@ -566,10 +592,14 @@ async def test_fork_worker_analyzed_incident_end_to_end(db_session: Session, pg_
             settings=Settings(_env_file=None),
             session_factory=lambda: Session(pg_engine),
             embedder=_ForkFakeEmbedder(),
+            ocr_engine=ocr_engine,
+            frame_extractor=frame_extractor,
             publish_media_analyzed=publish_analyzed,
         )
         await media_service.handle(job.model_dump(mode="json", by_alias=True))
         await media_service.handle(job.model_dump(mode="json", by_alias=True))
+        assert ocr_engine.calls == [cropped, cropped]
+        assert frame_extractor.calls == []
 
         db_session.rollback()
         db_session.expire_all()

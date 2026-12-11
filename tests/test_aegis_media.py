@@ -134,7 +134,30 @@ class FakeStorage:
 
     def get_bytes(self, bucket: str, object_key: str) -> bytes:
         self.calls.append("get_bytes")
-        return self.objects[(bucket, object_key)]
+        stored = self.objects.get((bucket, object_key))
+        if stored is None:
+            raise MissingObjectError(f"object not found: {bucket}/{object_key}")
+        return stored
+
+
+class FakeOcrEngine:
+    def __init__(self, text: str = "") -> None:
+        self.text = text
+        self.calls: list[bytes] = []
+
+    def recognize(self, data: bytes) -> str:
+        self.calls.append(data)
+        return self.text
+
+
+class FakeFrameExtractor:
+    def __init__(self, frames: list[bytes] | None = None) -> None:
+        self.frames = frames or []
+        self.calls: list[bytes] = []
+
+    def extract(self, data: bytes) -> list[bytes]:
+        self.calls.append(data)
+        return list(self.frames)
 
 
 class _RecordingLog:
@@ -279,6 +302,8 @@ def _service(
     scanner: Any,
     settings: Settings | None = None,
     embedder: Any = None,
+    ocr_engine: Any = None,
+    frame_extractor: Any = None,
     publish_media_analyzed: Any = None,
 ) -> MediaService:
     return MediaService(
@@ -288,6 +313,8 @@ def _service(
         settings=settings or Settings(),
         session_factory=lambda: Session(pg_engine),
         embedder=embedder,
+        ocr_engine=ocr_engine if ocr_engine is not None else FakeOcrEngine(),
+        frame_extractor=frame_extractor if frame_extractor is not None else FakeFrameExtractor(),
         publish_media_analyzed=publish_media_analyzed,
     )
 
@@ -434,6 +461,8 @@ async def test_malformed_job_is_permanent() -> None:
         scanner=_clam_client(_closed_port()),
         settings=Settings(),
         session_factory=lambda: (_ for _ in ()).throw(AssertionError("db must not be touched")),
+        ocr_engine=FakeOcrEngine(),
+        frame_extractor=FakeFrameExtractor(),
     )
     with pytest.raises(PermanentMessageError):
         await service.handle({"schema": 1, "kind": "item_media"})
@@ -447,6 +476,8 @@ async def test_account_profile_job_is_noop() -> None:
         scanner=_clam_client(_closed_port()),
         settings=Settings(),
         session_factory=lambda: (_ for _ in ()).throw(AssertionError("db must not be touched")),
+        ocr_engine=FakeOcrEngine(),
+        frame_extractor=FakeFrameExtractor(),
     )
     await service.handle(
         {
@@ -915,6 +946,8 @@ def _obtain_service(storage: FakeStorage) -> MediaService:
         scanner=_clam_client(_closed_port()),
         settings=Settings(),
         session_factory=lambda: (_ for _ in ()).throw(AssertionError("db must not be touched")),
+        ocr_engine=FakeOcrEngine(),
+        frame_extractor=FakeFrameExtractor(),
     )
 
 
@@ -983,6 +1016,8 @@ def _persist_with_flush_error(error: IntegrityError, reselect: Any) -> tuple[_Re
         scanner=_clam_client(_closed_port()),
         settings=Settings(),
         session_factory=lambda: session,  # type: ignore[arg-type]
+        ocr_engine=FakeOcrEngine(),
+        frame_extractor=FakeFrameExtractor(),
     )
     service.log = log  # type: ignore[assignment]
     return log, service
@@ -1108,6 +1143,7 @@ async def test_image_job_stores_phash_dhash_and_embedding(db_session: Session, p
     storage = FakeStorage()
     fetcher = FakeFetcher({MEDIA_URL: _fetch_result(body, content_type="image/png")})
     embedder = FakeEmbedder()
+    ocr_engine = FakeOcrEngine()
     published: list[Any] = []
 
     async def publish(event: Any) -> None:
@@ -1121,6 +1157,7 @@ async def test_image_job_stores_phash_dhash_and_embedding(db_session: Session, p
                 storage=storage,
                 scanner=_clam_client(server.port),
                 embedder=embedder,
+                ocr_engine=ocr_engine,
                 publish_media_analyzed=publish,
             )
             await service.handle(_job(item.id))
@@ -1134,6 +1171,7 @@ async def test_image_job_stores_phash_dhash_and_embedding(db_session: Session, p
         assert list(rows[0].embedding)[:3] == pytest.approx([1.0, 0.0, 0.0])
         assert len(list(rows[0].embedding)) == 512
         assert embedder.calls == [body]
+        assert ocr_engine.calls == [body]
         assert len(published) == 1
         assert published[0].item_id == item.id
         assert published[0].schema_version == 1
@@ -1154,6 +1192,7 @@ async def test_video_job_leaves_fingerprint_null(db_session: Session, pg_engine:
     async def publish(event: Any) -> None:
         published.append(event)
 
+    frame_extractor = FakeFrameExtractor()
     try:
         async with fake_clamd() as server:
             service = _service(
@@ -1162,9 +1201,11 @@ async def test_video_job_leaves_fingerprint_null(db_session: Session, pg_engine:
                 storage=storage,
                 scanner=_clam_client(server.port),
                 embedder=ExplodingEmbedder(),
+                frame_extractor=frame_extractor,
                 publish_media_analyzed=publish,
             )
             await service.handle(_job(item.id, media_type="video"))
+        assert frame_extractor.calls == [MP4_BYTES]
         rows = _media_rows(pg_engine, sha256_hex(MP4_BYTES))
         assert len(rows) == 1
         assert rows[0].mime_type == "video/mp4"
