@@ -8,7 +8,10 @@ degrades, so the scorer always has a signal to fall back to. Every newly
 created item carrying media is forked to ``media.analyze`` before the
 no-VIP-link skip, gated on ``created`` so engagement re-scores never re-fork;
 the publisher confirms on the channel and ``media.analyze`` is a quorum queue,
-so jobs carry no priority flag.
+so jobs carry no priority flag. ``media.analyzed`` completions are consumed by
+rebuilding the scoring context from the database and calling the finalizer
+directly with trigger ``media_analyzed`` — no Stage 1/2 re-run (text is
+unchanged until WP-22 OCR) and no re-fork.
 """
 
 from __future__ import annotations
@@ -23,12 +26,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from aio_pika.abc import AbstractChannel, AbstractExchange, AbstractIncomingMessage, AbstractQueue
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aegis.common.config import get_settings
 from aegis.common.db import session_scope
-from aegis.common.events import MediaJob, MediaJobKind, parse_config_changed
+from aegis.common.events import MediaJob, MediaJobKind, parse_config_changed, parse_media_analyzed
 from aegis.common.llm_budget import BudgetExhaustedError, charge_tokens
 from aegis.common.logging import configure_logging, get_logger
 from aegis.common.messaging import PermanentMessageError, Producer, QueueConsumer, broker_channel, decode_message
@@ -36,7 +40,7 @@ from aegis.common.models.collected import Account, Item, ItemVip
 from aegis.common.models.enums import DetectionScope, MediaType
 from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP
-from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, MEDIA_ANALYZE, declare_topology
+from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
 from aegis.detectors.intent import IntentClassifier, OpenAICompatibleClient, run_stage2
 from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
 from aegis.detectors.persistence import upsert_detection
@@ -354,6 +358,32 @@ class AnalysisWorker:
             trigger,
         )
 
+    async def handle_media_analyzed(self, payload: dict[str, Any]) -> AnalysisOutcome:
+        """Re-score from the database after media analysis; never re-forks or re-runs stages."""
+
+        try:
+            event = parse_media_analyzed(payload)
+        except (ValidationError, ValueError) as error:
+            raise PermanentMessageError(f"invalid media analyzed payload: {error}") from error
+        return await asyncio.to_thread(self._finalize_media_analyzed, event.item_id)
+
+    def _finalize_media_analyzed(self, item_id: uuid.UUID) -> AnalysisOutcome:
+        with session_scope() as session:
+            item = _load_item(session, item_id)
+            links = _vip_links(session, item.id)
+            account = session.get(Account, item.account_id) if item.account_id else None
+            context = AnalysisContext(
+                item_id=item.id,
+                text=item.text or "",
+                vip_names=[link.name or str(link.vip_id) for link in links],
+                links=links,
+                followers=account.followers if account and account.followers else 0,
+                engagement_total=_engagement_total(item.engagement),
+                rescore=True,
+                stage1_passes=False,
+            )
+            return finalize_analysis(session, context, trigger="media_analyzed")
+
     def _prepare(self, payload: dict[str, Any]) -> AnalysisContext | None:
         resolver = self.vip_config_cache.get_resolver()
         with session_scope() as session:
@@ -466,7 +496,7 @@ def build_classifier() -> IntentClassifier | None:
 
 
 async def run_worker() -> None:
-    """Consume ``items.normalized`` until stopped."""
+    """Consume ``items.normalized`` and ``media.analyzed`` until stopped."""
 
     configure_logging()
     log = get_logger("analysis-worker")
@@ -489,6 +519,16 @@ async def run_worker() -> None:
                 degraded=outcome.degraded,
             )
 
+    async def handle_media_analyzed(payload: dict[str, Any]) -> None:
+        outcome = await worker.handle_media_analyzed(payload)
+        log.info(
+            "media_item_rescored",
+            item_id=str(outcome.item_id),
+            incident_id=str(outcome.incident_id) if outcome.incident_id else None,
+            severity=outcome.severity,
+            degraded=outcome.degraded,
+        )
+
     async with broker_channel() as channel:
         topology = await declare_topology(channel)
         producer = Producer(channel)
@@ -502,8 +542,10 @@ async def run_worker() -> None:
         worker.publish_media_job = publish_media_job
         await start_config_invalidation_consumer(channel, topology.config, worker.vip_config_cache)
         consumer = QueueConsumer(channel, ITEMS_NORMALIZED, handle)
+        media_analyzed_consumer = QueueConsumer(channel, MEDIA_ANALYZED, handle_media_analyzed)
         recompute_consumer = QueueConsumer(channel, CONFIG_RECOMPUTE, handle_config_recompute)
         await consumer.start()
+        await media_analyzed_consumer.start()
         await recompute_consumer.start()
         log.info("analysis_worker_started")
         await asyncio.Event().wait()

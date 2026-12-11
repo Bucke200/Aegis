@@ -5,16 +5,28 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session
 
 from aegis.collectors.synthetic import SyntheticConfig, generate
-from aegis.common.events import MediaJob, MediaJobKind
-from aegis.common.models.collected import Account, Item
-from aegis.common.models.enums import MediaType
+from aegis.common.events import MediaAnalyzedEvent, MediaJob, MediaJobKind
+from aegis.common.messaging import PermanentMessageError
+from aegis.common.models.collected import Account, Item, ItemVip
+from aegis.common.models.enums import (
+    DetectionScope,
+    DiscoveredVia,
+    InputVariant,
+    ItemType,
+    MatchSource,
+    MediaType,
+    Source,
+)
+from aegis.common.models.incidents import Detection, Incident, IncidentEvent
+from aegis.common.models.reference import VIP
 from aegis.pipeline.analysis import AnalysisWorker, media_jobs_from_payload
 from aegis.pipeline.normalizer import Normalizer
 
@@ -137,3 +149,139 @@ def test_normalizer_payload_carries_media_only_on_created(db_session: Session) -
         if account_id is not None:
             db_session.execute(delete(Account).where(Account.id == account_id))
         db_session.commit()
+
+
+def _cleanup_committed(db_session: Session, *, vip_ids: list[uuid.UUID], item_ids: list[uuid.UUID]) -> None:
+    db_session.rollback()
+    if item_ids:
+        values = [str(item_id) for item_id in item_ids]
+        db_session.execute(
+            text("DELETE FROM outbox WHERE payload->>'item_id' = ANY(:item_ids)"),
+            {"item_ids": values},
+        )
+        db_session.execute(delete(Detection).where(Detection.item_id.in_(item_ids)))
+        db_session.execute(delete(ItemVip).where(ItemVip.item_id.in_(item_ids)))
+        account_ids = list(
+            db_session.execute(
+                select(Item.account_id).where(Item.id.in_(item_ids)).where(Item.account_id.is_not(None))
+            ).scalars()
+        )
+        db_session.execute(delete(Item).where(Item.id.in_(item_ids)))
+        if account_ids:
+            db_session.execute(delete(Account).where(Account.id.in_(account_ids)))
+    if vip_ids:
+        db_session.execute(delete(ItemVip).where(ItemVip.vip_id.in_(vip_ids)))
+        db_session.execute(delete(VIP).where(VIP.id.in_(vip_ids)))
+    db_session.commit()
+
+
+def _add_linked_item_with_repurposed_detection(
+    db_session: Session, *, vip_ids: list[uuid.UUID], item_ids: list[uuid.UUID]
+) -> tuple[VIP, Item]:
+    vip = VIP(name=f"Fork VIP {uuid.uuid4().hex[:8]}")
+    db_session.add(vip)
+    db_session.flush()
+    vip_ids.append(vip.id)
+    suffix = uuid.uuid4().hex[:12]
+    account = Account(
+        source=Source.X,
+        platform_account_id=f"fork-{suffix}",
+        handle="fork_user",
+        discovered_via=DiscoveredVia.AUTHORED_ITEM,
+    )
+    db_session.add(account)
+    db_session.flush()
+    item = Item(
+        source=Source.X,
+        platform_item_id=f"fork-post-{suffix}",
+        dedup_key=uuid.uuid4().hex,
+        item_type=ItemType.POST,
+        account_id=account.id,
+        url="https://example.invalid/post/fork",
+        collected_at=datetime(2026, 1, 10, tzinfo=UTC),
+        text="a photo with no VIP words",
+        raw={"text": "fixture"},
+    )
+    db_session.add(item)
+    db_session.flush()
+    item_ids.append(item.id)
+    db_session.add(
+        ItemVip(
+            item_id=item.id, vip_id=vip.id, match_confidence=0.6, match_source=MatchSource.MEDIA, matched_value="ref"
+        )
+    )
+    db_session.add(
+        Detection(
+            scope=DetectionScope.ITEM,
+            item_id=item.id,
+            vip_id=None,
+            detector="repurposed_media",
+            model_version="matching-v1",
+            input_variant=InputVariant.MEDIA,
+            score=0.9,
+            details={"earliest_item_id": str(uuid.uuid4())},
+        )
+    )
+    db_session.commit()
+    db_session.refresh(item)
+    return vip, item
+
+
+@DB_REQUIRED
+async def test_media_analyzed_crosses_threshold_and_redelivery_is_one_incident(db_session: Session) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    published_jobs: list[MediaJob] = []
+
+    async def publish(job: MediaJob) -> None:
+        published_jobs.append(job)
+
+    try:
+        _vip, item = _add_linked_item_with_repurposed_detection(db_session, vip_ids=vip_ids, item_ids=item_ids)
+        worker = AnalysisWorker(publish_media_job=publish)
+        payload = MediaAnalyzedEvent(item_id=item.id).model_dump(mode="json", by_alias=True)
+
+        first = await worker.handle_media_analyzed(payload)
+        assert first.created is True
+        assert first.incident_id is not None
+        assert first.risk_score >= 0.30
+        assert first.skipped is False
+
+        second = await worker.handle_media_analyzed(payload)
+        assert second.created is False
+        assert second.incident_id == first.incident_id
+        assert published_jobs == []
+
+        db_session.expire_all()
+        incident_count = db_session.execute(
+            select(func.count()).select_from(Incident).where(Incident.item_id == item.id)
+        ).scalar_one()
+        detection_count = db_session.execute(
+            select(func.count())
+            .select_from(Detection)
+            .where(Detection.item_id == item.id)
+            .where(Detection.detector == "repurposed_media")
+        ).scalar_one()
+        link_count = db_session.execute(
+            select(func.count()).select_from(ItemVip).where(ItemVip.item_id == item.id)
+        ).scalar_one()
+        assert incident_count == 1
+        assert detection_count == 1
+        assert link_count == 1
+        rescore_events = db_session.execute(
+            select(func.count())
+            .select_from(IncidentEvent)
+            .where(IncidentEvent.incident_id == first.incident_id)
+            .where(IncidentEvent.reason == "media_analyzed")
+        ).scalar_one()
+        assert rescore_events == 1
+    finally:
+        _cleanup_committed(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+@DB_REQUIRED
+async def test_media_analyzed_missing_item_is_permanent(db_session: Session) -> None:
+    worker = AnalysisWorker()
+    payload = MediaAnalyzedEvent(item_id=uuid.uuid4()).model_dump(mode="json", by_alias=True)
+    with pytest.raises(PermanentMessageError):
+        await worker.handle_media_analyzed(payload)
