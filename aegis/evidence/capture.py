@@ -44,7 +44,7 @@ from aegis.common.outbox import INCIDENT_UPDATED, enqueue
 from aegis.common.safe_fetch import FetchResult, SafeFetcher
 from aegis.common.storage import ObjectStorage
 from aegis.common.topology import EVIDENCE_CAPTURE, declare_topology
-from aegis.evidence.browser import PageCaptureError, PageCaptureResult, PageRenderer, PlaywrightRenderer
+from aegis.evidence.browser import PageCaptureResult, PageRenderer, PlaywrightRenderer
 from aegis.evidence.store import store_artifact, write_manifest_version
 
 PROFILE_URL_TEMPLATES: dict[str, str] = {
@@ -287,23 +287,26 @@ async def _collect_page(
 ) -> str | None:
     """Capture one page and store its screenshot and HTML artifacts.
 
-    The renderer probes the page size before reading the content, but that
+    The renderer probes the page size after taking the screenshot, but that
     probe is best effort: page scripts can shadow ``outerHTML`` and a fake or
     replaced renderer can return anything. The byte check here is the
-    authoritative cap, and an oversized page fails like the probe path (no
-    screenshot and no HTML artifact for that page).
+    authoritative cap. Oversized HTML is skipped with an ``html_too_large``
+    note and the screenshot is retained.
     """
 
     try:
         result: PageCaptureResult = await renderer.capture_page(url)
-        html_bytes = result.html.encode()
-        if len(html_bytes) > html_max_bytes:
-            raise PageCaptureError(f"captured HTML is {len(html_bytes)} bytes, over the {html_max_bytes} byte cap")
     except Exception as exc:
         errors.append(f"page_capture_failed: {exc}")
         return None
-    artifacts.append(ArtifactToStore(EvidenceKind.SCREENSHOT, result.screenshot, "image/png"))
-    artifacts.append(ArtifactToStore(EvidenceKind.HTML, html_bytes, "text/html"))
+    if result.screenshot:
+        artifacts.append(ArtifactToStore(EvidenceKind.SCREENSHOT, result.screenshot, "image/png"))
+    html_too_large = bool(getattr(result, "html_too_large", False))
+    html_bytes = result.html.encode() if result.html is not None else None
+    if html_too_large or html_bytes is None or len(html_bytes) > html_max_bytes:
+        errors.append("html_too_large")
+    else:
+        artifacts.append(ArtifactToStore(EvidenceKind.HTML, html_bytes, "text/html"))
     return result.final_url or url
 
 

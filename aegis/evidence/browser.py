@@ -33,9 +33,10 @@ class PageCaptureResult:
     """Rendered page artifacts for one URL."""
 
     screenshot: bytes
-    html: str
+    html: str | None
     final_url: str
     screenshot_capped: bool = False
+    html_too_large: bool = False
 
 
 class PageRenderer(Protocol):
@@ -123,9 +124,6 @@ class PlaywrightRenderer:
                 "() => Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)"
             )
             page_height = int(height_value or 0)
-            html_length_value = await page.evaluate("() => document.documentElement.outerHTML.length")
-            if int(html_length_value or 0) > self._html_max_bytes:
-                raise PageCaptureError("page too large")
             if page_height > self._max_screenshot_height:
                 screenshot = await page.screenshot(
                     type="png",
@@ -141,6 +139,15 @@ class PlaywrightRenderer:
             else:
                 screenshot = await page.screenshot(type="png", full_page=True)
                 capped = False
+            html_length_value = await page.evaluate("() => document.documentElement.outerHTML.length")
+            if int(html_length_value or 0) > self._html_max_bytes:
+                return PageCaptureResult(
+                    screenshot=bytes(screenshot),
+                    html=None,
+                    final_url=str(page.url),
+                    screenshot_capped=capped,
+                    html_too_large=True,
+                )
             html = await page.content()
             return PageCaptureResult(
                 screenshot=bytes(screenshot),

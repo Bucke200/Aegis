@@ -14,11 +14,13 @@ and Squid independently enforces D-08, closing the proxy-mode rebinding gap.
 An empty `capture_egress_proxy` setting means direct egress, and capture
 startup refuses it (fail-closed in every environment) unless
 `capture_allow_direct_egress` is explicitly set, in which case a loud warning
-is logged. The browser probe rejects HTML larger than `capture_html_max_bytes`
-(default 10000000) before it is read, but that probe is only a best-effort
-early rejection (page script can shadow `outerHTML`); the authoritative cap
-is enforced when the capture collects artifacts, where oversized HTML fails
-the page capture and is not stored.
+is logged. The browser takes the screenshot first, then probes the HTML
+length: HTML larger than `capture_html_max_bytes` (default 10000000) is not
+read (`page.content()` is never called) and the result carries the screenshot
+only, flagged as oversized. That probe is only a best-effort early rejection
+(page script can shadow `outerHTML`); the authoritative cap is enforced when
+the capture collects artifacts, where oversized HTML is skipped with an
+`html_too_large` partial note and the screenshot is retained.
 
 Seccomp profile source: Playwright's Docker guidance profile
 (`utils/docker/seccomp_profile.json` in microsoft/playwright), upstream

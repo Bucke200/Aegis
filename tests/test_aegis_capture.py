@@ -57,16 +57,20 @@ AVATAR_URL = "https://cdn.example.invalid/avatar.jpg"
 
 
 class FakeRenderer:
-    def __init__(self, *, fail: bool = False, html: str = "<html>fixture</html>") -> None:
+    def __init__(
+        self, *, fail: bool = False, html: str | None = "<html>fixture</html>", html_too_large: bool = False
+    ) -> None:
         self.fail = fail
         self.html = html
+        self.html_too_large = html_too_large
         self.calls: list[str] = []
 
     async def capture_page(self, url: str) -> PageCaptureResult:
         self.calls.append(url)
         if self.fail:
             raise RuntimeError("dns failed for fixture")
-        return PageCaptureResult(screenshot=PNG_BYTES, html=self.html, final_url=url)
+        extra: dict[str, bool] = {"html_too_large": True} if self.html_too_large else {}
+        return PageCaptureResult(screenshot=PNG_BYTES, html=self.html, final_url=url, **extra)
 
     async def close(self) -> None:
         return None
@@ -198,7 +202,7 @@ async def test_item_page_failure_is_partial_with_other_artifacts() -> None:
     assert any("page_capture_failed" in error for error in collected.errors)
 
 
-async def test_html_over_the_cap_fails_the_page_capture() -> None:
+async def test_html_over_the_cap_skips_html_and_retains_screenshot() -> None:
     collected = await collect_artifacts(
         subject_type=IncidentSubject.ITEM,
         trigger=CaptureTrigger.CREATED,
@@ -212,9 +216,28 @@ async def test_html_over_the_cap_fails_the_page_capture() -> None:
     )
 
     assert EvidenceKind.HTML not in _kinds(collected.artifacts)
-    assert EvidenceKind.SCREENSHOT not in _kinds(collected.artifacts)
-    assert any("page_capture_failed" in error for error in collected.errors)
-    assert any("over the 100 byte cap" in error for error in collected.errors)
+    assert EvidenceKind.SCREENSHOT in _kinds(collected.artifacts)
+    assert "html_too_large" in collected.errors
+    assert not any("page_capture_failed" in error for error in collected.errors)
+
+
+async def test_html_too_large_flag_skips_html_and_retains_screenshot() -> None:
+    collected = await collect_artifacts(
+        subject_type=IncidentSubject.ITEM,
+        trigger=CaptureTrigger.CREATED,
+        data=_item_data(),
+        renderer=FakeRenderer(html=None, html_too_large=True),
+        fetcher=FakeFetcher(),
+        avatar_resolver=FakeAvatarResolver(None),
+        media_max_bytes=25_000_000,
+        html_max_bytes=10_000_000,
+        fetcher_proxy=None,
+    )
+
+    assert EvidenceKind.HTML not in _kinds(collected.artifacts)
+    assert EvidenceKind.SCREENSHOT in _kinds(collected.artifacts)
+    assert "html_too_large" in collected.errors
+    assert collected.source_url == "https://example.invalid/post/1"
 
 
 async def test_html_at_the_cap_is_stored() -> None:
@@ -789,6 +812,7 @@ def _service(
     storage: FakeStorage,
     resolver: FakeAvatarResolver | None = None,
     timeout_seconds: int = 30,
+    html_max_bytes: int = 10_000_000,
 ) -> CaptureService:
     return CaptureService(
         renderer=renderer,
@@ -798,6 +822,7 @@ def _service(
             capture_media_max_bytes=25_000_000,
             capture_egress_proxy="",
             capture_timeout_seconds=timeout_seconds,
+            capture_html_max_bytes=html_max_bytes,
         ),
         avatar_resolver=resolver or FakeAvatarResolver(None),
         session_factory=lambda: Session(pg_engine),
@@ -904,6 +929,48 @@ async def test_partial_capture_records_page_error(db_session: Session, pg_engine
             EvidenceKind.MEDIA,
             EvidenceKind.ACCOUNT_SNAPSHOT,
         }
+    finally:
+        _cleanup(db_session, incident.id, item.id, account.id)
+
+
+async def test_oversized_html_capture_is_partial_and_retains_screenshot(db_session: Session, pg_engine: Engine) -> None:
+    storage = FakeStorage()
+    account = _make_account(db_session)
+    item = _make_item(db_session, account.id)
+    incident = Incident(subject_type=IncidentSubject.ITEM, item_id=item.id, source=Source.TELEGRAM)
+    db_session.add(incident)
+    db_session.commit()
+    try:
+        service = _service(
+            pg_engine,
+            FakeRenderer(html=None, html_too_large=True),
+            FakeFetcher(),
+            storage,
+            html_max_bytes=100,
+        )
+        request = CaptureRequest(
+            incident_id=incident.id,
+            subject_type=IncidentSubject.ITEM,
+            item_id=item.id,
+            trigger=CaptureTrigger.CREATED,
+        )
+        await service.handle(request.model_dump(mode="json", by_alias=True))
+
+        db_session.expire_all()
+        capture = db_session.execute(
+            select(EvidenceCapture).where(EvidenceCapture.request_id == request.request_id)
+        ).scalar_one()
+        assert capture.status is CaptureStatus.PARTIAL
+        assert capture.last_error is not None
+        assert "html_too_large" in capture.last_error
+        artifacts = (
+            db_session.execute(select(EvidenceArtifact).where(EvidenceArtifact.incident_id == incident.id))
+            .scalars()
+            .all()
+        )
+        kinds = {artifact.kind for artifact in artifacts}
+        assert EvidenceKind.SCREENSHOT in kinds
+        assert EvidenceKind.HTML not in kinds
     finally:
         _cleanup(db_session, incident.id, item.id, account.id)
 

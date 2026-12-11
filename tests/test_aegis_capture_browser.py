@@ -183,6 +183,7 @@ async def test_playwright_new_context_uses_configured_proxy(monkeypatch: pytest.
     try:
         assert harness.context_kwargs["proxy"] == {"server": "http://egress-proxy:3128"}
         assert result.html == harness.html
+        assert result.html_too_large is False
     finally:
         await renderer.close()
 
@@ -222,16 +223,24 @@ async def test_playwright_renderer_strips_whitespace_before_navigating(monkeypat
         await renderer.close()
 
 
-async def test_playwright_renderer_rejects_oversized_html_before_content(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_playwright_renderer_flags_oversized_html_and_keeps_screenshot_before_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     harness = _FakeHarness()
     harness.html_length = 10_000
     harness.install(monkeypatch)
     renderer = PlaywrightRenderer(Settings(capture_egress_proxy="http://egress-proxy:3128", capture_html_max_bytes=100))
 
-    with pytest.raises(PageCaptureError, match="page too large"):
-        await renderer.capture_page("https://example.invalid/big")
-    assert harness.page.content_calls == 0
-    await renderer.close()
+    result = await renderer.capture_page("https://example.invalid/big")
+    try:
+        assert result.screenshot[:8] == PNG_SIGNATURE
+        assert result.html is None
+        assert result.html_too_large is True
+        assert result.final_url == "https://example.invalid/big"
+        assert len(harness.page.screenshot_calls) == 1
+        assert harness.page.content_calls == 0
+    finally:
+        await renderer.close()
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
