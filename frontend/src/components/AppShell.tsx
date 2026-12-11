@@ -31,6 +31,9 @@ export function AppShell() {
             <NavLink to="/alerts" className={navClass}>
               Alerts
             </NavLink>
+            <NavLink to="/alerts/rules" className={navClass}>
+              Rules
+            </NavLink>
           </nav>
           <div className="ml-auto flex flex-wrap items-center gap-3">
             <span
