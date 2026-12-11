@@ -27,7 +27,7 @@ from aegis.common.models.enums import (
 )
 from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP, ReferenceMedia
-from aegis.common.storage import sha256_hex
+from aegis.common.storage import media_object_key, sha256_hex
 from aegis.pipeline.matching import (
     apply_media_matches,
     clip_match_confidence,
@@ -36,6 +36,7 @@ from aegis.pipeline.matching import (
     is_repurposed,
     match_confidence,
 )
+from aegis.pipeline.media_backfill import backfill_media_embeddings
 
 DB_REQUIRED = pytest.mark.skipif(
     not os.environ.get("AEGIS_TEST_DATABASE_URL"),
@@ -57,12 +58,24 @@ class FakeEmbedder:
     def __init__(self) -> None:
         self.by_sha: dict[str, list[float]] = {}
         self.default: list[float] = _vector(1.0)
+        self.calls: list[bytes] = []
 
     def register(self, data: bytes, vector: list[float]) -> None:
         self.by_sha[sha256_hex(data)] = vector
 
     def embed(self, data: bytes) -> list[float]:
+        self.calls.append(data)
         return list(self.by_sha.get(sha256_hex(data), self.default))
+
+
+class FakeBackfillStorage:
+    media_bucket = "aegis-media"
+
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str], bytes] = {}
+
+    def get_bytes(self, bucket: str, object_key: str) -> bytes:
+        return self.objects[(bucket, object_key)]
 
 
 def _gradient() -> Image.Image:
@@ -607,5 +620,104 @@ def test_distinct_media_matches_nothing_in_db(db_session: Session) -> None:
         result = _apply(db_session, current_media.id, current_item.id)
         assert result.vip_links == []
         assert result.repurposed == []
+    finally:
+        _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
+
+
+@DB_REQUIRED
+def test_backfill_fills_null_embeddings_and_second_run_noops(db_session: Session, pg_engine: Any) -> None:
+    vip_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        vip = _add_vip(db_session, vip_ids)
+        item = _add_item(db_session, item_ids)
+        image_bytes = _encode(_gradient())
+        image_sha = sha256_hex(image_bytes)
+        phash_value, dhash_value = hash_image(image_bytes)
+        storage = FakeBackfillStorage()
+        reference_key = f"reference/{vip.id}/{image_sha}"
+        storage.objects[(storage.media_bucket, reference_key)] = image_bytes
+        reference = ReferenceMedia(
+            vip_id=vip.id,
+            object_key=reference_key,
+            kind=ReferenceMediaKind.PORTRAIT,
+            phash=phash_value,
+            dhash=dhash_value,
+            embedding=None,
+        )
+        db_session.add(reference)
+        already_key_sha = sha256_hex(b"already-embedded-reference")
+        already = ReferenceMedia(
+            vip_id=vip.id,
+            object_key=f"reference/{vip.id}/{already_key_sha}",
+            kind=ReferenceMediaKind.AVATAR,
+            phash=phash_value,
+            dhash=dhash_value,
+            embedding=_boundary_vector(0.92),
+        )
+        db_session.add(already)
+        media_key = media_object_key(image_sha)
+        storage.objects[(storage.media_bucket, media_key)] = image_bytes
+        media = Media(
+            item_id=item.id,
+            first_seen_item_id=item.id,
+            content_sha256=image_sha,
+            object_key=media_key,
+            type=MediaType.IMAGE,
+            mime_type="image/png",
+            size_bytes=len(image_bytes),
+            phash=None,
+            dhash=None,
+            embedding=None,
+            first_seen_at=NOW,
+        )
+        db_session.add(media)
+        video_sha = sha256_hex(b"backfill-video")
+        video = Media(
+            item_id=item.id,
+            first_seen_item_id=item.id,
+            content_sha256=video_sha,
+            object_key=media_object_key(video_sha),
+            type=MediaType.VIDEO,
+            mime_type="video/mp4",
+            size_bytes=10,
+            phash=None,
+            dhash=None,
+            embedding=None,
+            first_seen_at=NOW,
+        )
+        db_session.add(video)
+        db_session.commit()
+        reference_id, already_id, media_id, video_id = reference.id, already.id, media.id, video.id
+
+        embedder = FakeEmbedder()
+        factory = lambda: Session(pg_engine)  # noqa: E731
+        first = backfill_media_embeddings(storage=storage, embedder=embedder, session_factory=factory)
+        assert first.reference_updated == 1
+        assert first.media_updated == 1
+
+        db_session.rollback()
+        filled_reference = db_session.get(ReferenceMedia, reference_id)
+        filled_media = db_session.get(Media, media_id)
+        untouched_reference = db_session.get(ReferenceMedia, already_id)
+        untouched_video = db_session.get(Media, video_id)
+        assert filled_reference is not None
+        assert filled_reference.embedding is not None
+        assert list(filled_reference.embedding)[:1] == pytest.approx([1.0])
+        assert filled_media is not None
+        assert filled_media.embedding is not None
+        assert filled_media.phash == phash_value
+        assert filled_media.dhash == dhash_value
+        assert untouched_reference is not None
+        assert untouched_reference.embedding is not None
+        assert list(untouched_reference.embedding)[:2] == pytest.approx([0.92, 0.391918358798576])
+        assert untouched_video is not None
+        assert untouched_video.embedding is None
+        calls_after_first = len(embedder.calls)
+
+        second = backfill_media_embeddings(storage=storage, embedder=embedder, session_factory=factory)
+        assert second.reference_updated == 0
+        assert second.media_updated == 0
+        assert len(embedder.calls) == calls_after_first
     finally:
         _cleanup(db_session, vip_ids=vip_ids, item_ids=item_ids)
