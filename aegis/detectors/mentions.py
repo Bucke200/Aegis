@@ -20,36 +20,10 @@ from sqlalchemy.orm import Session
 from aegis.common.models.collected import Item, ItemVip
 from aegis.common.models.enums import AliasKind, MatchSource
 from aegis.common.models.reference import VIP, VipAlias, VipContextKeyword
+from aegis.common.textnorm import LEET_MAP, SEPARATORS
+from aegis.common.textnorm import skeleton as _textnorm_skeleton
 
-CONFUSABLE_MAP = str.maketrans(
-    {
-        "\u0430": "a",
-        "\u0435": "e",
-        "\u043e": "o",
-        "\u0440": "p",
-        "\u0441": "c",
-        "\u0445": "x",
-        "\u0456": "i",
-        "\u0458": "j",
-        "\u0443": "y",
-        "\u0455": "s",
-        "\u03b1": "a",
-        "\u03bf": "o",
-        "\u03c1": "p",
-        "\u03b5": "e",
-        "\u03b9": "i",
-        "\u03bd": "v",
-        "\u03c4": "t",
-        "\u03ba": "k",
-        "0": "o",
-        "1": "l",
-        "3": "e",
-        "4": "a",
-        "5": "s",
-        "7": "t",
-    }
-)
-SEPARATORS = str.maketrans("", "", "_.-")
+_LEET_TABLE = str.maketrans(LEET_MAP)
 DEVANAGARI_MAP = str.maketrans(
     {
         "\u0905": "a",
@@ -137,7 +111,7 @@ def normalize_text(value: str) -> str:
 def skeleton(value: str) -> str:
     """Confusables and leetspeak folded to Latin."""
 
-    return normalize_text(value).translate(CONFUSABLE_MAP)
+    return _textnorm_skeleton(value).translate(_LEET_TABLE)
 
 
 def collapse_doubles(value: str) -> str:
