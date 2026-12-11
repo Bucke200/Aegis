@@ -11,15 +11,18 @@ import asyncio
 import os
 import socket
 import struct
+import sys
+import types
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from sqlalchemy import Engine, delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from aegis.common.config import Settings
@@ -29,11 +32,14 @@ from aegis.common.messaging import PermanentMessageError
 from aegis.common.models.collected import Account, Item, Media
 from aegis.common.models.enums import DiscoveredVia, ItemType, MediaType, Source
 from aegis.common.safe_fetch import FetchError, FetchResult, FetchTooLargeError
-from aegis.common.storage import StoredObject, media_object_key, sha256_hex
+from aegis.common.storage import MissingObjectError, StoredObject, media_object_key, sha256_hex
+from aegis.detectors import toxicity as toxicity_module
+from aegis.detectors.toxicity import TransformersToxicityScorer
 from aegis.evidence.capture import ALLOWED_MEDIA_CONTENT_TYPES as CAPTURE_ALLOWED_MEDIA_CONTENT_TYPES
+from aegis.pipeline import fetch_models as fetch_models_module
 from aegis.pipeline.clamav import ClamAvClient, ClamScanOutcome, ClamUnavailableError
 from aegis.pipeline.fetch_models import MARKER_NAME, fetch_models, model_specs
-from aegis.pipeline.media import MediaService, sniff_content_type
+from aegis.pipeline.media import MediaService, _is_content_sha_unique_violation, sniff_content_type
 
 DB_REQUIRED = pytest.mark.skipif(
     not os.environ.get("AEGIS_TEST_DATABASE_URL"),
@@ -95,6 +101,18 @@ class FakeStorage:
         self.objects: dict[tuple[str, str], bytes] = {}
         self.content_types: dict[tuple[str, str], str] = {}
         self.put_calls: list[tuple[str, str]] = []
+        self.calls: list[str] = []
+        self.declared_sizes: dict[tuple[str, str], int] = {}
+
+    def stat_size(self, bucket: str, object_key: str) -> int:
+        self.calls.append("stat_size")
+        declared = self.declared_sizes.get((bucket, object_key))
+        if declared is not None:
+            return declared
+        stored = self.objects.get((bucket, object_key))
+        if stored is None:
+            raise MissingObjectError(f"object not found: {bucket}/{object_key}")
+        return len(stored)
 
     def put_bytes(
         self,
@@ -111,7 +129,68 @@ class FakeStorage:
         return StoredObject(bucket=bucket, object_key=object_key, sha256=sha256_hex(data), size=len(data))
 
     def get_bytes(self, bucket: str, object_key: str) -> bytes:
+        self.calls.append("get_bytes")
         return self.objects[(bucket, object_key)]
+
+
+class _RecordingLog:
+    def __init__(self) -> None:
+        self.infos: list[tuple[str, dict[str, Any]]] = []
+
+    def info(self, event: str, **kwargs: Any) -> None:
+        self.infos.append((event, kwargs))
+
+
+class _FakeDiag:
+    def __init__(self, constraint_name: str | None) -> None:
+        self.constraint_name = constraint_name
+
+
+class _FakeOrig(Exception):
+    def __init__(self, pgcode: str, message: str, constraint_name: str | None = None) -> None:
+        super().__init__(message)
+        self.pgcode = pgcode
+        self.diag = _FakeDiag(constraint_name) if constraint_name is not None else None
+
+
+class _FakeResult:
+    def __init__(self, value: Any) -> None:
+        self._value = value
+
+    def scalar_one_or_none(self) -> Any:
+        return self._value
+
+
+class _FakeSession:
+    """Session stand-in whose flush raises a preset IntegrityError."""
+
+    def __init__(self, *, flush_error: IntegrityError, reselect: Any) -> None:
+        self._flush_error = flush_error
+        self._reselect = reselect
+        self._execute_count = 0
+
+    def execute(self, statement: Any) -> _FakeResult:
+        self._execute_count += 1
+        return _FakeResult(None if self._execute_count == 1 else self._reselect)
+
+    @contextmanager
+    def begin_nested(self) -> Any:
+        yield
+
+    def add(self, row: Any) -> None:
+        pass
+
+    def flush(self) -> None:
+        raise self._flush_error
+
+    def commit(self) -> None:
+        pass
+
+    def rollback(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
 
 class FakeClamd:
@@ -364,6 +443,150 @@ def test_fetch_models_downloads_missing_once(tmp_path: Path) -> None:
     assert calls == fetched
 
 
+def _record_downloader(name: str, calls: list[str]) -> Any:
+    def download(target: Path) -> None:
+        calls.append(name)
+        (target / "weights.bin").write_bytes(b"weights")
+
+    return download
+
+
+def _non_paddle_downloaders(calls: list[str]) -> dict[str, Any]:
+    return {
+        spec.name: _record_downloader(spec.name, calls)
+        for spec in model_specs("m")
+        if not spec.name.startswith("paddleocr")
+    }
+
+
+def test_paddleocr_download_lands_in_target_and_writes_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PADDLE_OCR_BASE_DIR", raising=False)
+    monkeypatch.delenv("PADDLE_PDX_CACHE_HOME", raising=False)
+    seen_cache_homes: list[str | None] = []
+    seen_pdx_homes: list[str | None] = []
+
+    class FakePaddleOCR:
+        def __init__(self, lang: str | None = None, use_gpu: bool = False) -> None:
+            cache_home = os.environ.get("PADDLE_OCR_BASE_DIR")
+            seen_cache_homes.append(cache_home)
+            seen_pdx_homes.append(os.environ.get("PADDLE_PDX_CACHE_HOME"))
+            assert cache_home is not None
+            model_path = Path(cache_home) / f"model-{lang}.pdparams"
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            model_path.write_bytes(b"weights")
+
+    stub = types.ModuleType("paddleocr")
+    stub.PaddleOCR = FakePaddleOCR  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "paddleocr", stub)
+    calls: list[str] = []
+    fetched = fetch_models(tmp_path, toxicity_model="m", downloaders=_non_paddle_downloaders(calls))
+    assert fetched == [spec.name for spec in model_specs("m")]
+    assert seen_cache_homes == [str(tmp_path / "paddleocr-en"), str(tmp_path / "paddleocr-hi")]
+    assert seen_pdx_homes == seen_cache_homes
+    assert "PADDLE_OCR_BASE_DIR" not in os.environ
+    assert "PADDLE_PDX_CACHE_HOME" not in os.environ
+    for lang in ("en", "hi"):
+        target = tmp_path / f"paddleocr-{lang}"
+        payloads = [path for path in target.rglob("*") if path.is_file() and path.name != MARKER_NAME]
+        assert payloads
+        assert all(path.stat().st_size > 0 for path in payloads)
+        assert (target / MARKER_NAME).exists()
+
+
+def test_paddleocr_falls_back_to_copying_from_default_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    default_home = tmp_path / "default-cache"
+    default_home.mkdir()
+
+    class FakePaddleOCR:
+        def __init__(self, lang: str | None = None, use_gpu: bool = False) -> None:
+            model_path = default_home / f"{lang}" / "model.pdparams"
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            model_path.write_bytes(b"weights")
+
+    stub = types.ModuleType("paddleocr")
+    stub.PaddleOCR = FakePaddleOCR  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "paddleocr", stub)
+    monkeypatch.setattr(fetch_models_module, "_paddle_default_cache_home", lambda: default_home)
+    calls: list[str] = []
+    fetched = fetch_models(tmp_path, toxicity_model="m", downloaders=_non_paddle_downloaders(calls))
+    assert fetched == [spec.name for spec in model_specs("m")]
+    for lang in ("en", "hi"):
+        target = tmp_path / f"paddleocr-{lang}"
+        assert (target / lang / "model.pdparams").read_bytes() == b"weights"
+        assert (target / MARKER_NAME).exists()
+
+
+def test_fetch_models_continues_after_paddle_failure_without_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class BoomPaddleOCR:
+        def __init__(self, lang: str | None = None, use_gpu: bool = False) -> None:
+            raise RuntimeError("paddle boom")
+
+    stub = types.ModuleType("paddleocr")
+    stub.PaddleOCR = BoomPaddleOCR  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "paddleocr", stub)
+    calls: list[str] = []
+    with pytest.raises(RuntimeError, match="paddleocr-en"):
+        fetch_models(tmp_path, toxicity_model="m", downloaders=_non_paddle_downloaders(calls))
+    assert calls == ["openclip-vit-b-32", "toxicity-xlm-r", "sentence-embedding"]
+    for name in ("openclip-vit-b-32", "toxicity-xlm-r", "sentence-embedding"):
+        directory = next(spec.directory for spec in model_specs("m") if spec.name == name)
+        assert (tmp_path / directory / MARKER_NAME).exists()
+        assert (tmp_path / directory / "weights.bin").exists()
+    for lang in ("en", "hi"):
+        assert not (tmp_path / f"paddleocr-{lang}" / MARKER_NAME).exists()
+
+
+def test_fetch_models_main_returns_nonzero_and_lists_failures(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom(*args: Any, **kwargs: Any) -> list[str]:
+        raise RuntimeError("failed to download models: paddleocr-en (RuntimeError: paddle boom)")
+
+    monkeypatch.setattr(fetch_models_module, "fetch_models", boom)
+    assert fetch_models_module.main() == 1
+    assert "paddleocr-en" in capsys.readouterr().err
+
+
+def _fake_transformers(captured: list[dict[str, Any]]) -> types.ModuleType:
+    module = types.ModuleType("transformers")
+
+    def pipeline(task: str, model: str | None = None, top_k: int | None = None, **kwargs: Any) -> Any:
+        captured.append({"task": task, "model": model, "top_k": top_k, **kwargs})
+        return lambda text: [{"label": "toxic", "score": 0.9}]
+
+    module.pipeline = pipeline  # type: ignore[attr-defined]
+    return module
+
+
+def test_toxicity_loader_passes_cache_dir_when_snapshot_exists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setitem(sys.modules, "transformers", _fake_transformers(captured))
+    monkeypatch.setattr(
+        toxicity_module,
+        "get_settings",
+        lambda: Settings(_env_file=None, models_dir=str(tmp_path)),
+    )
+    (tmp_path / "toxicity-xlm-r").mkdir()
+    scorer = TransformersToxicityScorer(model="unitary/multilingual-toxic-xlm-roberta")
+    assert captured[0]["model_kwargs"] == {"cache_dir": str(tmp_path / "toxicity-xlm-r")}
+    assert scorer.score("harsh words") == 0.9
+
+
+def test_toxicity_loader_omits_cache_dir_when_snapshot_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setitem(sys.modules, "transformers", _fake_transformers(captured))
+    monkeypatch.setattr(
+        toxicity_module,
+        "get_settings",
+        lambda: Settings(_env_file=None, models_dir=str(tmp_path)),
+    )
+    scorer = TransformersToxicityScorer(model="unitary/multilingual-toxic-xlm-roberta")
+    assert "cache_dir" not in captured[0].get("model_kwargs", {})
+    assert scorer.score("harsh words") == 0.9
+
+
 @DB_REQUIRED
 async def test_happy_path_stores_row_and_object(db_session: Session, pg_engine: Engine) -> None:
     account, item = _create_item(db_session)
@@ -549,7 +772,146 @@ async def test_s3_prestored_object_creates_row_without_refetch(db_session: Sessi
         rows = _media_rows(pg_engine, sha)
         assert len(rows) == 1
         assert rows[0].object_key == key
+        assert rows[0].source_url is None
         assert fetcher.calls == []
         assert storage.put_calls == []
+        assert storage.calls == ["stat_size", "get_bytes"]
     finally:
         _cleanup(db_session, item)
+
+
+def _obtain_service(storage: FakeStorage) -> MediaService:
+    return MediaService(
+        fetcher=FakeFetcher(),
+        storage=storage,  # type: ignore[arg-type]
+        scanner=_clam_client(_closed_port()),
+        settings=Settings(),
+        session_factory=lambda: (_ for _ in ()).throw(AssertionError("db must not be touched")),
+    )
+
+
+async def test_s3_oversize_stat_before_read_is_not_materialized() -> None:
+    sha = sha256_hex(PNG_BYTES)
+    key = media_object_key(sha)
+    storage = FakeStorage()
+    storage.objects[("aegis-media", key)] = PNG_BYTES
+    storage.declared_sizes[("aegis-media", key)] = 10**12
+    job = parse_media_job(_job(uuid.uuid4(), url=f"s3://aegis-media/{key}", object_key=key, content_sha256=sha))
+    obtained = await _obtain_service(storage)._obtain(job, 1024)
+    assert obtained is None
+    assert storage.calls == ["stat_size"]
+
+
+async def test_s3_missing_object_is_permanent() -> None:
+    sha = sha256_hex(PNG_BYTES)
+    key = media_object_key(sha)
+    storage = FakeStorage()
+    job = parse_media_job(_job(uuid.uuid4(), url=f"s3://aegis-media/{key}", object_key=key, content_sha256=sha))
+    with pytest.raises(PermanentMessageError):
+        await _obtain_service(storage)._obtain(job, 1024)
+    assert storage.calls == ["stat_size"]
+
+
+@pytest.mark.parametrize(
+    ("url", "object_key", "content_sha256"),
+    [
+        ("s3://aegis-media/media/" + "a" * 64, "../evidence/secret", None),
+        ("s3://aegis-media/media/" + "a" * 64, "other/key", None),
+        ("s3://aegis-media/media/" + "a" * 64, "media/nothex", None),
+        ("s3://aegis-media/media/" + "a" * 64, "media/" + "A" * 64, None),
+        ("s3://aegis-media/other/key", None, None),
+        ("s3://aegis-media/../evidence/secret", None, None),
+        ("s3://aegis-media/media/" + "A" * 64, None, None),
+    ],
+)
+async def test_s3_invalid_object_key_is_permanent_before_read(
+    url: str, object_key: str | None, content_sha256: str | None
+) -> None:
+    storage = FakeStorage()
+    job = parse_media_job(_job(uuid.uuid4(), url=url, object_key=object_key, content_sha256=content_sha256))
+    with pytest.raises(PermanentMessageError):
+        await _obtain_service(storage)._obtain(job, 1024)
+    assert storage.calls == []
+
+
+def test_content_sha_unique_violation_requires_23505_and_constraint() -> None:
+    def violation(pgcode: str, constraint: str | None, message: str = "duplicate key") -> IntegrityError:
+        return IntegrityError("INSERT INTO media", {}, _FakeOrig(pgcode, message, constraint))
+
+    assert _is_content_sha_unique_violation(violation("23505", "media_content_sha256_key"))
+    assert not _is_content_sha_unique_violation(violation("23503", "media_item_id_fkey"))
+    assert not _is_content_sha_unique_violation(violation("23505", "media_pkey"))
+    assert _is_content_sha_unique_violation(
+        violation("23505", None, 'duplicate key violates unique constraint "media_content_sha256_key"')
+    )
+
+
+def _persist_with_flush_error(error: IntegrityError, reselect: Any) -> tuple[_RecordingLog, MediaService]:
+    log = _RecordingLog()
+    session = _FakeSession(flush_error=error, reselect=reselect)
+    service = MediaService(
+        fetcher=FakeFetcher(),
+        storage=FakeStorage(),  # type: ignore[arg-type]
+        scanner=_clam_client(_closed_port()),
+        settings=Settings(),
+        session_factory=lambda: session,  # type: ignore[arg-type]
+    )
+    service.log = log  # type: ignore[assignment]
+    return log, service
+
+
+def _existing_media(item_id: uuid.UUID, sha: str) -> Media:
+    return Media(
+        item_id=item_id,
+        first_seen_item_id=item_id,
+        content_sha256=sha,
+        object_key=media_object_key(sha),
+        type=MediaType.IMAGE,
+        mime_type="image/png",
+        size_bytes=len(PNG_BYTES),
+        source_url=None,
+    )
+
+
+def test_fk_violation_propagates_without_dedup() -> None:
+    item_id = uuid.uuid4()
+    sha = sha256_hex(PNG_BYTES)
+    error = IntegrityError(
+        "INSERT INTO media",
+        {},
+        _FakeOrig("23503", "insert or update violates foreign key media_item_id_fkey", "media_item_id_fkey"),
+    )
+    log, service = _persist_with_flush_error(error, _existing_media(item_id, sha))
+    job = parse_media_job(_job(item_id, url=f"s3://aegis-media/{media_object_key(sha)}"))
+    with pytest.raises(IntegrityError):
+        service._persist(job, PNG_BYTES, "image/png", sha, media_object_key(sha), None)
+    assert [event for event, _ in log.infos] == []
+
+
+def test_unique_violation_with_no_reselect_propagates() -> None:
+    item_id = uuid.uuid4()
+    sha = sha256_hex(PNG_BYTES)
+    error = IntegrityError(
+        "INSERT INTO media",
+        {},
+        _FakeOrig("23505", "duplicate key media_content_sha256_key", "media_content_sha256_key"),
+    )
+    log, service = _persist_with_flush_error(error, None)
+    job = parse_media_job(_job(item_id, url=f"s3://aegis-media/{media_object_key(sha)}"))
+    with pytest.raises(IntegrityError):
+        service._persist(job, PNG_BYTES, "image/png", sha, media_object_key(sha), None)
+    assert [event for event, _ in log.infos] == []
+
+
+def test_concurrent_unique_violation_dedupes_to_existing_row() -> None:
+    item_id = uuid.uuid4()
+    sha = sha256_hex(PNG_BYTES)
+    error = IntegrityError(
+        "INSERT INTO media",
+        {},
+        _FakeOrig("23505", "duplicate key media_content_sha256_key", "media_content_sha256_key"),
+    )
+    log, service = _persist_with_flush_error(error, _existing_media(item_id, sha))
+    job = parse_media_job(_job(item_id, url=f"s3://aegis-media/{media_object_key(sha)}"))
+    service._persist(job, PNG_BYTES, "image/png", sha, media_object_key(sha), None)
+    assert [event for event, _ in log.infos] == ["media_dedup_concurrent"]

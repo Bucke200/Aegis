@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +14,7 @@ from minio.commonconfig import ENABLED, GOVERNANCE
 from aegis.common.config import Settings
 from aegis.common.storage import (
     DeleteFailedError,
+    MissingObjectError,
     ObjectStorage,
     evidence_object_key,
     media_object_key,
@@ -182,6 +183,29 @@ def test_ensure_buckets_creates_locked_evidence_and_versioned_media() -> None:
     client.make_bucket.assert_any_call("aegis-media")
     _, versioning = client.set_bucket_versioning.call_args.args
     assert versioning.status == ENABLED
+
+
+def test_stat_size_returns_stat_size_without_reading() -> None:
+    client = Mock(spec=Minio)
+    client.stat_object.return_value.size = 12345
+    storage = make_storage(client)
+
+    assert storage.stat_size("aegis-media", "media/x") == 12345
+    client.stat_object.assert_called_once_with("aegis-media", "media/x")
+    client.get_object.assert_not_called()
+
+
+def test_stat_size_missing_object_raises_missing_object_error() -> None:
+    from minio.error import S3Error
+
+    client = Mock(spec=Minio)
+    client.stat_object.side_effect = S3Error(
+        cast(Any, None), "NoSuchKey", "missing", "r", "h", "aegis-media", "media/x"
+    )
+    storage = make_storage(client)
+
+    with pytest.raises(MissingObjectError):
+        storage.stat_size("aegis-media", "media/x")
 
 
 def test_object_exists_returns_false_on_error() -> None:

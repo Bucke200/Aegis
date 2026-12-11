@@ -176,7 +176,7 @@ async def test_media_job_flows_to_minio_row_via_queue(db_session: Session, pg_en
             assert row.object_key == key
             assert row.mime_type == "image/png"
             assert row.size_bytes == len(PNG_BYTES)
-            assert row.source_url == job.url
+            assert row.source_url is None
             assert storage.get_bytes(storage.media_bucket, key) == PNG_BYTES
     finally:
         _cleanup(db_session, item)
@@ -191,7 +191,7 @@ async def test_real_clamav_rejects_eicar(db_session: Session, pg_engine: Engine)
     item = _create_item(db_session)
     body = PNG_BYTES + EICAR_BYTES
     sha = sha256_hex(body)
-    prestored_key = f"media-test/{uuid.uuid4().hex}"
+    prestored_key = media_object_key(sha)
     storage.put_bytes(storage.media_bucket, prestored_key, body, content_type="image/png")
     service = MediaService(
         fetcher=_UnusedFetcher(),
@@ -209,9 +209,8 @@ async def test_real_clamav_rejects_eicar(db_session: Session, pg_engine: Engine)
         with Session(pg_engine) as check_session:
             row = check_session.execute(select(Media).where(Media.content_sha256 == sha)).scalar_one_or_none()
         assert row is None
-        assert not storage.object_exists(storage.media_bucket, media_object_key(sha))
+        assert storage.object_exists(storage.media_bucket, prestored_key)
     finally:
         _cleanup(db_session, item)
         with contextlib.suppress(Exception):
             storage.delete(storage.media_bucket, prestored_key)
-            storage.delete(storage.media_bucket, media_object_key(sha))
