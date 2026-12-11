@@ -58,6 +58,7 @@ services:
   capture:
     environment:
       AEGIS_CAPTURE_CHROMIUM_SANDBOX: "false"
+      AEGIS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:-aegis123}@postgres:5432/aegis_slice
     networks:
       - capture_net
       - fixture_net
