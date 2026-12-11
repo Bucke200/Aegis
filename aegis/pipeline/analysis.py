@@ -10,8 +10,10 @@ created item carrying media is forked to ``media.analyze`` (telegram
 ``created`` so engagement re-scores never re-fork;
 the publisher confirms on the channel and ``media.analyze`` is a quorum queue,
 so jobs carry no priority flag. ``media.analyzed`` completions are consumed by
-rebuilding the scoring context from the database: when ``items.ocr_text`` is
-non-empty they additionally run Stage 1/2 on the OCR aggregate with
+rebuilding the scoring context from the database; handlers for that queue
+are serialized per process so at most one holds the per-item OCR advisory
+lock connection at a time (see ``AnalysisWorker.handle_media_analyzed``).
+When ``items.ocr_text`` is non-empty they additionally run Stage 1/2 on the OCR aggregate with
 ``input_variant=ocr_text`` (Stage 2 behind an aggregate-sha guard so a
 redelivered event never double-charges the shared budget), then finalize with
 trigger ``media_analyzed`` and never re-fork.
@@ -345,6 +347,7 @@ class AnalysisWorker:
         self.trigger = trigger
         self.vip_config_cache = vip_config_cache if vip_config_cache is not None else VipConfigCache()
         self.publish_media_job = publish_media_job
+        self._media_analyzed_semaphore = asyncio.Semaphore(1)
 
     async def _fork_media(self, payload: dict[str, Any]) -> None:
         if self.publish_media_job is None:
@@ -403,51 +406,114 @@ class AnalysisWorker:
         A per-item session advisory lock is held across prepare, Stage 2, and
         finalize so concurrent handlers for one item cannot both pass the sha
         guard and double-charge; different items hash to different locks.
+
+        Lock and pool protocol: the advisory lock is taken on a dedicated
+        pooled connection held for the whole handler, while the handler
+        also opens sessions from the same pool, so unbounded per-delivery
+        concurrency could exhaust the pool (each blocked handler holding
+        one lock connection while waiting for a session connection).
+        Handlers are therefore serialized per process by a semaphore
+        acquired around the lock-acquire..release span: at most one
+        handler per process holds a lock connection, and its session use
+        is sequential (prepare, then charge, then finalize), so a process
+        needs only a few pooled connections regardless of delivery
+        concurrency. The advisory lock still serializes across processes.
+        The ``items.normalized`` handler is unaffected and stays
+        concurrent.
+
+        Cancellation: a thread blocked in ``pg_advisory_lock`` cannot be
+        cancelled. If this handler is cancelled while acquiring, cleanup
+        waits shielded for the acquire thread to finish, releases the
+        connection it acquired (unlock, invalidate on failure, close),
+        and re-raises; an acquire that itself failed has already
+        invalidated and closed its connection. The shutdown delay this
+        can cause is bounded by the lock holder's remaining handler
+        duration in another process.
         """
 
         try:
             event = parse_media_analyzed(payload)
         except (ValidationError, ValueError) as error:
             raise PermanentMessageError(f"invalid media analyzed payload: {error}") from error
-        connection = await asyncio.to_thread(self._acquire_media_ocr_lock, event.item_id)
-        try:
-            snapshot = await asyncio.to_thread(self._prepare_media_ocr, event.item_id)
-            stage2_detection: DetectionDraft | None = None
-            degraded = False
-            degraded_variant: InputVariant | None = None
-            if snapshot.aggregate_sha256 is not None and snapshot.stage1_passes and not snapshot.stage2_already_run:
-                if self.classifier is None:
-                    degraded = True
-                    degraded_variant = InputVariant.OCR_TEXT
-                else:
-                    outcome = await run_stage2(
-                        self.classifier,
-                        snapshot.ocr_text,
-                        snapshot.context.vip_names,
-                        charge_budget=self._charge_budget,
-                        input_variant=InputVariant.OCR_TEXT,
+        async with self._media_analyzed_semaphore:
+            acquire_task = asyncio.ensure_future(asyncio.to_thread(self._acquire_media_ocr_lock, event.item_id))
+            try:
+                connection = await asyncio.shield(acquire_task)
+            except asyncio.CancelledError:
+                await self._await_task_to_completion(acquire_task)
+                if acquire_task.done() and not acquire_task.cancelled() and acquire_task.exception() is None:
+                    acquired = acquire_task.result()
+                    release_task = asyncio.ensure_future(
+                        asyncio.to_thread(self._release_media_ocr_lock, acquired, event.item_id)
                     )
-                    if outcome.detection is not None:
-                        stage2_detection = replace(
-                            outcome.detection,
-                            details={**outcome.detection.details, "ocr_sha256": snapshot.aggregate_sha256},
-                        )
-                    else:
+                    await self._await_task_to_completion(release_task)
+                raise
+            try:
+                snapshot = await asyncio.to_thread(self._prepare_media_ocr, event.item_id)
+                stage2_detection: DetectionDraft | None = None
+                degraded = False
+                degraded_variant: InputVariant | None = None
+                if snapshot.aggregate_sha256 is not None and snapshot.stage1_passes and not snapshot.stage2_already_run:
+                    if self.classifier is None:
                         degraded = True
                         degraded_variant = InputVariant.OCR_TEXT
-            return await asyncio.to_thread(
-                self._finalize,
-                snapshot.context,
-                stage2_detection,
-                degraded,
-                "media_analyzed",
-                degraded_variant,
-            )
-        finally:
-            await asyncio.shield(asyncio.to_thread(self._release_media_ocr_lock, connection, event.item_id))
+                    else:
+                        outcome = await run_stage2(
+                            self.classifier,
+                            snapshot.ocr_text,
+                            snapshot.context.vip_names,
+                            charge_budget=self._charge_budget,
+                            input_variant=InputVariant.OCR_TEXT,
+                        )
+                        if outcome.detection is not None:
+                            stage2_detection = replace(
+                                outcome.detection,
+                                details={**outcome.detection.details, "ocr_sha256": snapshot.aggregate_sha256},
+                            )
+                        else:
+                            degraded = True
+                            degraded_variant = InputVariant.OCR_TEXT
+                return await asyncio.to_thread(
+                    self._finalize,
+                    snapshot.context,
+                    stage2_detection,
+                    degraded,
+                    "media_analyzed",
+                    degraded_variant,
+                )
+            finally:
+                release_task = asyncio.ensure_future(
+                    asyncio.to_thread(self._release_media_ocr_lock, connection, event.item_id)
+                )
+                await self._await_task_to_completion(release_task)
+
+    @staticmethod
+    async def _await_task_to_completion(task: asyncio.Task[Any]) -> None:
+        """Await ``task`` shielded until it is done, absorbing caller cancellations.
+
+        Used for lock acquire/release cleanup: the underlying thread
+        cannot be cancelled, so a cancelled caller still waits for the
+        thread to finish before the connection is returned to the pool.
+        Task failures are left for the caller to inspect via the task.
+        """
+
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
 
     @staticmethod
     def _acquire_media_ocr_lock(item_id: uuid.UUID) -> Connection:
+        """Check out a pooled connection and take the per-item advisory lock on it.
+
+        Runs in a thread and may block in ``pg_advisory_lock`` until the
+        current holder releases; on any failure the connection is
+        invalidated and closed before the error propagates.
+        """
+
         connection = get_engine().connect()
         try:
             connection.execute(_MEDIA_OCR_LOCK, {"lock_key": f"media-ocr:{item_id}"})

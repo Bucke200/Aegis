@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from sqlalchemy import delete, func, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy import Engine, create_engine, delete, func, select, text
+from sqlalchemy.orm import Session, sessionmaker
 
+import aegis.pipeline.analysis as analysis_module
 from aegis.common.config import get_settings
 from aegis.common.events import MediaAnalyzedEvent
 from aegis.common.llm_budget import current_day, tokens_used
@@ -393,6 +397,8 @@ async def test_hindi_ocr_scanned_under_english_caption_language(db_session: Sess
 
 @DB_REQUIRED
 async def test_concurrent_media_analyzed_charges_stage2_once(db_session: Session) -> None:
+    """Two concurrent handlers charge once: the per-process semaphore serializes
+    media-analyzed handlers, and the second then sees the aggregate-sha guard."""
     sink: dict[str, Any] = {}
     budget_before = _budget_used(db_session)
     reserved = get_settings().llm_reserved_tokens_per_call
@@ -424,6 +430,131 @@ async def test_concurrent_media_analyzed_charges_stage2_once(db_session: Session
         assert outcomes[0].incident_id == outcomes[1].incident_id
         assert sorted(outcome.created for outcome in outcomes) == [False, True]
     finally:
+        _cleanup(db_session, sink, budget_before)
+
+
+@DB_REQUIRED
+async def test_media_analyzed_handlers_complete_with_tiny_connection_pool(
+    db_session: Session,
+    test_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent media-analyzed handlers must not exhaust a tiny pool.
+
+    The worker's lock connections and sessions are pointed at a dedicated
+    engine with ``pool_size=2`` and ``pool_timeout=5``. With at least four
+    concurrent handlers (same-item duplicates plus different items), the
+    per-process semaphore serializes handlers so each needs only the lock
+    connection plus one sequential session connection; without that bound
+    the handlers between them need more connections than the pool has and
+    time out waiting. The same-item aggregate is still charged once.
+    """
+
+    sink: dict[str, Any] = {}
+    budget_before = _budget_used(db_session)
+    reserved = get_settings().llm_reserved_tokens_per_call
+    client = _FakeLlmClient([GOOD, GOOD, GOOD, GOOD, GOOD])
+    small_engine = create_engine(
+        test_database_url,
+        pool_pre_ping=True,
+        pool_size=2,
+        max_overflow=0,
+        pool_timeout=5,
+    )
+    small_factory = sessionmaker(bind=small_engine, expire_on_commit=False)
+
+    @contextmanager
+    def small_session_scope() -> Iterator[Session]:
+        session = small_factory()
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    monkeypatch.setattr(analysis_module, "get_engine", lambda: small_engine)
+    monkeypatch.setattr(analysis_module, "session_scope", small_session_scope)
+    try:
+        _vip1, first_item = _setup(db_session, sink)
+        _vip2, second_item = _setup(db_session, sink)
+        _vip3, third_item = _setup(db_session, sink)
+        worker = AnalysisWorker(
+            toxicity_scorer=_FakeToxicityScorer(0.0),  # type: ignore[arg-type]
+            classifier=IntentClassifier(client),  # type: ignore[arg-type]
+        )
+        payloads = [
+            _payload(first_item.id),
+            _payload(first_item.id),
+            _payload(second_item.id),
+            _payload(third_item.id),
+            _payload(first_item.id),
+        ]
+        started = time.monotonic()
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(*(worker.handle_media_analyzed(payload) for payload in payloads)),
+            timeout=30,
+        )
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 20
+        assert len(outcomes) == 5
+        assert client.calls == 3
+        assert _budget_used(db_session) - budget_before == 3 * reserved
+        assert outcomes[0].incident_id is not None
+        assert outcomes[1].incident_id == outcomes[0].incident_id
+        assert outcomes[4].incident_id == outcomes[0].incident_id
+        assert outcomes[2].incident_id is not None
+        assert outcomes[2].incident_id != outcomes[0].incident_id
+        assert outcomes[3].incident_id is not None
+        assert outcomes[3].incident_id != outcomes[0].incident_id
+        assert outcomes[3].incident_id != outcomes[2].incident_id
+    finally:
+        _cleanup(db_session, sink, budget_before)
+        small_engine.dispose()
+
+
+@DB_REQUIRED
+async def test_media_analyzed_cancelled_while_acquiring_releases_connection(
+    db_session: Session, pg_engine: Engine
+) -> None:
+    """Cancelling a handler blocked in ``pg_advisory_lock`` releases its connection.
+
+    The lock is held externally so the handler blocks acquiring it;
+    cancelling must wait shielded for the acquire thread, release the
+    connection it eventually acquires, and re-raise, leaving a later
+    handler for the same item free to take the lock and complete.
+    """
+
+    sink: dict[str, Any] = {}
+    budget_before = _budget_used(db_session)
+    client = _FakeLlmClient([GOOD])
+    holder = pg_engine.connect()
+    try:
+        _vip, item = _setup(db_session, sink)
+        lock_key = f"media-ocr:{item.id}"
+        holder.execute(text("SELECT pg_advisory_lock(hashtext(:lock_key))"), {"lock_key": lock_key})
+        holder.commit()
+        worker = AnalysisWorker(
+            toxicity_scorer=_FakeToxicityScorer(0.0),  # type: ignore[arg-type]
+            classifier=IntentClassifier(client),  # type: ignore[arg-type]
+        )
+        task = asyncio.create_task(worker.handle_media_analyzed(_payload(item.id)))
+        await asyncio.sleep(0.5)
+        task.cancel()
+        await asyncio.sleep(0.3)
+        holder.execute(text("SELECT pg_advisory_unlock(hashtext(:lock_key))"), {"lock_key": lock_key})
+        holder.commit()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        outcome = await asyncio.wait_for(worker.handle_media_analyzed(_payload(item.id)), timeout=10)
+        assert outcome.created is True
+        assert client.calls == 1
+    finally:
+        holder.close()
         _cleanup(db_session, sink, budget_before)
 
 
