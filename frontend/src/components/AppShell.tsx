@@ -2,9 +2,10 @@ import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 
 import { useAuth } from '../auth/AuthContext'
 import { useIncidentSocket } from '../hooks/useIncidentSocket'
-import { ROLE_LABELS } from '../lib/format'
+import { canEditIncidents, ROLE_LABELS } from '../lib/format'
 import { MfaDialog } from './MfaDialog'
 import { ProfileDialog } from './ProfileDialog'
+import { SourceHealthIndicator } from './SourceHealthIndicator'
 
 function navClass({ isActive }: { isActive: boolean }): string {
   return `rounded px-3 py-1.5 text-sm font-medium ${
@@ -35,6 +36,11 @@ export function AppShell() {
             <NavLink to="/alerts/rules" className={navClass}>
               Rules
             </NavLink>
+            {canEditIncidents(role) ? (
+              <NavLink to="/submit" className={navClass}>
+                Submit
+              </NavLink>
+            ) : null}
           </nav>
           <div className="ml-auto flex flex-wrap items-center gap-3">
             <span
@@ -45,6 +51,7 @@ export function AppShell() {
               <span className={`h-2 w-2 rounded-full ${connected ? 'bg-emerald-500' : 'bg-amber-500'}`} />
               {connected ? 'Live' : 'Reconnecting'}
             </span>
+            <SourceHealthIndicator />
             <MfaDialog />
             <ProfileDialog />
             <span className="text-sm text-slate-600">{user?.display_name ?? user?.email}</span>

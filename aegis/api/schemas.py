@@ -283,6 +283,7 @@ class IncidentRead(BaseModel):
     assignee_id: uuid.UUID | None
     campaign_id: uuid.UUID | None
     outcome: IncidentOutcome | None
+    source_removed: bool
     below_threshold: bool
     merged_into_id: uuid.UUID | None
     created_at: datetime

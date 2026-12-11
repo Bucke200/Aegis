@@ -3,6 +3,7 @@ import type {
   Alias,
   AliasKind,
   ContextKeyword,
+  Domain,
   Fingerprint,
   FingerprintKind,
   OfficialAccount,
@@ -61,6 +62,18 @@ export async function createContextKeyword(vipId: string, keyword: string): Prom
 
 export async function deleteContextKeyword(vipId: string, keyword: string): Promise<void> {
   return apiFetch(`/vips/${vipId}/context-keywords/${encodeURIComponent(keyword)}`, { method: 'DELETE' })
+}
+
+export async function fetchDomains(vipId: string): Promise<Domain[]> {
+  return apiFetch<Domain[]>(`/vips/${vipId}/domains`)
+}
+
+export async function addDomain(vipId: string, domain: string): Promise<Domain> {
+  return apiFetch<Domain>(`/vips/${vipId}/domains`, { method: 'POST', body: { domain } })
+}
+
+export async function deleteDomain(vipId: string, domain: string): Promise<void> {
+  return apiFetch(`/vips/${vipId}/domains/${encodeURIComponent(domain)}`, { method: 'DELETE' })
 }
 
 export async function fetchOfficialAccounts(vipId: string): Promise<OfficialAccount[]> {

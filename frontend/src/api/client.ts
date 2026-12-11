@@ -92,6 +92,72 @@ export async function ensureAccessToken(): Promise<string | null> {
   return refreshOnce()
 }
 
+export interface BlobResult {
+  blob: Blob
+  filename?: string
+}
+
+export interface BlobRequestOptions {
+  method?: string
+  fallbackFilename?: string
+}
+
+export function parseContentDispositionFilename(header: string | null): string | undefined {
+  if (!header) {
+    return undefined
+  }
+  const star = /filename\*\s*=\s*(?:UTF-8'')?([^;]+)/i.exec(header)
+  if (star?.[1]) {
+    try {
+      const decoded = decodeURIComponent(star[1].trim().replace(/^"|"$/g, ''))
+      if (decoded) {
+        return decoded
+      }
+    } catch {
+      return star[1].trim().replace(/^"|"$/g, '') || undefined
+    }
+  }
+  const plain = /filename\s*=\s*(?:"([^"]+)"|([^;]+))/i.exec(header)
+  const value = plain?.[1] ?? plain?.[2]
+  return value?.trim() || undefined
+}
+
+function blobFilename(response: Response, fallbackFilename?: string): string | undefined {
+  return parseContentDispositionFilename(response.headers.get('Content-Disposition')) ?? fallbackFilename
+}
+
+export async function apiFetchBlob(path: string, options: BlobRequestOptions = {}): Promise<BlobResult> {
+  const { method = 'GET', fallbackFilename } = options
+  const headers: Record<string, string> = {}
+  const token = await ensureAccessToken()
+  if (token) {
+    headers.Authorization = `Bearer ${token}`
+  }
+  let response = await fetch(`${API_URL}${path}`, {
+    method,
+    headers,
+    credentials: 'include',
+  })
+  if (response.status === 401) {
+    setAccessToken(null)
+    const refreshed = await refreshOnce()
+    if (refreshed) {
+      response = await fetch(`${API_URL}${path}`, {
+        method,
+        headers: { Authorization: `Bearer ${refreshed}` },
+        credentials: 'include',
+      })
+    } else {
+      unauthorizedHandler?.()
+      throw new ApiError(401, 'session expired')
+    }
+  }
+  if (!response.ok) {
+    throw new ApiError(response.status, await parseDetail(response))
+  }
+  return { blob: await response.blob(), filename: blobFilename(response, fallbackFilename) }
+}
+
 export interface RequestOptions {
   method?: string
   body?: unknown
