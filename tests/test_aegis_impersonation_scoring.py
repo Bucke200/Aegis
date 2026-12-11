@@ -17,9 +17,12 @@ from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP, OfficialAccount, VipAlias
 from aegis.pipeline.analysis import AnalysisWorker
 from aegis.pipeline.impersonation import (
+    batch_recompute_vip,
     finalize_account,
     finalize_row,
     phash_similarity,
+    reevaluate_threshold,
+    reevaluate_vip_threshold,
     refresh_vip_components,
     vip_advisory_lock,
 )
@@ -348,20 +351,25 @@ def test_account_embedded_consumer_finalizes_committed_rows(pg_engine) -> None:
 def test_recompute_strategy_map() -> None:
     from aegis.pipeline.analysis import recompute_strategy
 
-    assert recompute_strategy("vip.alias_added", None) == "batch"
-    assert recompute_strategy("vip.alias_removed", None) == "batch"
-    assert recompute_strategy("vip.official_account_added", None) == "batch"
-    assert recompute_strategy("vip.reference_media_added", None) == "batch"
+    assert recompute_strategy("vip.alias_added", ["aliases"]) == "batch"
+    assert recompute_strategy("vip.alias_removed", ["aliases"]) == "batch"
+    assert recompute_strategy("vip.official_account_added", ["official_accounts"]) == "batch"
+    assert recompute_strategy("vip.reference_media_added", ["reference_media"]) == "batch"
+    assert recompute_strategy("vip.domain_added", ["domains"]) == "batch"
     assert recompute_strategy("vip.updated", ["impersonation_threshold"]) == "threshold"
-    assert recompute_strategy("vip.updated", ["sensitivity"]) == "threshold"
+    assert recompute_strategy("vip.updated", ["sensitivity"]) == "none"
     assert recompute_strategy("vip.updated", ["impersonation_threshold", "sensitivity"]) == "threshold"
     assert recompute_strategy("vip.updated", ["name"]) == "batch"
     assert recompute_strategy("vip.updated", None) == "batch"
     assert recompute_strategy("vip.created", None) == "none"
-    assert recompute_strategy("vip.domain_added", None) == "none"
-    assert recompute_strategy("vip.context_keyword_added", None) == "none"
-    assert recompute_strategy("vip.fingerprint_added", None) == "none"
+    assert recompute_strategy("vip.context_keyword_added", ["context_keywords"]) == "none"
+    assert recompute_strategy("vip.fingerprint_added", ["fingerprints"]) == "none"
     assert recompute_strategy("vip.monitoring_paused", ["monitoring_active"]) == "none"
+    assert recompute_strategy("vip.monitoring_paused", ["impersonation_threshold", "monitoring_active"]) == "threshold"
+    assert recompute_strategy("vip.updated", ["aliases", "impersonation_threshold"]) == "batch"
+    assert recompute_strategy("vip.alias_added", None) == "batch"
+    assert recompute_strategy("vip.domain_added", None) == "batch"
+    assert recompute_strategy("vip.fingerprint_added", None) == "none"
 
 
 @DB_REQUIRED
@@ -487,6 +495,274 @@ def test_lock_contention_skips_batch_then_recovers(pg_engine) -> None:
     finally:
         with Session(pg_engine) as session:
             db.cleanup()
+
+
+def _three_row_setup(db: _Db) -> tuple[object, list[Account]]:
+    suffix = uuid.uuid4().hex[:8]
+    vip = VIP(name="Asha Example", impersonation_threshold=0.70, config_version=2)
+    db.session.add(vip)
+    db.session.flush()
+    db.vip_ids.append(vip.id)
+    db.session.add(VipAlias(vip_id=vip.id, alias="Asha Example", kind=AliasKind.NAME))
+    db.session.add(
+        OfficialAccount(
+            vip_id=vip.id,
+            source=Source.X,
+            platform_account_id=f"official-{suffix}",
+            handle="asha_example",
+            display_name="Asha Example",
+            bio="official bio",
+            bio_embedding=BIO,
+            avatar_phash="f" * 16,
+            avatar_embedding=AVATAR,
+            verified_at=NOW,
+        )
+    )
+    accounts: list[Account] = []
+    for index in range(3):
+        account = Account(
+            source=Source.X,
+            platform_account_id=f"suspect-{suffix}-{index}",
+            handle="asha_example",
+            display_name="Asha Example",
+            bio="official bio",
+            avatar_url="https://cdn.example.invalid/a.png",
+            avatar_phash="f" * 16,
+            avatar_embedding=AVATAR,
+            bio_embedding=BIO,
+            self_labels=[],
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+            profile_hash=f"hash-{suffix}-{index}",
+        )
+        db.session.add(account)
+        db.session.flush()
+        db.account_ids.append(account.id)
+        accounts.append(account)
+        db.session.add(
+            AccountVipScore(
+                account_id=account.id,
+                vip_id=vip.id,
+                state=ScoreState.SCORED,
+                prescreen_score=0.65,
+                score=0.65,
+                components={"handle": 1.0, "display_name": 1.0, "metadata": 1.0, "avatar": 0.0, "bio": 0.0},
+                profile_hash=account.profile_hash,
+                vip_config_version=1,
+                scored_at=NOW,
+            )
+        )
+    db.session.flush()
+    return vip, accounts
+
+
+@DB_REQUIRED
+def test_batch_recompute_marks_stale_and_stops_mid_batch(db_session: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    import aegis.pipeline.impersonation as impersonation_module
+    from aegis.pipeline.impersonation_jobs import _lagging_vip_ids
+
+    db = _Db(db_session)
+    try:
+        vip, accounts = _three_row_setup(db)
+        calls: list[uuid.UUID] = []
+        original = impersonation_module.avatar_component
+
+        def flaky(session, account, vip_id):  # type: ignore[no-untyped-def]
+            calls.append(account.id)
+            if len(calls) == 2:
+                raise RuntimeError("embedder boom")
+            return original(session, account, vip_id)
+
+        monkeypatch.setattr(impersonation_module, "avatar_component", flaky)
+        with pytest.raises(RuntimeError, match="embedder boom"):
+            batch_recompute_vip(db_session, vip.id)
+        db_session.expire_all()
+        states = {
+            account.id: db_session.get(AccountVipScore, (account.id, vip.id)).state  # type: ignore[union-attr]
+            for account in accounts
+        }
+        assert states[calls[0]] is ScoreState.SCORED
+        assert states[calls[1]] is ScoreState.STALE
+        remaining = {account.id for account in accounts} - set(calls)
+        assert len(remaining) == 1
+        assert states[next(iter(remaining))] is ScoreState.STALE
+        assert vip.id in _lagging_vip_ids(db_session)
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_batch_recompute_happy_path_leaves_no_stale(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        vip, accounts = _three_row_setup(db)
+        batch_recompute_vip(db_session, vip.id)
+        db_session.expire_all()
+        for account in accounts:
+            row = db_session.get(AccountVipScore, (account.id, vip.id))
+            assert row is not None
+            assert row.state is ScoreState.SCORED
+            assert row.vip_config_version == vip.config_version
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_reevaluate_threshold_skips_verified_official(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        vip, _official, account, row = db.setup(threshold=0.60)
+        row.state = ScoreState.SCORED
+        row.score = 0.65
+        row.components = {"handle": 1.0, "display_name": 1.0, "metadata": 1.0, "avatar": 0.0, "bio": 0.0}
+        verified = OfficialAccount(
+            vip_id=vip.id,
+            source=account.source,
+            platform_account_id=account.platform_account_id,
+            handle=account.handle,
+            verified_at=NOW,
+        )
+        db_session.add(verified)
+        db_session.flush()
+        assert reevaluate_threshold(db_session, row) is None
+        assert _detections(db_session, account.id) == []
+
+        verified.verified_at = None
+        db_session.flush()
+        assert reevaluate_threshold(db_session, row) is not None
+        assert len(_detections(db_session, account.id)) == 1
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_threshold_reevaluate_bumps_screened_out_versions(db_session: Session) -> None:
+    from aegis.pipeline.impersonation_jobs import _lagging_vip_ids
+
+    db = _Db(db_session)
+    try:
+        vip, _official, account, row = db.setup(threshold=0.60)
+        row.state = ScoreState.SCORED
+        row.score = 0.65
+        row.components = {"handle": 1.0, "display_name": 1.0, "metadata": 1.0, "avatar": 0.0, "bio": 0.0}
+        row.vip_config_version = 1
+        screened_account = Account(
+            source=Source.X,
+            platform_account_id=f"screened-{uuid.uuid4().hex[:8]}",
+            handle="zzzzqqqq",
+            display_name="Zzz Qqq",
+            self_labels=[],
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+            profile_hash="hash-screened",
+        )
+        db_session.add(screened_account)
+        db_session.flush()
+        db.account_ids.append(screened_account.id)
+        db_session.add(
+            AccountVipScore(
+                account_id=screened_account.id,
+                vip_id=vip.id,
+                state=ScoreState.SCREENED_OUT,
+                prescreen_score=0.01,
+                components={"handle": 0.0},
+                profile_hash=screened_account.profile_hash,
+                vip_config_version=1,
+            )
+        )
+        vip.config_version = 2
+        db_session.flush()
+        reevaluate_vip_threshold(db_session, vip.id)
+        db_session.expire_all()
+        scored_row = db_session.get(AccountVipScore, (account.id, vip.id))
+        screened_row = db_session.get(AccountVipScore, (screened_account.id, vip.id))
+        assert scored_row is not None
+        assert screened_row is not None
+        assert scored_row.vip_config_version == 2
+        assert screened_row.vip_config_version == 2
+        assert screened_row.state is ScoreState.SCREENED_OUT
+        assert vip.id not in _lagging_vip_ids(db_session)
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_combined_pause_and_threshold_patch_uses_threshold_only(pg_engine) -> None:
+    with Session(pg_engine) as session:
+        db = _Db(session)
+        vip, _official, account, row = db.setup(threshold=0.70)
+        row.state = ScoreState.PARTIAL
+        row.score = 0.65
+        row.components = {"handle": 1.0, "display_name": 1.0, "metadata": 1.0, "avatar": 0.0, "bio": 0.0}
+        row.pending_since = None
+        row.vip_config_version = 1
+        vip.impersonation_threshold = 0.60
+        vip.config_version = 2
+        vip_id = vip.id
+        account_id = account.id
+        session.commit()
+
+    async def publish(job) -> None:
+        return None
+
+    worker = AnalysisWorker(publish_media_job=publish)
+    payload = {
+        "schema": 1,
+        "vip_id": str(vip_id),
+        "config_version": 2,
+        "change": "vip.monitoring_paused",
+        "changed_fields": ["impersonation_threshold", "monitoring_active"],
+    }
+    try:
+        asyncio.run(worker.handle_config_recompute(payload))
+        with Session(pg_engine) as session:
+            detections = _detections(session, account_id)
+            assert len(detections) == 1
+            assert detections[0].score == pytest.approx(0.65)
+            assert detections[0].details["components"]["avatar"] == 0.0
+            stored = session.get(AccountVipScore, (account_id, vip_id))
+            assert stored is not None
+            assert stored.state is ScoreState.PARTIAL
+            assert stored.vip_config_version == 2
+    finally:
+        with Session(pg_engine) as session:
+            db.cleanup()
+
+
+@DB_REQUIRED
+def test_official_refresh_lock_held_raises(pg_engine) -> None:
+    with Session(pg_engine) as session:
+        db = _Db(session)
+        vip, official, _account, _row = db.setup()
+        vip_id = vip.id
+        official_id = official.id
+        session.commit()
+
+    async def publish(job) -> None:
+        return None
+
+    worker = AnalysisWorker(publish_media_job=publish)
+    payload = {"schema": 1, "official_account_id": str(official_id), "avatar_ready": True, "bio_ready": True}
+    try:
+        with vip_advisory_lock(vip_id) as held:
+            assert held is True
+            with pytest.raises(RuntimeError, match="vip lock held"):
+                asyncio.run(worker.handle_account_embedded(payload))
+    finally:
+        with Session(pg_engine) as session:
+            db.cleanup()
+
+
+def test_account_embedded_handler_propagates_db_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(account_id: uuid.UUID, *, avatar_ready: bool = True, bio_ready: bool = True) -> int:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(AnalysisWorker, "_finalize_account_rows", staticmethod(boom))
+    worker = AnalysisWorker()
+    with pytest.raises(RuntimeError, match="db down"):
+        asyncio.run(
+            worker.handle_account_embedded(
+                {"schema": 1, "account_id": str(uuid.uuid4()), "avatar_ready": True, "bio_ready": True}
+            )
+        )
 
 
 @DB_REQUIRED

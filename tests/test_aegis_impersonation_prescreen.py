@@ -427,6 +427,33 @@ def test_multi_vip_rows_and_inactive_vip_skipped(db_session: Session) -> None:
 
 
 @DB_REQUIRED
+def test_pending_for_three_vips_publishes_one_job_and_finalizes_all(db_session: Session) -> None:
+    from aegis.pipeline.impersonation import finalize_account
+
+    db = _Db(db_session)
+    try:
+        vips = []
+        for _index in range(3):
+            vip = db.vip()
+            db.alias(vip)
+            db.official(vip)
+            vips.append(vip)
+        account = db.account()
+        db_session.flush()
+        jobs = run_prescreen(db_session, account, [vip.id for vip in vips], now=NOW)
+        assert len(jobs) == 1
+        assert jobs[0].account_id == account.id
+        finalize_account(db_session, account.id, avatar_ready=True, bio_ready=True)
+        rows = list(
+            db_session.execute(select(AccountVipScore).where(AccountVipScore.account_id == account.id)).scalars()
+        )
+        assert len(rows) == 3
+        assert all(row.state is ScoreState.SCORED for row in rows)
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
 def test_normalizer_persists_avatar_url_and_hashes_it(db_session: Session) -> None:
     import json
 

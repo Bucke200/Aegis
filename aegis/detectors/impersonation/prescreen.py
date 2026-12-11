@@ -331,6 +331,7 @@ def run_prescreen(
         .where(VIP.id.in_([vip.id for vip in candidates]))
     ).all()
     row_by_vip = {row_id: (row_hash, row_version) for row_id, row_hash, row_version in existing_rows}
+    job_needed = False
     for vip in candidates:
         row_profile_hash, row_config_version = row_by_vip.get(vip.id, (None, None))
         if (
@@ -378,6 +379,8 @@ def run_prescreen(
         existing.scored_at = None
         _screen_cache_store(account.id, vip.id, account.profile_hash, vip.config_version)
         if pending:
-            jobs.append(account_profile_job(account))
+            job_needed = True
+    if job_needed:
+        jobs.append(account_profile_job(account))
     session.flush()
     return jobs

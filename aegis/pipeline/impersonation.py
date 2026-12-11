@@ -333,6 +333,9 @@ def reevaluate_threshold(session: Session, row: AccountVipScore) -> Detection | 
     vip = session.get(VIP, row.vip_id)
     if account is None or vip is None:
         return None
+    context = load_vip_context(session, vip)
+    if is_official_account(account, context):
+        return None
     components = dict(row.components or {})
     discount = _parody_discount(account)
     return _emit_detection(
@@ -424,36 +427,82 @@ def official_profile_job(official: OfficialAccount) -> MediaJob:
     )
 
 
+RECOMPUTE_CHUNK_SIZE = 100
+
+
+def _job_subject_key(job: MediaJob) -> tuple[uuid.UUID | None, uuid.UUID | None]:
+    return (job.account_id, job.official_account_id)
+
+
 def batch_recompute_vip(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
     """Stale-and-batch recompute for one VIP; caller holds the advisory lock.
 
     Official embedding jobs come first for officials still missing
-    embeddings, then every row behind the current config version is
-    recomputed live from stored embeddings.
+    embeddings. Every row behind the current config version is first
+    bulk-marked ``stale`` and that mark commits, so a crash mid-batch
+    leaves the unrecomputed rows visibly stale (their config version
+    still lags, so the hourly sweeper resumes them). Rows are then
+    recomputed from stored embeddings in chunks, committing every
+    ``RECOMPUTE_CHUNK_SIZE`` rows; the per-VIP advisory lock is held on
+    its own connection by the caller across all chunks. Account-profile
+    jobs are deduplicated by account: one job embeds an account for all
+    of its VIP rows.
     """
 
     vip = session.get(VIP, vip_id)
     if vip is None:
         return []
     jobs: list[MediaJob] = []
+    seen_jobs: set[tuple[uuid.UUID | None, uuid.UUID | None]] = set()
     officials = session.execute(select(OfficialAccount).where(OfficialAccount.vip_id == vip_id)).scalars()
     for official in officials:
         if official.avatar_embedding is None or official.bio_embedding is None:
-            jobs.append(official_profile_job(official))
+            official_job = official_profile_job(official)
+            key = _job_subject_key(official_job)
+            if key not in seen_jobs:
+                seen_jobs.add(key)
+                jobs.append(official_job)
+    lagging = (AccountVipScore.vip_config_version.is_(None)) | (AccountVipScore.vip_config_version < vip.config_version)
+    session.execute(
+        update(AccountVipScore).where(AccountVipScore.vip_id == vip_id, lagging).values(state=ScoreState.STALE)
+    )
+    session.flush()
+    session.commit()
     rows = list(
         session.execute(
-            select(AccountVipScore).where(
+            select(AccountVipScore)
+            .where(
                 AccountVipScore.vip_id == vip_id,
                 (AccountVipScore.vip_config_version.is_(None))
                 | (AccountVipScore.vip_config_version < vip.config_version),
             )
+            .order_by(AccountVipScore.account_id)
         ).scalars()
     )
-    for row in rows:
-        job = recompute_row(session, row)
-        if job is not None:
-            jobs.append(job)
+    seen_accounts: set[uuid.UUID] = set()
+    processed = 0
+    try:
+        for row in rows:
+            if row.account_id in seen_accounts:
+                continue
+            seen_accounts.add(row.account_id)
+            suspect_job = recompute_row(session, row)
+            if suspect_job is not None:
+                key = _job_subject_key(suspect_job)
+                if key not in seen_jobs:
+                    seen_jobs.add(key)
+                    jobs.append(suspect_job)
+            processed += 1
+            if processed % RECOMPUTE_CHUNK_SIZE == 0:
+                session.commit()
+    except Exception:
+        try:
+            session.commit()
+        except Exception:
+            session.rollback()
+        raise
     session.flush()
+    session.commit()
     return jobs
 
 
@@ -467,7 +516,7 @@ def reevaluate_vip_threshold(session: Session, vip_id: uuid.UUID) -> int:
         session.execute(
             select(AccountVipScore).where(
                 AccountVipScore.vip_id == vip_id,
-                AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL]),
+                AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL, ScoreState.SCREENED_OUT]),
                 (AccountVipScore.vip_config_version.is_(None))
                 | (AccountVipScore.vip_config_version < vip.config_version),
             )
@@ -484,16 +533,26 @@ def refresh_vip_components(session: Session, vip_id: uuid.UUID) -> list[MediaJob
     """Recompute every score row for a VIP from stored embeddings.
 
     The caller holds the per-VIP advisory lock. Returns media jobs for
-    suspects that still need embeddings.
+    suspects that still need embeddings. This path reads only the stored
+    embedding columns (no downloads or storage reads repeat per row),
+    and each account is recomputed and enqueued at most once per run.
     """
 
     rows = list(session.execute(select(AccountVipScore).where(AccountVipScore.vip_id == vip_id)).scalars())
     jobs: list[MediaJob] = []
+    seen_accounts: set[uuid.UUID] = set()
+    seen_jobs: set[tuple[uuid.UUID | None, uuid.UUID | None]] = set()
     for row in rows:
+        if row.account_id in seen_accounts:
+            continue
+        seen_accounts.add(row.account_id)
         if row.state is ScoreState.SCREENED_OUT and (row.components or {}).get("official_exclusion"):
             continue
         job = recompute_row(session, row)
         if job is not None:
-            jobs.append(job)
+            key = _job_subject_key(job)
+            if key not in seen_jobs:
+                seen_jobs.add(key)
+                jobs.append(job)
     session.flush()
     return jobs

@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, cast
 
-from aio_pika.abc import AbstractChannel, AbstractExchange
+from aio_pika.abc import AbstractChannel, AbstractExchange, AbstractQueue
 
 ITEMS_RAW = "items.raw"
 ITEMS_NORMALIZED = "items.normalized"
@@ -27,6 +27,8 @@ WORK_QUEUES: tuple[str, ...] = (
     MEDIA_ANALYZE,
     MEDIA_ANALYZED,
     EVIDENCE_CAPTURE,
+    ACCOUNT_EMBEDDED,
+    CONFIG_RECOMPUTE,
 )
 
 PRIORITY_QUEUES: dict[str, int] = {ITEMS_NORMALIZED: 2}
@@ -127,8 +129,11 @@ class Topology:
 async def declare_topology(channel: AbstractChannel) -> Topology:
     """Declare every Aegis queue, exchange, and binding (idempotent)."""
 
+    declared_queues: dict[str, AbstractQueue] = {}
     for queue_name in WORK_QUEUES:
-        await channel.declare_queue(queue_name, durable=True, arguments=cast(Any, work_queue_arguments(queue_name)))
+        declared_queues[queue_name] = await channel.declare_queue(
+            queue_name, durable=True, arguments=cast(Any, work_queue_arguments(queue_name))
+        )
         await channel.declare_queue(dead_letter_queue(queue_name), durable=True, arguments=dict(QUORUM))
         await channel.declare_queue(
             retry_queue(queue_name),
@@ -149,11 +154,9 @@ async def declare_topology(channel: AbstractChannel) -> Topology:
             await queue.bind(incidents, routing_key)
 
     accounts = await channel.declare_exchange(EVENTS_ACCOUNTS, "topic", durable=True)
-    embedded_queue = await channel.declare_queue(ACCOUNT_EMBEDDED, durable=True, arguments=dict(QUORUM))
-    await embedded_queue.bind(accounts, ACCOUNT_EMBEDDED_ROUTING_KEY)
+    await declared_queues[ACCOUNT_EMBEDDED].bind(accounts, ACCOUNT_EMBEDDED_ROUTING_KEY)
 
     config = await channel.declare_exchange(EVENTS_CONFIG, "fanout", durable=True)
-    recompute_queue = await channel.declare_queue(CONFIG_RECOMPUTE, durable=True, arguments=dict(QUORUM))
-    await recompute_queue.bind(config)
+    await declared_queues[CONFIG_RECOMPUTE].bind(config)
 
     return Topology(incidents=incidents, accounts=accounts, config=config)

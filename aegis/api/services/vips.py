@@ -146,7 +146,7 @@ class VipService:
             self.session.flush()
         except IntegrityError as error:
             raise DuplicateVipConfigError("alias already exists") from error
-        self._bump(vip, "vip.alias_added")
+        self._bump(vip, "vip.alias_added", changed_fields=["aliases"])
         record(
             self.session,
             action="vip.alias_added",
@@ -161,7 +161,7 @@ class VipService:
         if row is None:
             raise VipNotFoundError("alias not found")
         self.session.delete(row)
-        self._bump(vip, "vip.alias_removed")
+        self._bump(vip, "vip.alias_removed", changed_fields=["aliases"])
         record(
             self.session,
             action="vip.alias_removed",
@@ -185,7 +185,7 @@ class VipService:
             self.session.flush()
         except IntegrityError as error:
             raise DuplicateVipConfigError("context keyword already exists") from error
-        self._bump(vip, "vip.context_keyword_added")
+        self._bump(vip, "vip.context_keyword_added", changed_fields=["context_keywords"])
         record(
             self.session,
             action="vip.context_keyword_added",
@@ -200,7 +200,7 @@ class VipService:
         if row is None:
             raise VipNotFoundError("context keyword not found")
         self.session.delete(row)
-        self._bump(vip, "vip.context_keyword_removed")
+        self._bump(vip, "vip.context_keyword_removed", changed_fields=["context_keywords"])
         record(
             self.session,
             action="vip.context_keyword_removed",
@@ -224,7 +224,7 @@ class VipService:
             self.session.flush()
         except IntegrityError as error:
             raise DuplicateVipConfigError("domain already exists") from error
-        self._bump(vip, "vip.domain_added")
+        self._bump(vip, "vip.domain_added", changed_fields=["domains"])
         record(
             self.session,
             action="vip.domain_added",
@@ -243,7 +243,7 @@ class VipService:
         if row is None:
             raise VipNotFoundError("domain not found")
         self.session.delete(row)
-        self._bump(vip, "vip.domain_removed")
+        self._bump(vip, "vip.domain_removed", changed_fields=["domains"])
         record(
             self.session,
             action="vip.domain_removed",
@@ -273,7 +273,7 @@ class VipService:
             self.session.flush()
         except IntegrityError as error:
             raise DuplicateVipConfigError("official account already registered for this source") from error
-        self._bump(vip, "vip.official_account_added")
+        self._bump(vip, "vip.official_account_added", changed_fields=["official_accounts"])
         record(
             self.session,
             action="vip.official_account_added",
@@ -294,7 +294,7 @@ class VipService:
             raise VipNotFoundError("official account not found")
         details = {"source": account.source.value, "handle": account.handle}
         self.session.delete(account)
-        self._bump(vip, "vip.official_account_removed")
+        self._bump(vip, "vip.official_account_removed", changed_fields=["official_accounts"])
         record(
             self.session,
             action="vip.official_account_removed",
@@ -336,7 +336,7 @@ class VipService:
         )
         self.session.add(media)
         self.session.flush()
-        self._bump(vip, "vip.reference_media_added")
+        self._bump(vip, "vip.reference_media_added", changed_fields=["reference_media"])
         record(
             self.session,
             action="vip.reference_media_added",
@@ -357,7 +357,7 @@ class VipService:
             raise VipNotFoundError("reference media not found")
         details = {"kind": media.kind.value, "object_key": media.object_key}
         self.session.delete(media)
-        self._bump(vip, "vip.reference_media_removed")
+        self._bump(vip, "vip.reference_media_removed", changed_fields=["reference_media"])
         record(
             self.session,
             action="vip.reference_media_removed",

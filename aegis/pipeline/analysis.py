@@ -444,7 +444,12 @@ class AnalysisWorker:
     async def _publish_account_profile_jobs(self, jobs: list[MediaJob]) -> None:
         if self.publish_media_job is None:
             return
+        seen: set[tuple[uuid.UUID | None, uuid.UUID | None]] = set()
         for job in jobs:
+            key = (job.account_id, job.official_account_id)
+            if key in seen:
+                continue
+            seen.add(key)
             await self.publish_media_job(job)
 
     async def handle(self, payload: dict[str, Any]) -> AnalysisOutcome:
@@ -610,6 +615,14 @@ class AnalysisWorker:
 
     @staticmethod
     def _refresh_official_vip(official_account_id: uuid.UUID) -> list[MediaJob]:
+        """Refresh one VIP after an official embedding lands.
+
+        Raises ``RuntimeError`` when the per-VIP advisory lock is held so
+        the queue consumer retries with backoff (a lock holder runs one
+        batch, which the backoff outlasts) and the event lands in the DLQ
+        visibly if retries exhaust, instead of being silently acked.
+        """
+
         with session_scope() as session:
             official = session.get(OfficialAccount, official_account_id)
             if official is None:
@@ -617,7 +630,7 @@ class AnalysisWorker:
             vip_id = official.vip_id
         with vip_advisory_lock(vip_id) as acquired:
             if not acquired:
-                return []
+                raise RuntimeError("vip lock held")
             with session_scope() as session:
                 return refresh_vip_components(session, vip_id)
 
@@ -843,14 +856,49 @@ def invalidate_cache_from_payload(cache: VipConfigCache, payload: dict[str, Any]
         clear_prescreen_cache()
 
 
-def recompute_strategy(change: str, changed_fields: list[str] | None) -> str:
-    """Map a config change to its impersonation recompute strategy."""
+STALE_BATCH_FIELDS = frozenset({"aliases", "official_accounts", "reference_media", "domains", "name"})
+THRESHOLD_FIELDS = frozenset({"impersonation_threshold"})
+_CHANGE_FIELD_BY_ACTION: dict[str, str] = {
+    "vip.alias_added": "aliases",
+    "vip.alias_removed": "aliases",
+    "vip.official_account_added": "official_accounts",
+    "vip.official_account_removed": "official_accounts",
+    "vip.reference_media_added": "reference_media",
+    "vip.reference_media_removed": "reference_media",
+    "vip.domain_added": "domains",
+    "vip.domain_removed": "domains",
+    "vip.fingerprint_added": "fingerprints",
+    "vip.fingerprint_removed": "fingerprints",
+    "vip.context_keyword_added": "context_keywords",
+    "vip.context_keyword_removed": "context_keywords",
+}
 
-    if change.startswith(("vip.alias_", "vip.official_account_", "vip.reference_media_")):
+
+def recompute_strategy(change: str, changed_fields: list[str] | None) -> str:
+    """Map a config change to its impersonation recompute strategy from changed fields.
+
+    Precedence is stale-batch over threshold over none. Fields that move
+    pre-screen or final components (aliases, official accounts,
+    reference media, domains, and the VIP name used as a display-name
+    candidate) take the stale batch path; a threshold change alone only
+    re-evaluates stored scores; fingerprint, context-keyword,
+    sensitivity, and monitoring changes do not affect impersonation
+    scores. The action string is only a fallback for legacy events that
+    carry no ``changed_fields`` (child-row actions map to their field),
+    so a combined patch actioned ``vip.monitoring_paused`` with a
+    threshold field still takes the threshold path. A bare
+    ``vip.updated`` with no field list conservatively batches.
+    """
+
+    fields = set(changed_fields or [])
+    mapped = _CHANGE_FIELD_BY_ACTION.get(change)
+    if mapped is not None:
+        fields.add(mapped)
+    if fields & STALE_BATCH_FIELDS:
         return "batch"
-    if change == "vip.updated":
-        if changed_fields is not None and set(changed_fields) <= {"impersonation_threshold", "sensitivity"}:
-            return "threshold"
+    if fields & THRESHOLD_FIELDS:
+        return "threshold"
+    if changed_fields is None and change == "vip.updated":
         return "batch"
     return "none"
 
