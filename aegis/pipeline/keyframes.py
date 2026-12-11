@@ -6,7 +6,9 @@ this fps-then-scene ordering is invented here, as the design only fixes
 "at most 1 per 2 seconds, capped at 30" — and parses sequential PNG frames
 from stdout, terminating at ``max_frames``. The subprocess runner is an
 injectable seam so unit tests fake ffmpeg entirely; real ffmpeg is only
-exercised in the stack job.
+exercised in the stack job. The primary command uses ``-vsync vfr``; ffmpeg
+8+ removed that option, so an unrecognised-option failure retries once with
+its replacement ``-fps_mode vfr``.
 """
 
 from __future__ import annotations
@@ -47,7 +49,8 @@ def _default_runner(command: list[str], timeout_seconds: float) -> bytes:
     except OSError as error:
         raise FrameExtractionError(f"ffmpeg could not be run: {error}") from error
     if completed.returncode != 0:
-        raise FrameExtractionError(f"ffmpeg failed with exit code {completed.returncode}")
+        stderr_tail = completed.stderr.decode(errors="ignore").strip()[-300:]
+        raise FrameExtractionError(f"ffmpeg failed with exit code {completed.returncode}: {stderr_tail}")
     return bytes(completed.stdout)
 
 
@@ -104,22 +107,30 @@ class FfmpegFrameExtractor:
             spool.write(data)
             spool_path = Path(spool.name)
         try:
-            command = [
-                self._ffmpeg_path,
-                "-y",
-                "-i",
-                str(spool_path),
-                "-vf",
-                self._filter(),
-                "-vsync",
-                "vfr",
-                "-f",
-                "image2pipe",
-                "-c:v",
-                "png",
-                "pipe:1",
-            ]
-            stdout = self._runner(command, self._timeout_seconds)
+            stdout = self._run(spool_path, "-vsync")
+            return parse_png_frames(stdout, max_frames=self._max_frames)
         finally:
             spool_path.unlink(missing_ok=True)
-        return parse_png_frames(stdout, max_frames=self._max_frames)
+
+    def _run(self, spool_path: Path, sync_flag: str) -> bytes:
+        command = [
+            self._ffmpeg_path,
+            "-y",
+            "-i",
+            str(spool_path),
+            "-vf",
+            self._filter(),
+            sync_flag,
+            "vfr",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "png",
+            "pipe:1",
+        ]
+        try:
+            return self._runner(command, self._timeout_seconds)
+        except FrameExtractionError as error:
+            if sync_flag != "-vsync" or ("vsync" not in str(error) and "fps_mode" not in str(error)):
+                raise
+            return self._run(spool_path, "-fps_mode")

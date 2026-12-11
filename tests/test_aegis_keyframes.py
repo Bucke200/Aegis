@@ -82,6 +82,22 @@ def test_extract_respects_custom_threshold_gap_and_cap() -> None:
     assert command[command.index("-vf") + 1] == "fps=fps=2,select='gt(scene,0.25)'"
 
 
+def test_extract_falls_back_to_fps_mode_when_vsync_unrecognized() -> None:
+    frames = [_png(3)]
+    commands: list[list[str]] = []
+
+    def runner(command: list[str], timeout: float) -> bytes:
+        commands.append(list(command))
+        if "-vsync" in command:
+            raise FrameExtractionError("ffmpeg failed: Unrecognized option 'vsync'")
+        return b"".join(frames)
+
+    extractor = FfmpegFrameExtractor(runner=runner)
+    assert extractor.extract(b"video") == frames
+    assert len(commands) == 2
+    assert "-fps_mode" in commands[1]
+
+
 def test_extract_propagates_runner_failure() -> None:
     def runner(command: list[str], timeout: float) -> bytes:
         raise FrameExtractionError("ffmpeg failed with exit code 1")
