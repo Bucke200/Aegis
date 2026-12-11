@@ -132,6 +132,12 @@ class Settings(BaseSettings):
     clamav_timeout_seconds: float = 30.0
     models_dir: str = "./models"
     repurposed_min_gap_hours: float = 72.0
+    media_ocr_enabled: bool = True
+    media_ocr_max_chars: int = 20_000
+    media_keyframe_scene_threshold: float = 0.4
+    media_keyframe_min_gap_seconds: float = 2.0
+    media_keyframe_max_frames: int = 30
+    media_keyframe_timeout_seconds: float = 120.0
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod
