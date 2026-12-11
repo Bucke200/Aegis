@@ -944,3 +944,191 @@ async def test_ocr_index_write_failure_rolls_back_aggregate(db_session: Session,
         assert _ocr_index(storage, item.id) == [sha256_hex(first), sha256_hex(second)]
     finally:
         _cleanup(db_session, sink)
+
+
+@DB_REQUIRED
+async def test_late_own_segment_reconciled_on_every_rebuild(db_session: Session, pg_engine: Engine) -> None:
+    sink: dict[str, Any] = {}
+    published: list[MediaAnalyzedEvent] = []
+    try:
+        body_a, body_b, body_c = _png_bytes(51), _png_bytes(52), _png_bytes(53)
+        body_a2, body_b2 = _png_bytes(54), _png_bytes(55)
+        sha_a, sha_b, sha_c = sha256_hex(body_a), sha256_hex(body_b), sha256_hex(body_c)
+        sha_a2, sha_b2 = sha256_hex(body_a2), sha256_hex(body_b2)
+        bodies = {
+            "https://cdn.example.invalid/late-a.png": body_a,
+            "https://cdn.example.invalid/late-b.png": body_b,
+            "https://cdn.example.invalid/late-c.png": body_c,
+            "https://cdn.example.invalid/late-a2.png": body_a2,
+            "https://cdn.example.invalid/late-b2.png": body_b2,
+        }
+        texts = {
+            sha_a: "late alpha",
+            sha_b: "late bravo",
+            sha_c: "late charlie",
+            sha_a2: "late alpha2",
+            sha_b2: "late bravo2",
+        }
+        storage = _FakeStorage()
+        failing_service = _service(
+            pg_engine, bodies=bodies, storage=storage, ocr_engine=_FailingOcrEngine(), published=published
+        )
+        ok_service = _service(
+            pg_engine, bodies=bodies, storage=storage, ocr_engine=_FakeOcrEngine(texts), published=published
+        )
+
+        item = _create_item(db_session, sink)
+        await failing_service.handle(_job_payload(item.id, "https://cdn.example.invalid/late-a.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, item.id) is None
+        assert (storage.media_bucket, f"media/{sha_a}.ocr") not in storage.objects
+        await ok_service.handle(_job_payload(item.id, "https://cdn.example.invalid/late-b.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, item.id) == "late bravo"
+        assert _ocr_index(storage, item.id) == [sha_b]
+
+        storage.put_bytes(storage.media_bucket, f"media/{sha_a}.ocr", b"late alpha")
+        await ok_service.handle(_job_payload(item.id, "https://cdn.example.invalid/late-c.png", MediaType.IMAGE))
+        aggregate = _item_ocr_text(db_session, item.id)
+        assert aggregate == "late alpha\nlate bravo\nlate charlie"
+        assert published[-1].ocr_text == aggregate
+        assert _ocr_index(storage, item.id) == [sha_a, sha_b, sha_c]
+
+        redelivered_item = _create_item(db_session, sink)
+        await failing_service.handle(
+            _job_payload(redelivered_item.id, "https://cdn.example.invalid/late-a2.png", MediaType.IMAGE)
+        )
+        await ok_service.handle(
+            _job_payload(redelivered_item.id, "https://cdn.example.invalid/late-b2.png", MediaType.IMAGE)
+        )
+        assert _item_ocr_text(db_session, redelivered_item.id) == "late bravo2"
+        assert (storage.media_bucket, f"media/{sha_a2}.ocr") not in storage.objects
+        storage.put_bytes(storage.media_bucket, f"media/{sha_a2}.ocr", b"late alpha2")
+        await ok_service.handle(
+            _job_payload(redelivered_item.id, "https://cdn.example.invalid/late-a2.png", MediaType.IMAGE)
+        )
+        assert _item_ocr_text(db_session, redelivered_item.id) == "late alpha2\nlate bravo2"
+        assert _ocr_index(storage, redelivered_item.id) == [sha_a2, sha_b2]
+    finally:
+        _cleanup(db_session, sink)
+
+
+@DB_REQUIRED
+async def test_repost_job_rebuilds_owner_item_aggregate(db_session: Session, pg_engine: Engine) -> None:
+    sink: dict[str, Any] = {}
+    published: list[MediaAnalyzedEvent] = []
+    try:
+        owner = _create_item(db_session, sink)
+        repost = _create_item(db_session, sink)
+        body = _png_bytes(61)
+        sha = sha256_hex(body)
+        text = "anchor shared segment"
+        bodies = {"https://cdn.example.invalid/anchor.png": body}
+        storage = _FakeStorage()
+        failing_service = _service(
+            pg_engine, bodies=bodies, storage=storage, ocr_engine=_FailingOcrEngine(), published=published
+        )
+        ok_service = _service(
+            pg_engine,
+            bodies=bodies,
+            storage=storage,
+            ocr_engine=_FakeOcrEngine({sha: text}),
+            published=published,
+        )
+        await failing_service.handle(_job_payload(owner.id, "https://cdn.example.invalid/anchor.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, owner.id) is None
+
+        await ok_service.handle(_job_payload(repost.id, "https://cdn.example.invalid/anchor.png", MediaType.IMAGE))
+        assert published[-1].item_id == repost.id
+        assert published[-1].ocr_text == text
+        assert _item_ocr_text(db_session, repost.id) == text
+        assert _item_ocr_text(db_session, owner.id) == text
+        assert _ocr_index(storage, owner.id) == [sha]
+        assert _ocr_index(storage, repost.id) == [sha]
+        assert [event.item_id for event in published].count(owner.id) == 1
+
+        db_session.rollback()
+        db_session.expire_all()
+        rows = db_session.execute(select(Media).where(Media.content_sha256 == sha)).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].item_id == owner.id
+    finally:
+        _cleanup(db_session, sink)
+
+
+@DB_REQUIRED
+async def test_corrupt_ocr_index_reseeds_instead_of_failing(db_session: Session, pg_engine: Engine) -> None:
+    sink: dict[str, Any] = {}
+    published: list[MediaAnalyzedEvent] = []
+    try:
+        item = _create_item(db_session, sink)
+        first, second = _png_bytes(71), _png_bytes(72)
+        sha_first, sha_second = sha256_hex(first), sha256_hex(second)
+        storage = _FakeStorage()
+        service = _service(
+            pg_engine,
+            bodies={
+                "https://cdn.example.invalid/corrupt1.png": first,
+                "https://cdn.example.invalid/corrupt2.png": second,
+            },
+            storage=storage,
+            ocr_engine=_FakeOcrEngine({sha_first: "corrupt first", sha_second: "corrupt second"}),
+            published=published,
+        )
+        await service.handle(_job_payload(item.id, "https://cdn.example.invalid/corrupt1.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, item.id) == "corrupt first"
+
+        index_key = f"media/item-{item.id}.ocr-index.json"
+        storage.put_bytes(storage.media_bucket, index_key, b"\xff\xfe{not json")
+        await service.handle(_job_payload(item.id, "https://cdn.example.invalid/corrupt2.png", MediaType.IMAGE))
+        aggregate = _item_ocr_text(db_session, item.id)
+        assert aggregate == "corrupt first\ncorrupt second"
+        assert published[-1].ocr_text == aggregate
+        assert _ocr_index(storage, item.id) == [sha_first, sha_second]
+
+        storage.put_bytes(storage.media_bucket, index_key, b'{"not": "a list"}')
+        await service.handle(_job_payload(item.id, "https://cdn.example.invalid/corrupt1.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, item.id) == "corrupt first\ncorrupt second"
+        assert _ocr_index(storage, item.id) == [sha_first, sha_second]
+    finally:
+        _cleanup(db_session, sink)
+
+
+@DB_REQUIRED
+async def test_missing_index_segment_dropped_from_rewritten_index(db_session: Session, pg_engine: Engine) -> None:
+    sink: dict[str, Any] = {}
+    published: list[MediaAnalyzedEvent] = []
+    try:
+        item = _create_item(db_session, sink)
+        first, second = _png_bytes(81), _png_bytes(82)
+        sha_first, sha_second = sha256_hex(first), sha256_hex(second)
+        storage = _FakeStorage()
+        service = _service(
+            pg_engine,
+            bodies={
+                "https://cdn.example.invalid/drop1.png": first,
+                "https://cdn.example.invalid/drop2.png": second,
+            },
+            storage=storage,
+            ocr_engine=_FakeOcrEngine({sha_first: "drop first", sha_second: "drop second"}),
+            published=published,
+        )
+        await service.handle(_job_payload(item.id, "https://cdn.example.invalid/drop1.png", MediaType.IMAGE))
+        await service.handle(_job_payload(item.id, "https://cdn.example.invalid/drop2.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, item.id) == "drop first\ndrop second"
+        assert _ocr_index(storage, item.id) == [sha_first, sha_second]
+
+        del storage.objects[(storage.media_bucket, f"media/{sha_second}.ocr")]
+        empty_service = _service(
+            pg_engine,
+            bodies={
+                "https://cdn.example.invalid/drop1.png": first,
+                "https://cdn.example.invalid/drop2.png": second,
+            },
+            storage=storage,
+            ocr_engine=_EmptyOcrEngine(),
+            published=published,
+        )
+        await empty_service.handle(_job_payload(item.id, "https://cdn.example.invalid/drop1.png", MediaType.IMAGE))
+        assert _item_ocr_text(db_session, item.id) == "drop first"
+        assert _ocr_index(storage, item.id) == [sha_first]
+    finally:
+        _cleanup(db_session, sink)
