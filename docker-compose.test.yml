@@ -7,9 +7,10 @@
 # (203.0.113.0/24), which is in neither SafeFetcher's BLOCKED_NETWORKS
 # nor Squid's blocked_dst ranges, so a fixture host attached only to
 # fixture_net resolves to a non-blocked address while traffic still
-# flows through the proxy. The capture override also adds SYS_ADMIN
-# and a larger /dev/shm: GitHub-hosted runners restrict unprivileged
-# user namespaces, which kills the Chromium zygote at launch; the
+# flows through the proxy. The capture override also adds SYS_ADMIN,
+# a larger /dev/shm and unconfined seccomp/AppArmor: GitHub-hosted
+# runners restrict unprivileged user namespaces, which kills the
+# Chromium zygote at launch under the production sandbox profile; the
 # production capture service definition is unchanged.
 
 services:
@@ -60,6 +61,9 @@ services:
     cap_add:
       - SYS_ADMIN
     shm_size: 512mb
+    security_opt: !override
+      - seccomp=unconfined
+      - apparmor=unconfined
 
 networks:
   fixture_net:
