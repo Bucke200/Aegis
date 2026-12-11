@@ -1,4 +1,9 @@
-"""Content-type allowlists shared by evidence capture and media storage."""
+"""Content-type allowlists shared by evidence capture and media storage.
+
+ItemV1 ``file`` is a catch-all: a sniffed allowlisted type is accepted
+regardless of the declared ``file`` type, and the row records the actual
+sniffed MIME type.
+"""
 
 from __future__ import annotations
 

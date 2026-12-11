@@ -11,6 +11,7 @@ signalling belongs to the fingerprinting/OCR work that follows.
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -32,7 +33,7 @@ from aegis.common.messaging import MessageContext, PermanentMessageError, QueueC
 from aegis.common.models.collected import Item, Media
 from aegis.common.models.enums import MediaType
 from aegis.common.safe_fetch import BlockedDestinationError, FetchError, FetchResult, FetchTooLargeError, SafeFetcher
-from aegis.common.storage import ObjectStorage, media_object_key, sha256_hex
+from aegis.common.storage import MissingObjectError, ObjectStorage, media_object_key, sha256_hex
 from aegis.common.topology import MEDIA_ANALYZE, declare_topology
 from aegis.pipeline.clamav import ClamAvClient, ClamScanResult
 
@@ -73,10 +74,28 @@ def sniff_content_type(data: bytes) -> str | None:
     return None
 
 
+MEDIA_OBJECT_KEY_RE = re.compile(r"media/[0-9a-f]{64}")
+
+
+def _is_content_sha_unique_violation(error: IntegrityError) -> bool:
+    """True only for a unique violation on the ``content_sha256`` constraint."""
+
+    orig = error.orig
+    code = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+    if code != "23505":
+        return False
+    diag = getattr(orig, "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None) if diag is not None else None
+    if constraint_name:
+        return "content_sha256" in str(constraint_name)
+    return "content_sha256" in str(orig)
+
+
 @dataclass(frozen=True, slots=True)
 class _Obtained:
     content: bytes
     prestored_key: str | None
+    source_url: str | None
 
 
 class MediaService:
@@ -154,6 +173,7 @@ class MediaService:
             sniffed,
             content_sha256,
             obtained.prestored_key,
+            obtained.source_url,
         )
 
     def _cap_for(self, media_type: MediaType) -> int:
@@ -176,11 +196,22 @@ class MediaService:
     async def _obtain(self, job: MediaJob, cap: int) -> _Obtained | None:
         if job.url.startswith("s3://"):
             key = self._s3_key(job)
+            try:
+                size = await asyncio.to_thread(self._storage.stat_size, self._storage.media_bucket, key)
+            except MissingObjectError as error:
+                raise PermanentMessageError(f"media object not found: {key}") from error
+            except Exception as error:
+                if getattr(error, "code", None) == "NoSuchKey":
+                    raise PermanentMessageError(f"media object not found: {key}") from error
+                raise
+            if size > cap:
+                self.log.info("skipped_oversize", item_id=str(job.item_id), size_bytes=size, cap_bytes=cap)
+                return None
             data = await asyncio.to_thread(self._storage.get_bytes, self._storage.media_bucket, key)
             if len(data) > cap:
                 self.log.info("skipped_oversize", item_id=str(job.item_id), size_bytes=len(data), cap_bytes=cap)
                 return None
-            return _Obtained(content=data, prestored_key=key)
+            return _Obtained(content=data, prestored_key=key, source_url=None)
         try:
             fetched = await self._fetcher.fetch(job.url, max_bytes=cap)
         except FetchTooLargeError:
@@ -193,20 +224,23 @@ class MediaService:
         if len(fetched.body) > cap:
             self.log.info("skipped_oversize", item_id=str(job.item_id), size_bytes=len(fetched.body), cap_bytes=cap)
             return None
-        return _Obtained(content=fetched.body, prestored_key=None)
+        return _Obtained(content=fetched.body, prestored_key=None, source_url=job.url)
 
     def _s3_key(self, job: MediaJob) -> str:
+        """Resolve and validate the pre-stored key: exactly ``media/{sha256}``."""
+
         if job.object_key:
-            return job.object_key
-        if job.content_sha256:
-            return media_object_key(job.content_sha256)
-        remainder = job.url.removeprefix("s3://").lstrip("/")
-        bucket = self._storage.media_bucket
-        if remainder.startswith(f"{bucket}/"):
-            remainder = remainder[len(bucket) + 1 :]
-        if not remainder:
-            raise PermanentMessageError(f"media job has an empty s3 object key: {job.url}")
-        return remainder
+            key = job.object_key
+        elif job.content_sha256:
+            key = media_object_key(job.content_sha256)
+        else:
+            key = job.url.removeprefix("s3://").lstrip("/")
+            bucket = self._storage.media_bucket
+            if key.startswith(f"{bucket}/"):
+                key = key[len(bucket) + 1 :]
+        if MEDIA_OBJECT_KEY_RE.fullmatch(key) is None:
+            raise PermanentMessageError(f"invalid media object key: {key!r}")
+        return key
 
     def _item_exists(self, item_id: uuid.UUID) -> bool:
         session = self._session_factory()
@@ -234,6 +268,7 @@ class MediaService:
         mime_type: str,
         content_sha256: str,
         prestored_key: str | None,
+        source_url: str | None,
     ) -> None:
         canonical_key = media_object_key(content_sha256)
         with self._transaction() as session:
@@ -261,19 +296,23 @@ class MediaService:
                 type=job.media_type,
                 mime_type=mime_type,
                 size_bytes=len(content),
-                source_url=job.url,
+                source_url=source_url,
             )
             try:
                 with session.begin_nested():
                     session.add(row)
                     session.flush()
-            except IntegrityError:
+            except IntegrityError as error:
+                if not _is_content_sha_unique_violation(error):
+                    raise
                 existing = self._media_by_sha(session, content_sha256, for_update=True)
+                if existing is None:
+                    raise
                 self.log.info(
                     "media_dedup_concurrent",
                     item_id=str(job.item_id),
                     content_sha256=content_sha256,
-                    object_key=existing.object_key if existing is not None else canonical_key,
+                    object_key=existing.object_key,
                 )
 
     @staticmethod

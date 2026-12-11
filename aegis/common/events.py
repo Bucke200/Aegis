@@ -81,7 +81,12 @@ class MediaJobKind(StrEnum):
 
 
 class MediaJob(BaseModel):
-    """A media job for the queue ``media.analyze``."""
+    """A media job for the queue ``media.analyze``.
+
+    For ``s3://`` jobs the original public URL is unknown to the worker, so
+    stored rows carry ``source_url=None``; WP-21 collector-side s3 producers
+    may add an ``original_url`` field later.
+    """
 
     model_config = ConfigDict(populate_by_name=True)
 
