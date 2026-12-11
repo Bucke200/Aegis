@@ -13,8 +13,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 import uuid
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -38,8 +43,11 @@ from aegis.common.models.ops import EvidenceCapture, EvidenceManifest, Outbox
 from aegis.common.safe_fetch import FetchError, SafeFetcher
 from aegis.common.storage import ObjectStorage
 from aegis.common.topology import EVIDENCE_CAPTURE, declare_topology
-from aegis.evidence.browser import PageCaptureResult
+from aegis.evidence.browser import PageCaptureError, PageCaptureResult, PlaywrightRenderer
 from aegis.evidence.capture import CaptureService
+
+FIXTURE_DIR = Path(__file__).parent / "fixtures" / "web"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 pytestmark = [
     pytest.mark.skipif(os.environ.get("AEGIS_INTEGRATION") != "1", reason="AEGIS_INTEGRATION is not set"),
@@ -161,7 +169,69 @@ async def test_capture_request_flows_to_manifest_v1_in_minio(db_session: Session
         db_session.commit()
 
 
-async def test_egress_proxy_refuses_metadata_and_private_destinations() -> None:
+class _QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        return None
+
+
+@pytest.fixture
+def proxy_fixture_url() -> Any:
+    handler = partial(_QuietHandler, directory=str(FIXTURE_DIR))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/index.html"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+async def _started_proxy_renderer() -> PlaywrightRenderer:
+    proxy = os.environ["CAPTURE_TEST_PROXY_URL"]
+    renderer = PlaywrightRenderer(
+        Settings(capture_egress_proxy=proxy, capture_timeout_seconds=10),
+        proxy=proxy,
+    )
+    try:
+        await renderer.start()
+    except Exception as exc:
+        pytest.skip(f"[BROWSER] Chromium is not available; run playwright install chromium: {exc}")
+    return renderer
+
+
+@pytest.mark.skipif(os.environ.get("AEGIS_INTEGRATION") != "1", reason="AEGIS_INTEGRATION is not set")
+@pytest.mark.skipif(not os.environ.get("CAPTURE_TEST_PROXY_URL"), reason="CAPTURE_TEST_PROXY_URL is not set")
+async def test_playwright_via_live_proxy_denies_loopback_destinations(proxy_fixture_url: str) -> None:
+    port = urlsplit(proxy_fixture_url).port
+    renderer = await _started_proxy_renderer()
+    try:
+        for url in (f"http://127.0.0.1:{port}/index.html", f"http://localhost:{port}/index.html"):
+            with pytest.raises(PageCaptureError):
+                await renderer.capture_page(url)
+    finally:
+        await renderer.close()
+
+
+@pytest.mark.skipif(os.environ.get("AEGIS_INTEGRATION") != "1", reason="AEGIS_INTEGRATION is not set")
+@pytest.mark.skipif(not os.environ.get("CAPTURE_TEST_PROXY_URL"), reason="CAPTURE_TEST_PROXY_URL is not set")
+async def test_playwright_via_live_proxy_captures_public_fixture() -> None:
+    public_url = os.environ.get("CAPTURE_TEST_PUBLIC_URL")
+    if not public_url:
+        pytest.skip("CAPTURE_TEST_PUBLIC_URL is not set (WP-17 fixture-web host URL)")
+    renderer = await _started_proxy_renderer()
+    try:
+        result = await renderer.capture_page(public_url)
+    finally:
+        await renderer.close()
+    assert result.screenshot[:8] == PNG_SIGNATURE
+
+
+# The SafeFetcher tests below prove SafeFetcher's local pre-proxy destination
+# checks only; they do NOT prove Squid enforcement. Live-Squid proof is owned
+# by WP-17 (see the gated Playwright-via-proxy tests above).
+async def test_safefetcher_pre_proxy_checks_refuse_metadata_and_private_destinations() -> None:
     proxy = get_settings().capture_egress_proxy
     if not proxy:
         pytest.skip("AEGIS_CAPTURE_EGRESS_PROXY is not configured for a running egress proxy")
@@ -175,7 +245,7 @@ async def test_egress_proxy_refuses_metadata_and_private_destinations() -> None:
             await fetcher.fetch(url, proxy=proxy)
 
 
-async def test_egress_proxy_public_url_or_skip_without_internet() -> None:
+async def test_safefetcher_pre_proxy_public_url_or_skip_without_internet() -> None:
     proxy = get_settings().capture_egress_proxy
     if not proxy:
         pytest.skip("AEGIS_CAPTURE_EGRESS_PROXY is not configured for a running egress proxy")
