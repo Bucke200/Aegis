@@ -18,6 +18,8 @@ from aegis.common.models.enums import (
     AlertKind,
     AlertScope,
     AliasKind,
+    CaptureStatus,
+    CaptureTrigger,
     DigestInterval,
     FingerprintKind,
     IncidentEventType,
@@ -335,6 +337,39 @@ class EvidenceArtifactRead(BaseModel):
     sha256: str
     size: int
     captured_at: datetime
+
+
+class EvidenceManifestRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    incident_id: uuid.UUID
+    version: int
+    manifest_sha256: str
+    prev_manifest_sha256: str | None
+    created_at: datetime
+
+
+class EvidenceCaptureRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    incident_id: uuid.UUID
+    request_id: uuid.UUID
+    trigger: CaptureTrigger
+    status: CaptureStatus
+    attempts: int
+    last_error: str | None
+    manifest_version: int | None
+    requested_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
+class EvidenceDetailResponse(BaseModel):
+    incident_id: uuid.UUID
+    artifacts: list[EvidenceArtifactRead]
+    manifests: list[EvidenceManifestRead]
+    captures: list[EvidenceCaptureRead]
 
 
 class CampaignSummary(BaseModel):
