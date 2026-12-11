@@ -192,6 +192,10 @@ async def test_real_clamav_rejects_eicar(db_session: Session, pg_engine: Engine)
     body = PNG_BYTES + EICAR_BYTES
     sha = sha256_hex(body)
     prestored_key = media_object_key(sha)
+    # The infected pre-stored object remains in aegis-media unreferenced by any
+    # media row (never served; WP-09 only serves row-linked artifacts); its
+    # prune lifecycle is operator responsibility, and it is deliberately not
+    # deleted on FOUND (evidence preservation).
     storage.put_bytes(storage.media_bucket, prestored_key, body, content_type="image/png")
     service = MediaService(
         fetcher=_UnusedFetcher(),

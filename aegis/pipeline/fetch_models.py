@@ -4,12 +4,13 @@ Each model is skipped when its marker file is already present, so a populated
 ``models_dir`` makes ``make fetch-models`` safe to run offline. Heavy libraries
 are imported lazily inside the downloaders; the skip path needs none of them.
 
-Weights are staged in the models volume. The toxicity loader passes
+Weights are staged in the models volume. Toxicity and sentence embeddings
+use the Hugging Face cache layout (``cache_dir``); the toxicity loader passes
 ``cache_dir`` (via ``model_kwargs``) pointing at the staged toxicity snapshot
-when that directory is present (see ``aegis.detectors.toxicity``); runtime
-loaders for OpenCLIP,
-PaddleOCR, and sentence embeddings do not exist yet and will opt in to these
-staged directories in WP-21/22 (media) and WP-25 (embedding).
+when that directory is present (see ``aegis.detectors.toxicity``), so the
+WP-25 sentence-embedding loader can use ``cache_dir`` symmetrically. OpenCLIP
+and PaddleOCR use local directories; their runtime loaders do not exist yet
+and will opt in to these staged directories in WP-21/22 (media).
 """
 
 from __future__ import annotations
@@ -61,6 +62,20 @@ def _paddle_default_cache_home() -> Path:
     return Path.home() / ".paddleocr"
 
 
+def _relative_files(target: Path) -> set[Path]:
+    if not target.exists():
+        return set()
+    return {path.relative_to(target) for path in target.rglob("*") if path.is_file()}
+
+
+def _has_new_payload(target: Path, before: set[Path]) -> bool:
+    return any(
+        (target / relative).stat().st_size > 0
+        for relative in _relative_files(target) - before
+        if relative.name != MARKER_NAME
+    )
+
+
 def _download_paddleocr(lang: str) -> Callable[[Path], None]:
     """Download PaddleOCR models into ``target`` via its cache-base env vars.
 
@@ -70,53 +85,58 @@ def _download_paddleocr(lang: str) -> Callable[[Path], None]:
     model dirs under ``BASE_DIR/whl/...``; it has no paddlex dependency and
     does not honour ``PADDLE_PDX_CACHE_HOME``, which is also set so
     PaddleX-based builds write to the same target. Both vars are set before
-    ``paddleocr`` is imported. When the target is still empty after
-    construction (for example the module was already imported elsewhere in
-    the process), files newly written under the default cache are copied
-    into ``target``. The result is verified to hold payload files.
+    ``paddleocr`` is imported, and the cached ``paddleocr.paddleocr`` module
+    global ``BASE_DIR`` is reset to ``target`` before each construction when
+    present, because a second language in the same process would otherwise
+    write under the first language's frozen import-time value. When no new
+    files land in ``target`` after construction (for example the module was
+    already imported elsewhere in the process), files newly written under
+    the default cache are copied into ``target``. Verification requires new
+    payload files, so pre-existing files alone do not pass.
     """
 
     def download(target: Path) -> None:
         target.mkdir(parents=True, exist_ok=True)
         default_home = _paddle_default_cache_home()
-        before = (
-            {path.relative_to(default_home) for path in default_home.rglob("*") if path.is_file()}
-            if default_home.exists()
-            else set()
-        )
+        before_default = _relative_files(default_home)
+        before_target = _relative_files(target)
         previous = {name: os.environ.get(name) for name in PADDLE_CACHE_HOME_ENVS}
         for name in PADDLE_CACHE_HOME_ENVS:
             os.environ[name] = str(target)
+        paddle_module: object | None = None
+        module_had_base_dir = False
+        previous_base_dir: object = None
         try:
             paddleocr = importlib.import_module("paddleocr")
+            try:
+                paddle_module = importlib.import_module("paddleocr.paddleocr")
+            except ImportError:
+                paddle_module = None
+            if paddle_module is not None and hasattr(paddle_module, "BASE_DIR"):
+                module_had_base_dir = True
+                previous_base_dir = getattr(paddle_module, "BASE_DIR")  # noqa: B009
+                setattr(paddle_module, "BASE_DIR", str(target))  # noqa: B010
             paddleocr.PaddleOCR(lang=lang, use_gpu=False)
         finally:
+            if module_had_base_dir and paddle_module is not None:
+                setattr(paddle_module, "BASE_DIR", previous_base_dir)  # noqa: B010
             for name, value in previous.items():
                 if value is None:
                     os.environ.pop(name, None)
                 else:
                     os.environ[name] = value
-        if not _has_payload(target) and default_home.exists():
+        if not _has_new_payload(target, before_target) and default_home.exists():
             for path in sorted(default_home.rglob("*")):
                 if not path.is_file():
                     continue
                 relative = path.relative_to(default_home)
-                if relative in before:
+                if relative in before_default:
                     continue
                 destination = target / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, destination)
-        _verify_downloaded(target, f"paddleocr-{lang}")
-
-    return download
-
-
-def _download_huggingface(repo_id: str) -> Callable[[Path], None]:
-    def download(target: Path) -> None:
-        hub = importlib.import_module("huggingface_hub")
-        snapshot_download = hub.snapshot_download
-        target.mkdir(parents=True, exist_ok=True)
-        snapshot_download(repo_id=repo_id, local_dir=str(target))
+        if not _has_new_payload(target, before_target):
+            raise RuntimeError(f"download for paddleocr-{lang} produced no files in {target}")
 
     return download
 
@@ -141,7 +161,7 @@ def model_specs(toxicity_model: str) -> tuple[ModelSpec, ...]:
         ModelSpec("paddleocr-en", "paddleocr-en", _download_paddleocr("en")),
         ModelSpec("paddleocr-hi", "paddleocr-hi", _download_paddleocr("hi")),
         ModelSpec("toxicity-xlm-r", "toxicity-xlm-r", _download_huggingface_cached(toxicity_model)),
-        ModelSpec("sentence-embedding", "sentence-embedding", _download_huggingface(SENTENCE_EMBEDDING_MODEL)),
+        ModelSpec("sentence-embedding", "sentence-embedding", _download_huggingface_cached(SENTENCE_EMBEDDING_MODEL)),
     )
 
 

@@ -493,6 +493,86 @@ def test_paddleocr_download_lands_in_target_and_writes_marker(tmp_path: Path, mo
         assert (target / MARKER_NAME).exists()
 
 
+def test_paddleocr_second_language_lands_in_own_target_with_frozen_module_base_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PADDLE_OCR_BASE_DIR", str(tmp_path / "paddleocr-en"))
+    monkeypatch.setenv("PADDLE_PDX_CACHE_HOME", str(tmp_path / "paddleocr-en"))
+    paddle_module = types.ModuleType("paddleocr.paddleocr")
+    paddle_module.BASE_DIR = os.environ["PADDLE_OCR_BASE_DIR"]  # type: ignore[attr-defined]
+
+    class FakePaddleOCR:
+        def __init__(self, lang: str | None = None, use_gpu: bool = False) -> None:
+            model_path = Path(paddle_module.BASE_DIR) / "whl" / f"model-{lang}.pdparams"  # type: ignore[attr-defined]
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            model_path.write_bytes(b"weights")
+
+    paddle_module.PaddleOCR = FakePaddleOCR  # type: ignore[attr-defined]
+    stub = types.ModuleType("paddleocr")
+    stub.PaddleOCR = FakePaddleOCR  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "paddleocr", stub)
+    monkeypatch.setitem(sys.modules, "paddleocr.paddleocr", paddle_module)
+    default_home = tmp_path / "default-cache"
+    default_home.mkdir()
+    monkeypatch.setattr(fetch_models_module, "_paddle_default_cache_home", lambda: default_home)
+    calls: list[str] = []
+    fetched = fetch_models(tmp_path, toxicity_model="m", downloaders=_non_paddle_downloaders(calls))
+    assert fetched == [spec.name for spec in model_specs("m")]
+    assert (tmp_path / "paddleocr-en" / "whl" / "model-en.pdparams").read_bytes() == b"weights"
+    assert (tmp_path / "paddleocr-hi" / "whl" / "model-hi.pdparams").read_bytes() == b"weights"
+    assert not (tmp_path / "paddleocr-en" / "whl" / "model-hi.pdparams").exists()
+    assert not (tmp_path / "paddleocr-hi" / "whl" / "model-en.pdparams").exists()
+    for lang in ("en", "hi"):
+        assert (tmp_path / f"paddleocr-{lang}" / MARKER_NAME).exists()
+
+
+def test_paddleocr_junk_in_target_without_new_files_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for lang in ("en", "hi"):
+        target = tmp_path / f"paddleocr-{lang}"
+        target.mkdir(parents=True)
+        (target / "junk.txt").write_bytes(b"junk")
+
+    class FakePaddleOCR:
+        def __init__(self, lang: str | None = None, use_gpu: bool = False) -> None:
+            pass
+
+    stub = types.ModuleType("paddleocr")
+    stub.PaddleOCR = FakePaddleOCR  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "paddleocr", stub)
+    default_home = tmp_path / "default-cache"
+    default_home.mkdir()
+    monkeypatch.setattr(fetch_models_module, "_paddle_default_cache_home", lambda: default_home)
+    calls: list[str] = []
+    with pytest.raises(RuntimeError, match="paddleocr-en"):
+        fetch_models(tmp_path, toxicity_model="m", downloaders=_non_paddle_downloaders(calls))
+    assert calls == ["openclip-vit-b-32", "toxicity-xlm-r", "sentence-embedding"]
+    for lang in ("en", "hi"):
+        assert not (tmp_path / f"paddleocr-{lang}" / MARKER_NAME).exists()
+
+
+def test_sentence_embedding_download_uses_cache_dir_not_local_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def snapshot_download(repo_id: str, **kwargs: Any) -> str:
+        captured.append({"repo_id": repo_id, **kwargs})
+        target = Path(kwargs.get("cache_dir") or kwargs["local_dir"])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "weights.bin").write_bytes(b"weights")
+        return str(target)
+
+    stub = types.ModuleType("huggingface_hub")
+    stub.snapshot_download = snapshot_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", stub)
+    spec = next(item for item in model_specs("m") if item.name == "sentence-embedding")
+    spec.download(tmp_path / "sentence-embedding")
+    assert captured == [
+        {"repo_id": fetch_models_module.SENTENCE_EMBEDDING_MODEL, "cache_dir": str(tmp_path / "sentence-embedding")}
+    ]
+    assert "local_dir" not in captured[0]
+
+
 def test_paddleocr_falls_back_to_copying_from_default_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     default_home = tmp_path / "default-cache"
     default_home.mkdir()
