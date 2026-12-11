@@ -7,6 +7,7 @@ and treat ``None`` as "toxicity unavailable".
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Protocol
 
 from aegis.common.config import get_settings
@@ -14,6 +15,7 @@ from aegis.common.logging import get_logger
 
 TOXICITY_DETECTOR = "text_toxicity"
 DEFAULT_TOXICITY_MODEL = "unitary/multilingual-toxic-xlm-roberta"
+TOXICITY_SNAPSHOT_DIR = "toxicity-xlm-r"
 
 _log = get_logger(__name__)
 _scorer: TransformersToxicityScorer | None = None
@@ -36,7 +38,11 @@ class TransformersToxicityScorer:
 
         settings = get_settings()
         self.model_version = model or settings.toxicity_model or DEFAULT_TOXICITY_MODEL
-        self._pipeline = pipeline("text-classification", model=self.model_version, top_k=None)
+        pipeline_kwargs: dict[str, Any] = {}
+        snapshot_dir = Path(settings.models_dir) / TOXICITY_SNAPSHOT_DIR
+        if snapshot_dir.exists():
+            pipeline_kwargs["model_kwargs"] = {"cache_dir": str(snapshot_dir)}
+        self._pipeline = pipeline("text-classification", model=self.model_version, top_k=None, **pipeline_kwargs)
 
     def score(self, text: str) -> float:
         results = self._pipeline(text[:2000])

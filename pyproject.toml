@@ -71,6 +71,7 @@ media = [
     "imagehash>=4.3,<5",
     "open-clip-torch>=2.29,<3",
     "paddleocr>=2.9,<3",
+    "paddlepaddle>=3,<4",
     "sentence-transformers>=3.3,<7",
 ]
 capture = [
