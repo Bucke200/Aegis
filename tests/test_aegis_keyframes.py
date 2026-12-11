@@ -39,6 +39,8 @@ def test_extract_builds_fps_then_scene_command_and_spools_bytes() -> None:
     assert command[0] == "ffmpeg"
     assert command[command.index("-vf") + 1] == "fps=fps=0.5,select='gt(scene,0.4)'"
     assert command[command.index("-vsync") + 1] == "vfr"
+    assert command[command.index("-frames:v") + 1] == "30"
+    assert command.index("-frames:v") < command.index("-f")
     assert command[command.index("-f") + 1] == "image2pipe"
     assert command[command.index("-c:v") + 1] == "png"
     assert captured["timeout"] == pytest.approx(120.0)
@@ -80,6 +82,7 @@ def test_extract_respects_custom_threshold_gap_and_cap() -> None:
     assert result == frames[:2]
     command: list[str] = captured["command"]
     assert command[command.index("-vf") + 1] == "fps=fps=2,select='gt(scene,0.25)'"
+    assert command[command.index("-frames:v") + 1] == "2"
 
 
 def test_extract_falls_back_to_fps_mode_when_vsync_unrecognized() -> None:
@@ -96,6 +99,8 @@ def test_extract_falls_back_to_fps_mode_when_vsync_unrecognized() -> None:
     assert extractor.extract(b"video") == frames
     assert len(commands) == 2
     assert "-fps_mode" in commands[1]
+    assert commands[0][commands[0].index("-frames:v") + 1] == "30"
+    assert commands[1][commands[1].index("-frames:v") + 1] == "30"
 
 
 def test_extract_propagates_runner_failure() -> None:

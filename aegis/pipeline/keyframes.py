@@ -4,7 +4,8 @@
 temp file, runs ffmpeg with ``fps`` quantisation before scene selection —
 this fps-then-scene ordering is invented here, as the design only fixes
 "at most 1 per 2 seconds, capped at 30" — and parses sequential PNG frames
-from stdout, terminating at ``max_frames``. The subprocess runner is an
+from stdout. ``-frames:v`` makes ffmpeg itself stop at ``max_frames`` so the
+buffered stdout stays bounded; the parse cap is only a backstop. The subprocess runner is an
 injectable seam so unit tests fake ffmpeg entirely; real ffmpeg is only
 exercised in the stack job. The primary command uses ``-vsync vfr``; ffmpeg
 8+ removed that option, so an unrecognised-option failure retries once with
@@ -122,6 +123,8 @@ class FfmpegFrameExtractor:
             self._filter(),
             sync_flag,
             "vfr",
+            "-frames:v",
+            str(self._max_frames),
             "-f",
             "image2pipe",
             "-c:v",
