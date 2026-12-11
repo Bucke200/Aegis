@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 
 import { fetchSourceHealth } from '../api/sources'
 import type { SourceHealthStatus } from '../api/types'
@@ -28,11 +29,39 @@ const BADNESS: Record<SourceHealthStatus, number> = {
 
 export function SourceHealthIndicator() {
   const [open, setOpen] = useState(false)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const location = useLocation()
   const query = useQuery({
     queryKey: ['source-health'],
     queryFn: fetchSourceHealth,
     refetchInterval: 60_000,
   })
+
+  useEffect(() => {
+    setOpen(false)
+  }, [location.pathname])
+
+  useEffect(() => {
+    if (!open) {
+      return
+    }
+    const handleMouseDown = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleMouseDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [open])
 
   if (query.isError) {
     return (
@@ -63,7 +92,7 @@ export function SourceHealthIndicator() {
   }
 
   return (
-    <div className="relative">
+    <div ref={containerRef} className="relative">
       <button
         type="button"
         aria-expanded={open}
