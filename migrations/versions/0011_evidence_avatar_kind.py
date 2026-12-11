@@ -1,7 +1,9 @@
 """Admit the avatar evidence kind.
 
-Downgrade deletes avatar artifact rows before the old check constraint is
-restored; the underlying objects remain under governance retention.
+Downgrade deletes avatar artifact rows, which cascades to custody_log rows
+referencing them, before the old check constraint is restored; manifest files
+keep dangling references to the deleted artifacts while the underlying
+objects remain under governance retention.
 
 Revision ID: 0011_evidence_avatar_kind
 Revises: 0010_alert_delivery_bundle
