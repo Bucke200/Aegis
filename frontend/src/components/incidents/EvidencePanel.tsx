@@ -29,7 +29,22 @@ function triggerDownload(result: BlobResult, fallbackFilename: string): void {
   document.body.appendChild(link)
   link.click()
   link.remove()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+type PreviewMediaKind = 'image' | 'video' | 'unavailable'
+
+function previewMediaKind(artifactKind: string, blobType: string): PreviewMediaKind {
+  if (blobType.startsWith('image/')) {
+    return 'image'
+  }
+  if (blobType.startsWith('video/')) {
+    return 'video'
+  }
+  if (!blobType && (artifactKind === 'screenshot' || artifactKind === 'avatar')) {
+    return 'image'
+  }
+  return 'unavailable'
 }
 
 function errorMessage(caught: unknown, fallback: string): string {
@@ -40,12 +55,18 @@ export function EvidencePanel({ incidentId }: { incidentId: string }) {
   const { role } = useAuth()
   const canExport = canEditIncidents(role)
   const [error, setError] = useState<string | null>(null)
-  const [preview, setPreview] = useState<{ artifactId: string; kind: string; url: string } | null>(null)
+  const [preview, setPreview] = useState<{
+    artifactId: string
+    kind: string
+    url: string
+    mediaKind: PreviewMediaKind
+  } | null>(null)
   const [previewingId, setPreviewingId] = useState<string | null>(null)
   const [downloadingId, setDownloadingId] = useState<string | null>(null)
   const [downloadingManifestVersion, setDownloadingManifestVersion] = useState<number | null>(null)
   const [exporting, setExporting] = useState(false)
   const previewUrlRef = useRef<string | null>(null)
+  const previewRequestRef = useRef(0)
 
   const query = useQuery({
     queryKey: ['incident', incidentId, 'evidence'],
@@ -55,6 +76,7 @@ export function EvidencePanel({ incidentId }: { incidentId: string }) {
 
   useEffect(() => {
     return () => {
+      previewRequestRef.current += 1
       if (previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current)
         previewUrlRef.current = null
@@ -63,28 +85,46 @@ export function EvidencePanel({ incidentId }: { incidentId: string }) {
   }, [])
 
   const closePreview = () => {
+    previewRequestRef.current += 1
     if (previewUrlRef.current) {
       URL.revokeObjectURL(previewUrlRef.current)
       previewUrlRef.current = null
     }
     setPreview(null)
+    setPreviewingId(null)
   }
 
   const handlePreview = async (artifact: EvidenceArtifact) => {
+    const requestId = (previewRequestRef.current += 1)
     setPreviewingId(artifact.id)
     setError(null)
     try {
-      const result = await fetchArtifactBlob(artifact.id, 'inline')
+      const result = await fetchArtifactBlob(artifact.id, 'inline', artifact)
+      const url = URL.createObjectURL(result.blob)
+      if (requestId !== previewRequestRef.current) {
+        URL.revokeObjectURL(url)
+        return
+      }
       if (previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current)
+        previewUrlRef.current = null
       }
-      const url = URL.createObjectURL(result.blob)
-      previewUrlRef.current = url
-      setPreview({ artifactId: artifact.id, kind: artifact.kind, url })
+      const mediaKind = previewMediaKind(artifact.kind, result.blob.type)
+      if (mediaKind === 'unavailable') {
+        URL.revokeObjectURL(url)
+        setPreview({ artifactId: artifact.id, kind: artifact.kind, url: '', mediaKind })
+      } else {
+        previewUrlRef.current = url
+        setPreview({ artifactId: artifact.id, kind: artifact.kind, url, mediaKind })
+      }
     } catch (caught) {
-      setError(errorMessage(caught, 'Could not preview the artifact'))
+      if (requestId === previewRequestRef.current) {
+        setError(errorMessage(caught, 'Could not preview the artifact'))
+      }
     } finally {
-      setPreviewingId(null)
+      if (requestId === previewRequestRef.current) {
+        setPreviewingId(null)
+      }
     }
   }
 
@@ -92,7 +132,7 @@ export function EvidencePanel({ incidentId }: { incidentId: string }) {
     setDownloadingId(artifact.id)
     setError(null)
     try {
-      const result = await fetchArtifactBlob(artifact.id, 'attachment')
+      const result = await fetchArtifactBlob(artifact.id, 'attachment', artifact)
       triggerDownload(result, `artifact-${artifact.id}`)
     } catch (caught) {
       setError(errorMessage(caught, 'Could not download the artifact'))
@@ -208,7 +248,18 @@ export function EvidencePanel({ incidentId }: { incidentId: string }) {
                 </div>
                 {preview && preview.artifactId === artifact.id ? (
                   <div className="mt-2 space-y-2">
-                    <img src={preview.url} alt={`${artifact.kind} preview`} className="max-h-96 w-full rounded border border-slate-200 object-contain" />
+                    {preview.mediaKind === 'image' ? (
+                      <img src={preview.url} alt={`${artifact.kind} preview`} className="max-h-96 w-full rounded border border-slate-200 object-contain" />
+                    ) : preview.mediaKind === 'video' ? (
+                      <video
+                        controls
+                        src={preview.url}
+                        aria-label={`${artifact.kind} preview`}
+                        className="max-h-96 w-full rounded border border-slate-200 object-contain"
+                      />
+                    ) : (
+                      <p className="text-slate-500">Preview unavailable for this file type.</p>
+                    )}
                     <button
                       type="button"
                       onClick={closePreview}

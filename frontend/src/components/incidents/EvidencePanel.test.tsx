@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -84,6 +84,20 @@ const detail: EvidenceDetail = {
   ],
 }
 
+const mediaDetail: EvidenceDetail = {
+  ...detail,
+  artifacts: [
+    {
+      id: 'artifact-media',
+      kind: 'media',
+      object_key: 'evidence/clip.mp4',
+      sha256: '99998888777766665555',
+      size: 4096,
+      captured_at: '2026-10-05T12:00:06Z',
+    },
+  ],
+}
+
 function meFor(role: UserRole): MeResponse {
   return {
     user: {
@@ -145,7 +159,11 @@ describe('EvidencePanel', () => {
     const preview = await screen.findByRole('button', { name: 'Preview' })
     await user.click(preview)
 
-    expect(fetchArtifactBlob).toHaveBeenCalledWith('artifact-shot', 'inline')
+    expect(fetchArtifactBlob).toHaveBeenCalledWith(
+      'artifact-shot',
+      'inline',
+      expect.objectContaining({ id: 'artifact-shot', kind: 'screenshot' }),
+    )
     const img = await screen.findByAltText('screenshot preview')
     expect(img).toHaveAttribute('src', 'blob:preview-1')
 
@@ -171,7 +189,13 @@ describe('EvidencePanel', () => {
 
     const downloadButtons = await screen.findAllByRole('button', { name: 'Download' })
     await user.click(downloadButtons[1])
-    await waitFor(() => expect(fetchArtifactBlob).toHaveBeenCalledWith('artifact-html', 'attachment'))
+    await waitFor(() =>
+      expect(fetchArtifactBlob).toHaveBeenCalledWith(
+        'artifact-html',
+        'attachment',
+        expect.objectContaining({ id: 'artifact-html', kind: 'html' }),
+      ),
+    )
 
     await user.click(screen.getByRole('button', { name: 'Download JSON' }))
     await waitFor(() => expect(fetchManifestBlob).toHaveBeenCalledWith('incident-1', 2))
@@ -186,6 +210,110 @@ describe('EvidencePanel', () => {
     const button = await screen.findByRole('button', { name: 'Export evidence' })
     expect(button).toBeDisabled()
     expect(screen.getByText(/Analysts and above/)).toBeInTheDocument()
+  })
+
+  it('previews video media with a video element and no img', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchEvidenceDetail).mockResolvedValue(mediaDetail)
+    vi.mocked(fetchArtifactBlob).mockResolvedValue({
+      blob: new Blob(['bytes'], { type: 'video/mp4' }),
+      filename: 'clip.mp4',
+    })
+    const { container } = renderPanel('analyst')
+
+    await user.click(await screen.findByRole('button', { name: 'Preview' }))
+
+    const video = await waitFor(() => {
+      const element = container.querySelector('video')
+      expect(element).not.toBeNull()
+      return element as HTMLVideoElement
+    })
+    expect(video).toHaveAttribute('src', 'blob:preview-1')
+    expect(screen.queryByAltText('media preview')).not.toBeInTheDocument()
+    expect(container.querySelector('img')).toBeNull()
+  })
+
+  it('previews image media with an img element', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchEvidenceDetail).mockResolvedValue(mediaDetail)
+    vi.mocked(fetchArtifactBlob).mockResolvedValue({
+      blob: new Blob(['bytes'], { type: 'image/png' }),
+      filename: 'clip.png',
+    })
+    const { container } = renderPanel('analyst')
+
+    await user.click(await screen.findByRole('button', { name: 'Preview' }))
+
+    expect(await screen.findByAltText('media preview')).toHaveAttribute('src', 'blob:preview-1')
+    expect(container.querySelector('video')).toBeNull()
+  })
+
+  it('shows preview unavailable for an unsupported media blob type', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchEvidenceDetail).mockResolvedValue(mediaDetail)
+    vi.mocked(fetchArtifactBlob).mockResolvedValue({
+      blob: new Blob(['bytes'], { type: 'application/pdf' }),
+      filename: 'clip.pdf',
+    })
+    const { container } = renderPanel('analyst')
+
+    await user.click(await screen.findByRole('button', { name: 'Preview' }))
+
+    expect(await screen.findByText(/preview unavailable/i)).toBeInTheDocument()
+    expect(container.querySelector('img')).toBeNull()
+    expect(container.querySelector('video')).toBeNull()
+  })
+
+  it('defers revoking the download blob URL until 1000ms after the click', async () => {
+    vi.useFakeTimers()
+    try {
+      renderPanel('analyst')
+      const flush = async () => {
+        for (let i = 0; i < 25; i += 1) {
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1)
+          })
+        }
+      }
+      await flush()
+
+      fireEvent.click(screen.getAllByRole('button', { name: 'Download' })[0])
+      await flush()
+
+      expect(fetchArtifactBlob).toHaveBeenCalledWith(
+        'artifact-shot',
+        'attachment',
+        expect.objectContaining({ id: 'artifact-shot', kind: 'screenshot' }),
+      )
+      expect(URL.createObjectURL).toHaveBeenCalled()
+      expect(URL.revokeObjectURL).not.toHaveBeenCalledWith('blob:preview-1')
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000)
+      })
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview-1')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('revokes the blob URL and renders nothing when a preview fetch resolves after unmount', async () => {
+    const user = userEvent.setup()
+    let resolveBlob: (result: { blob: Blob; filename?: string }) => void = () => {}
+    vi.mocked(fetchArtifactBlob).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveBlob = resolve
+        }),
+    )
+    const { unmount } = renderPanel('analyst')
+
+    await user.click(await screen.findByRole('button', { name: 'Preview' }))
+    unmount()
+    resolveBlob({ blob: new Blob(['bytes'], { type: 'image/png' }) })
+
+    await waitFor(() => expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview-1'))
+    expect(screen.queryByAltText('screenshot preview')).not.toBeInTheDocument()
   })
 
   it('shows empty states when there are no captures or artifacts', async () => {

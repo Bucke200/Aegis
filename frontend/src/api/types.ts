@@ -205,6 +205,7 @@ export interface EvidenceArtifact {
   sha256: string
   size: number
   captured_at: string
+  content_type?: string | null
 }
 
 export interface CampaignSummary {
