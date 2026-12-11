@@ -5,6 +5,7 @@ import { useIncidentSocket } from '../hooks/useIncidentSocket'
 import { canEditIncidents, ROLE_LABELS } from '../lib/format'
 import { MfaDialog } from './MfaDialog'
 import { ProfileDialog } from './ProfileDialog'
+import { SourceHealthIndicator } from './SourceHealthIndicator'
 
 function navClass({ isActive }: { isActive: boolean }): string {
   return `rounded px-3 py-1.5 text-sm font-medium ${
@@ -50,6 +51,7 @@ export function AppShell() {
               <span className={`h-2 w-2 rounded-full ${connected ? 'bg-emerald-500' : 'bg-amber-500'}`} />
               {connected ? 'Live' : 'Reconnecting'}
             </span>
+            <SourceHealthIndicator />
             <MfaDialog />
             <ProfileDialog />
             <span className="text-sm text-slate-600">{user?.display_name ?? user?.email}</span>
