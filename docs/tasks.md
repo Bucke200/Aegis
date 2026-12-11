@@ -199,13 +199,13 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Capture raw payload, full-page screenshot, HTML, original media, and an account snapshot for item incidents; build the account-incident capture path now (profile page screenshot and HTML, avatar, account snapshot at creation, then each attached item as it arrives), exercised end-to-end once 13.4 lands; retry with backoff; record final failures on the incident
   - _Requirements: 13.1, 13.6_
 
-- [ ] 10.2 Build manifests, custody log, and export
+- [x] 10.2 Build manifests, custody log, and export
   - Hash every artifact and write a versioned manifest whose file content includes `version` and `prev_manifest_sha256`; each later capture for the same incident writes a new version chained to the previous one; store manifest hashes in Postgres; log every view, download, and export to the custody log (exactly one of artifact or manifest per row)
   - Export a ZIP containing a PDF summary, artifacts, every manifest version, and `VERIFY.md` explaining how to check artifact hashes and walk the manifest chain
   - Tests: tampering with any exported artifact, or with any earlier manifest version, fails verification
   - _Requirements: 13.2, 13.3, 13.4, 13.5_
 
-- [ ] 10.3 Implement source-removed checks
+- [x] 10.3 Implement source-removed checks
   - Re-fetch high-or-above incidents at 1 hour, 24 hours, and 7 days; mark them `source_removed`; keep the evidence accessible
   - _Requirements: 13.7_
 
