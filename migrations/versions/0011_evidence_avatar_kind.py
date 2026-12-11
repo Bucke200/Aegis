@@ -1,5 +1,8 @@
 """Admit the avatar evidence kind.
 
+Downgrade deletes avatar artifact rows before the old check constraint is
+restored; the underlying objects remain under governance retention.
+
 Revision ID: 0011_evidence_avatar_kind
 Revises: 0010_alert_delivery_bundle
 Create Date: 2026-12-11

@@ -193,7 +193,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - _Requirements: 17.1, 17.2, 17.3_
 
 - [ ] 10. Evidence capture
-- [ ] 10.1 Build the sandboxed capture service
+- [x] 10.1 Build the sandboxed capture service
   - Add the `capture` Compose service (the `capture` image target) plus the egress proxy, both behind a Compose profile until this task lands
   - Run Playwright (Python) in an isolated container with a fresh context per capture, a timeout, and an egress proxy that blocks private and metadata ranges
   - Capture raw payload, full-page screenshot, HTML, original media, and an account snapshot for item incidents; build the account-incident capture path now (profile page screenshot and HTML, avatar, account snapshot at creation, then each attached item as it arrives), exercised end-to-end once 13.4 lands; retry with backoff; record final failures on the incident
