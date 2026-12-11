@@ -46,16 +46,27 @@ DB_REQUIRED = pytest.mark.skipif(
 )
 
 
-def _media_payload(item_id: uuid.UUID, *, created: bool = True) -> dict[str, Any]:
-    return {
+def _media_payload(
+    item_id: uuid.UUID,
+    *,
+    created: bool = True,
+    source: Any = None,
+    media: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "item_id": str(item_id),
         "created": created,
         "rescore": False,
-        "media": [
+        "media": media
+        if media is not None
+        else [
             {"url": "https://cdn.example.invalid/one.png", "type": "image", "platform_media_id": "m1"},
             {"url": "https://cdn.example.invalid/two.mp4", "type": "video", "platform_media_id": "m2"},
         ],
     }
+    if source is not None:
+        payload["source"] = source
+    return payload
 
 
 def test_media_jobs_from_created_payload() -> None:
@@ -107,6 +118,88 @@ async def test_rescore_payload_forks_nothing_through_handle() -> None:
     outcome = await worker.handle(payload)
     assert outcome.skipped is True
     assert published == []
+
+
+def test_media_jobs_skip_telegram_tme_permalinks_only() -> None:
+    item_id = uuid.uuid4()
+    payload = _media_payload(
+        item_id,
+        source="telegram",
+        media=[
+            {"url": "https://t.me/somechannel/123", "type": "image", "platform_media_id": "tg1"},
+            {"url": "https://www.t.me/somechannel/124", "type": "image", "platform_media_id": "tg2"},
+            {"url": "https://cdn.example.invalid/direct.png", "type": "image", "platform_media_id": "cdn1"},
+        ],
+    )
+    assert [job.platform_media_id for job in media_jobs_from_payload(payload)] == ["cdn1"]
+    enum_payload = _media_payload(
+        item_id,
+        source=Source.TELEGRAM,
+        media=[{"url": "https://t.me/somechannel/123", "type": "image", "platform_media_id": "tg1"}],
+    )
+    assert media_jobs_from_payload(enum_payload) == []
+
+
+async def test_telegram_tme_media_forks_nothing_through_handle() -> None:
+    published: list[MediaJob] = []
+
+    async def publish(job: MediaJob) -> None:
+        published.append(job)
+
+    worker = AnalysisWorker(publish_media_job=publish)
+    worker._prepare = lambda payload: None  # type: ignore[method-assign]
+    payload = _media_payload(
+        uuid.uuid4(),
+        source="telegram",
+        media=[{"url": "https://t.me/somechannel/123", "type": "image", "platform_media_id": "tg1"}],
+    )
+    outcome = await worker.handle(payload)
+    assert outcome.skipped is True
+    assert published == []
+
+
+async def test_telegram_direct_cdn_media_forks_through_handle() -> None:
+    published: list[MediaJob] = []
+
+    async def publish(job: MediaJob) -> None:
+        published.append(job)
+
+    worker = AnalysisWorker(publish_media_job=publish)
+    worker._prepare = lambda payload: None  # type: ignore[method-assign]
+    payload = _media_payload(
+        uuid.uuid4(),
+        source="telegram",
+        media=[{"url": "https://cdn.example.invalid/direct.png", "type": "image", "platform_media_id": "cdn1"}],
+    )
+    outcome = await worker.handle(payload)
+    assert outcome.skipped is True
+    assert [job.platform_media_id for job in published] == ["cdn1"]
+
+
+async def test_non_telegram_tme_media_still_forks() -> None:
+    published: list[MediaJob] = []
+
+    async def publish(job: MediaJob) -> None:
+        published.append(job)
+
+    worker = AnalysisWorker(publish_media_job=publish)
+    worker._prepare = lambda payload: None  # type: ignore[method-assign]
+    payload = _media_payload(
+        uuid.uuid4(),
+        source="x",
+        media=[{"url": "https://t.me/somechannel/123", "type": "image", "platform_media_id": "tg1"}],
+    )
+    outcome = await worker.handle(payload)
+    assert outcome.skipped is True
+    assert [job.platform_media_id for job in published] == ["tg1"]
+
+
+async def test_fork_without_publisher_skips_media_validation() -> None:
+    worker = AnalysisWorker()
+    worker._prepare = lambda payload: None  # type: ignore[method-assign]
+    payload = _media_payload(uuid.uuid4(), media=[{"type": "bogus"}])  # type: ignore[arg-type]
+    outcome = await worker.handle(payload)
+    assert outcome.skipped is True
 
 
 def _collector_payload(text: str, media: list[dict[str, Any]]) -> dict[str, Any]:

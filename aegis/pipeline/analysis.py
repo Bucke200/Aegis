@@ -5,8 +5,9 @@ optionally escalates to the Stage 2 LLM (within the shared daily token budget),
 persists every detection, scores the item once per linked VIP, and creates or
 updates its item incident. Stage 1 detections are persisted even when Stage 2
 degrades, so the scorer always has a signal to fall back to. Every newly
-created item carrying media is forked to ``media.analyze`` before the
-no-VIP-link skip, gated on ``created`` so engagement re-scores never re-fork;
+created item carrying media is forked to ``media.analyze`` (telegram
+``t.me`` permalink media excepted) before the no-VIP-link skip, gated on
+``created`` so engagement re-scores never re-fork;
 the publisher confirms on the channel and ``media.analyze`` is a quorum queue,
 so jobs carry no priority flag. ``media.analyzed`` completions are consumed by
 rebuilding the scoring context from the database and calling the finalizer
@@ -24,6 +25,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 from aio_pika.abc import AbstractChannel, AbstractExchange, AbstractIncomingMessage, AbstractQueue
 from pydantic import ValidationError
@@ -37,7 +39,7 @@ from aegis.common.llm_budget import BudgetExhaustedError, charge_tokens
 from aegis.common.logging import configure_logging, get_logger
 from aegis.common.messaging import PermanentMessageError, Producer, QueueConsumer, broker_channel, decode_message
 from aegis.common.models.collected import Account, Item, ItemVip
-from aegis.common.models.enums import DetectionScope, MediaType
+from aegis.common.models.enums import DetectionScope, MediaType, Source
 from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP
 from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
@@ -248,6 +250,14 @@ def finalize_analysis(
     )
 
 
+def _is_telegram_tme_url(source_value: Any, url: str) -> bool:
+    source_str = source_value.value if isinstance(source_value, Source) else str(source_value or "")
+    if source_str.casefold() != Source.TELEGRAM.value:
+        return False
+    hostname = urlparse(url).hostname
+    return hostname is not None and (hostname == "t.me" or hostname.endswith(".t.me"))
+
+
 def media_jobs_from_payload(payload: dict[str, Any]) -> list[MediaJob]:
     """Build one media job per attachment, gated on a newly created item.
 
@@ -280,6 +290,8 @@ def media_jobs_from_payload(payload: dict[str, Any]) -> list[MediaJob]:
         except ValueError as error:
             raise PermanentMessageError(f"normalized payload media has invalid type: {raw_type!r}") from error
         platform_media_id = attachment.get("platform_media_id")
+        if _is_telegram_tme_url(payload.get("source"), url):
+            continue
         jobs.append(
             MediaJob(
                 kind=MediaJobKind.ITEM_MEDIA,
@@ -314,9 +326,9 @@ class AnalysisWorker:
         self.publish_media_job = publish_media_job
 
     async def _fork_media(self, payload: dict[str, Any]) -> None:
-        jobs = media_jobs_from_payload(payload)
         if self.publish_media_job is None:
             return
+        jobs = media_jobs_from_payload(payload)
         for job in jobs:
             await self.publish_media_job(job)
 
