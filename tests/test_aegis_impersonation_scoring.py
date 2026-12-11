@@ -1,0 +1,295 @@
+"""Tests for final impersonation scoring (WP-25 phase 25b)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import uuid
+from datetime import UTC, datetime
+
+import pytest
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
+
+from aegis.common.models.collected import Account, AccountVipScore, Item
+from aegis.common.models.enums import AliasKind, DetectionScope, DiscoveredVia, ScoreState, Source
+from aegis.common.models.incidents import Detection
+from aegis.common.models.reference import VIP, OfficialAccount, VipAlias
+from aegis.pipeline.analysis import AnalysisWorker
+from aegis.pipeline.impersonation import finalize_row, phash_similarity, refresh_vip_components, vip_advisory_lock
+from aegis.pipeline.incidents import detector_scores
+
+DB_REQUIRED = pytest.mark.skipif(
+    not os.environ.get("AEGIS_TEST_DATABASE_URL"),
+    reason="AEGIS_TEST_DATABASE_URL is not set",
+)
+
+NOW = datetime(2026, 12, 12, tzinfo=UTC)
+AVATAR = [1.0] + [0.0] * 511
+BIO = [1.0] + [0.0] * 383
+
+
+def test_phash_similarity() -> None:
+    assert phash_similarity("0" * 16, "0" * 16) == 1.0
+    assert phash_similarity("0" * 16, "1" + "0" * 15) == pytest.approx(63 / 64)
+    assert phash_similarity(None, "0" * 16) == 0.0
+    assert phash_similarity("nothex", "0" * 16) == 0.0
+
+
+class _Db:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+        self.vip_ids: list[uuid.UUID] = []
+        self.account_ids: list[uuid.UUID] = []
+        self.item_ids: list[uuid.UUID] = []
+
+    def setup(self, *, threshold: float = 0.70, parody: bool = False, with_bio: bool = True):
+        suffix = uuid.uuid4().hex[:8]
+        vip = VIP(name="Asha Example", impersonation_threshold=threshold)
+        self.session.add(vip)
+        self.session.flush()
+        self.vip_ids.append(vip.id)
+        self.session.add(VipAlias(vip_id=vip.id, alias="Asha Example", kind=AliasKind.NAME))
+        official = OfficialAccount(
+            vip_id=vip.id,
+            source=Source.X,
+            platform_account_id=f"official-{suffix}",
+            handle="asha_example",
+            display_name="Asha Example",
+            bio="official bio",
+            bio_embedding=BIO if with_bio else None,
+            avatar_phash="f" * 16,
+            avatar_embedding=AVATAR,
+            verified_at=NOW,
+        )
+        self.session.add(official)
+        account = Account(
+            source=Source.X,
+            platform_account_id=f"suspect-{suffix}",
+            handle="asha_example",
+            display_name="Asha Example",
+            bio="official bio",
+            avatar_url="https://cdn.example.invalid/a.png",
+            avatar_phash="f" * 16,
+            avatar_embedding=AVATAR,
+            bio_embedding=BIO,
+            self_labels=["parody"] if parody else [],
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+            profile_hash=f"hash-{suffix}",
+        )
+        self.session.add(account)
+        self.session.flush()
+        self.account_ids.append(account.id)
+        row = AccountVipScore(
+            account_id=account.id,
+            vip_id=vip.id,
+            state=ScoreState.PENDING_EMBEDDINGS,
+            prescreen_score=0.65,
+            components={
+                "handle": 1.0,
+                "display_name": 1.0,
+                "metadata": 1.0,
+                "alias_token": True,
+                "metadata_signals": {"young_account": True, "follow_ratio": True, "unverified": True},
+            },
+            profile_hash=account.profile_hash,
+            vip_config_version=vip.config_version,
+            pending_since=NOW,
+        )
+        self.session.add(row)
+        self.session.flush()
+        return vip, official, account, row
+
+    def cleanup(self) -> None:
+        self.session.rollback()
+        if self.item_ids:
+            self.session.execute(delete(Item).where(Item.id.in_(self.item_ids)))
+        if self.account_ids:
+            self.session.execute(delete(AccountVipScore).where(AccountVipScore.account_id.in_(self.account_ids)))
+            self.session.execute(delete(Account).where(Account.id.in_(self.account_ids)))
+        if self.vip_ids:
+            self.session.execute(delete(VIP).where(VIP.id.in_(self.vip_ids)))
+        self.session.commit()
+
+
+def _detections(session: Session, account_id: uuid.UUID) -> list[Detection]:
+    return list(
+        session.execute(
+            select(Detection).where(Detection.account_id == account_id, Detection.detector == "impersonation")
+        ).scalars()
+    )
+
+
+@DB_REQUIRED
+def test_threshold_crossing_emits_account_detection(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        vip, _official, account, row = db.setup()
+        detection = finalize_row(db_session, row, now=NOW)
+        assert db_session.get(AccountVipScore, (account.id, vip.id)).state is ScoreState.SCORED
+        assert detection is not None
+        assert detection.scope is DetectionScope.ACCOUNT
+        assert detection.account_id == account.id
+        assert detection.vip_id == vip.id
+        assert detection.score == pytest.approx(1.0)
+        assert detection.details["components"]["avatar"] == 1.0
+        assert detection.details["components"]["bio"] == 1.0
+        assert detection.details["threshold"] == 0.70
+        assert detection.details["discount"] == 1.0
+        db_session.flush()
+        assert len(_detections(db_session, account.id)) == 1
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_parody_discount_keeps_score_below_threshold(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        _vip, _official, account, row = db.setup(parody=True)
+        detection = finalize_row(db_session, row, now=NOW)
+        assert detection is None
+        stored = db_session.get(AccountVipScore, (account.id, row.vip_id))
+        assert stored is not None
+        assert stored.score == pytest.approx(0.5)
+        assert _detections(db_session, account.id) == []
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_missing_official_bio_zeroes_bio_component(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        _vip, _official, account, row = db.setup(with_bio=False)
+        detection = finalize_row(db_session, row, now=NOW)
+        assert detection is not None
+        assert detection.details["components"]["bio"] == 0.0
+        assert detection.score == pytest.approx(0.9)
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_partial_finalize_with_lowered_threshold(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        _vip, _official, account, row = db.setup(threshold=0.60)
+        detection = finalize_row(db_session, row, partial=True, now=NOW)
+        assert detection is not None
+        assert detection.score == pytest.approx(0.65)
+        assert detection.details["state"] == "partial"
+        assert detection.details["components"]["avatar"] == 0.0
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_second_finalize_claim_loses(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        _vip, _official, account, row = db.setup()
+        first = finalize_row(db_session, row, now=NOW)
+        second = finalize_row(db_session, row, now=NOW)
+        assert first is not None
+        assert second is None
+        count = db_session.execute(
+            select(func.count()).select_from(Detection).where(Detection.account_id == account.id)
+        ).scalar_one()
+        assert count == 1
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_account_detection_never_feeds_item_incident(db_session: Session) -> None:
+    from aegis.common.models.enums import ItemType
+
+    db = _Db(db_session)
+    try:
+        _vip, _official, account, row = db.setup()
+        item = Item(
+            source=Source.X,
+            platform_item_id=f"item-{uuid.uuid4().hex}",
+            dedup_key=uuid.uuid4().hex,
+            item_type=ItemType.POST,
+            account_id=account.id,
+            url="https://example.invalid/p",
+            text="hello",
+            collected_at=NOW,
+            raw={},
+        )
+        db_session.add(item)
+        db_session.flush()
+        db.item_ids.append(item.id)
+        finalize_row(db_session, row, now=NOW)
+        db_session.flush()
+        scores = detector_scores(db_session, item.id)
+        assert all(score.detector != "impersonation" for score in scores)
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_refresh_vip_components_recomputes_from_stored_embeddings(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        vip, official, account, row = db.setup(with_bio=False)
+        official.avatar_embedding = None
+        official.avatar_phash = None
+        db_session.flush()
+        finalize_row(db_session, row, now=NOW)
+        stored = db_session.get(AccountVipScore, (account.id, vip.id))
+        assert stored is not None
+        assert stored.score == pytest.approx(0.65)
+
+        official.avatar_embedding = AVATAR
+        official.avatar_phash = "f" * 16
+        official.bio_embedding = BIO
+        db_session.flush()
+        jobs = refresh_vip_components(db_session, vip.id)
+        assert jobs == []
+        db_session.refresh(stored)
+        assert stored.score == pytest.approx(0.85)
+        assert len(_detections(db_session, account.id)) == 1
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_account_embedded_consumer_finalizes_committed_rows(pg_engine) -> None:
+    with Session(pg_engine) as session:
+        db = _Db(session)
+        vip, _official, account, _row = db.setup()
+        account_id = account.id
+        session.commit()
+    published: list = []
+
+    async def publish(job) -> None:
+        published.append(job)
+
+    worker = AnalysisWorker(publish_media_job=publish)
+    try:
+        asyncio.run(
+            worker.handle_account_embedded(
+                {"schema": 1, "account_id": str(account_id), "avatar_ready": True, "bio_ready": True}
+            )
+        )
+        with Session(pg_engine) as session:
+            rows = _detections(session, account_id)
+            assert len(rows) == 1
+            assert rows[0].score == pytest.approx(1.0)
+    finally:
+        with Session(pg_engine) as session:
+            db.cleanup()
+
+
+@DB_REQUIRED
+def test_vip_advisory_lock_try_acquire(pg_engine) -> None:
+    vip_id = uuid.uuid4()
+    with vip_advisory_lock(vip_id) as first:
+        assert first is True
+        with vip_advisory_lock(vip_id) as second:
+            assert second is False
+    with vip_advisory_lock(vip_id) as third:
+        assert third is True

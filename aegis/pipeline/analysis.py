@@ -38,16 +38,29 @@ from sqlalchemy.orm import Session
 
 from aegis.common.config import get_settings
 from aegis.common.db import get_engine, session_scope
-from aegis.common.events import MediaJob, MediaJobKind, parse_config_changed, parse_media_analyzed
+from aegis.common.events import (
+    MediaJob,
+    MediaJobKind,
+    parse_account_embedded,
+    parse_config_changed,
+    parse_media_analyzed,
+)
 from aegis.common.llm_budget import BudgetExhaustedError, charge_tokens
 from aegis.common.logging import configure_logging, get_logger
 from aegis.common.messaging import PermanentMessageError, Producer, QueueConsumer, broker_channel, decode_message
 from aegis.common.models.collected import Account, Item, ItemVip
 from aegis.common.models.enums import DetectionScope, InputVariant, MediaType, Source
 from aegis.common.models.incidents import Detection
-from aegis.common.models.reference import VIP, VipDomain
+from aegis.common.models.reference import VIP, OfficialAccount, VipDomain
 from aegis.common.storage import sha256_hex
-from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
+from aegis.common.topology import (
+    ACCOUNT_EMBEDDED,
+    CONFIG_RECOMPUTE,
+    ITEMS_NORMALIZED,
+    MEDIA_ANALYZE,
+    MEDIA_ANALYZED,
+    declare_topology,
+)
 from aegis.detectors.impersonation.prescreen import clear_prescreen_cache, run_prescreen
 from aegis.detectors.intent import INTENT_DETECTOR, IntentClassifier, OpenAICompatibleClient, run_stage2
 from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
@@ -55,6 +68,7 @@ from aegis.detectors.persistence import upsert_detection
 from aegis.detectors.solicitation import SOLICITATION_MODEL_VERSION, solicitation_draft
 from aegis.detectors.text import DetectionDraft, run_stage1
 from aegis.detectors.toxicity import ToxicityScorer, get_toxicity_scorer
+from aegis.pipeline.impersonation import finalize_account, refresh_vip_components, vip_advisory_lock
 from aegis.pipeline.incidents import (
     IncidentBuild,
     detector_scores,
@@ -555,6 +569,38 @@ class AnalysisWorker:
                 )
                 await self._await_task_to_completion(release_task)
 
+    async def handle_account_embedded(self, payload: dict[str, Any]) -> None:
+        """Finalize suspect rows, or refresh a VIP from an official embedding."""
+
+        try:
+            event = parse_account_embedded(payload)
+        except (ValidationError, ValueError) as error:
+            raise PermanentMessageError(f"invalid account embedded payload: {error}") from error
+        if event.account_id is not None:
+            await asyncio.to_thread(self._finalize_account_rows, event.account_id)
+            return
+        assert event.official_account_id is not None
+        jobs = await asyncio.to_thread(self._refresh_official_vip, event.official_account_id)
+        await self._publish_account_profile_jobs(jobs)
+
+    @staticmethod
+    def _finalize_account_rows(account_id: uuid.UUID) -> int:
+        with session_scope() as session:
+            return finalize_account(session, account_id)
+
+    @staticmethod
+    def _refresh_official_vip(official_account_id: uuid.UUID) -> list[MediaJob]:
+        with session_scope() as session:
+            official = session.get(OfficialAccount, official_account_id)
+            if official is None:
+                return []
+            vip_id = official.vip_id
+        with vip_advisory_lock(vip_id) as acquired:
+            if not acquired:
+                return []
+            with session_scope() as session:
+                return refresh_vip_components(session, vip_id)
+
     @staticmethod
     async def _await_task_to_completion(task: asyncio.Task[Any]) -> None:
         """Await ``task`` shielded until it is done, absorbing caller cancellations.
@@ -824,9 +870,11 @@ async def run_worker() -> None:
         consumer = QueueConsumer(channel, ITEMS_NORMALIZED, handle)
         media_analyzed_consumer = QueueConsumer(channel, MEDIA_ANALYZED, handle_media_analyzed)
         recompute_consumer = QueueConsumer(channel, CONFIG_RECOMPUTE, handle_config_recompute)
+        embedded_consumer = QueueConsumer(channel, ACCOUNT_EMBEDDED, worker.handle_account_embedded)
         await consumer.start()
         await media_analyzed_consumer.start()
         await recompute_consumer.start()
+        await embedded_consumer.start()
         log.info("analysis_worker_started")
         await asyncio.Event().wait()
 

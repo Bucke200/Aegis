@@ -1,0 +1,411 @@
+"""Final impersonation scoring from stored embeddings (phase two).
+
+Runs only in the analysis worker (on ``account.embedded``, in the config
+recompute consumer, and in the sweepers): the avatar and bio components are
+combined with the stored pre-screen components, the parody/fan discount
+applies, and a score above the VIP's ``impersonation_threshold`` emits an
+account-scoped ``impersonation`` detection (account incidents are WP-26).
+The pending-to-final transition is claimed with a conditional UPDATE so
+the embedded consumer and the timeout sweeper can never both finalize a
+row. Official accounts are excluded.
+"""
+
+from __future__ import annotations
+
+import math
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from typing import Any, cast
+
+from sqlalchemy import Connection, select, text, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.orm import Session
+
+from aegis.common.db import get_engine
+from aegis.common.events import MediaJob
+from aegis.common.logging import get_logger
+from aegis.common.models.collected import Account, AccountVipScore
+from aegis.common.models.enums import DetectionScope, ReferenceMediaKind, ScoreState
+from aegis.common.models.incidents import Detection
+from aegis.common.models.reference import VIP, OfficialAccount, ReferenceMedia
+from aegis.detectors.impersonation.prescreen import (
+    AVATAR_WEIGHT,
+    BIO_WEIGHT,
+    DISPLAY_NAME_WEIGHT,
+    HANDLE_WEIGHT,
+    METADATA_WEIGHT,
+    VipPrescreenContext,
+    account_profile_job,
+    is_official_account,
+    load_vip_context,
+    prescreen_components,
+)
+from aegis.detectors.impersonation.similarity import display_name_similarity
+from aegis.detectors.persistence import upsert_detection
+from aegis.detectors.text import DetectionDraft
+
+IMPERSONATION_DETECTOR = "impersonation"
+IMPERSONATION_MODEL_VERSION = "impersonation-v1"
+
+WEIGHTS: dict[str, float] = {
+    "handle": HANDLE_WEIGHT,
+    "display_name": DISPLAY_NAME_WEIGHT,
+    "metadata": METADATA_WEIGHT,
+    "avatar": AVATAR_WEIGHT,
+    "bio": BIO_WEIGHT,
+}
+
+VIP_LOCK_TRY = text("SELECT pg_try_advisory_lock(hashtext('aegis:impersonation:' || :vip_id))")
+VIP_LOCK_UNLOCK = text("SELECT pg_advisory_unlock(hashtext('aegis:impersonation:' || :vip_id))")
+
+log = get_logger(__name__)
+
+
+@contextmanager
+def vip_advisory_lock(vip_id: uuid.UUID) -> Iterator[bool]:
+    """Try the per-VIP impersonation lock on a dedicated connection.
+
+    Yields True when acquired (and releases on exit), False when another
+    holder has it. Never blocks.
+    """
+
+    connection: Connection = get_engine().connect()
+    acquired = False
+    try:
+        acquired = bool(connection.execute(VIP_LOCK_TRY, {"vip_id": str(vip_id)}).scalar_one())
+        if connection.in_transaction():
+            connection.commit()
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                connection.execute(VIP_LOCK_UNLOCK, {"vip_id": str(vip_id)})
+                if connection.in_transaction():
+                    connection.commit()
+            except Exception:
+                connection.invalidate()
+        connection.close()
+
+
+def cosine(left: list[float] | None, right: list[float] | None) -> float:
+    if not left or not right or len(left) != len(right):
+        return 0.0
+    dot = sum(a * b for a, b in zip(left, right, strict=True))
+    norm_left = math.sqrt(sum(a * a for a in left))
+    norm_right = math.sqrt(sum(b * b for b in right))
+    if norm_left == 0.0 or norm_right == 0.0:
+        return 0.0
+    return max(0.0, min(1.0, dot / (norm_left * norm_right)))
+
+
+def phash_similarity(left: str | None, right: str | None) -> float:
+    if not left or not right:
+        return 0.0
+    try:
+        distance = (int(left, 16) ^ int(right, 16)).bit_count()
+    except ValueError:
+        return 0.0
+    return 1.0 - distance / 64.0
+
+
+def _parody_discount(account: Account) -> float:
+    labels = {str(label).lower() for label in (account.self_labels or [])}
+    return 0.5 if labels & {"parody", "fan"} else 1.0
+
+
+def avatar_component(session: Session, account: Account, vip_id: uuid.UUID) -> float:
+    """Best avatar similarity over officials and reference portraits."""
+
+    best = 0.0
+    officials = session.execute(select(OfficialAccount).where(OfficialAccount.vip_id == vip_id)).scalars()
+    for official in officials:
+        best = max(best, phash_similarity(account.avatar_phash, official.avatar_phash))
+        best = max(best, cosine(account.avatar_embedding, official.avatar_embedding))
+    portraits = session.execute(
+        select(ReferenceMedia).where(
+            ReferenceMedia.vip_id == vip_id, ReferenceMedia.kind == ReferenceMediaKind.PORTRAIT
+        )
+    ).scalars()
+    for portrait in portraits:
+        best = max(best, phash_similarity(account.avatar_phash, portrait.phash))
+        best = max(best, cosine(account.avatar_embedding, portrait.embedding))
+    return round(best, 4)
+
+
+def bio_component(session: Session, account: Account, vip_id: uuid.UUID) -> float:
+    if not account.bio_embedding:
+        return 0.0
+    officials = session.execute(select(OfficialAccount.bio_embedding).where(OfficialAccount.vip_id == vip_id)).scalars()
+    return round(max((cosine(account.bio_embedding, embedding) for embedding in officials), default=0.0), 4)
+
+
+def _matched_spans(account: Account, vip: VIP, context: VipPrescreenContext) -> list[dict[str, object]]:
+    spans: list[dict[str, object]] = []
+    handle = account.handle or ""
+    best_handle: str | None = None
+    best_handle_score = 0.0
+    for official_handle in context.official_handles:
+        score = display_name_similarity(handle, [official_handle])
+        if score > best_handle_score:
+            best_handle_score = score
+            best_handle = official_handle
+    if best_handle:
+        spans.append({"text": best_handle, "field": "handle"})
+    display = account.display_name or ""
+    best_display: str | None = None
+    best_display_score = 0.0
+    for candidate in (vip.name, *context.aliases):
+        score = display_name_similarity(display, [candidate])
+        if score > best_display_score:
+            best_display_score = score
+            best_display = candidate
+    if best_display:
+        spans.append({"text": best_display, "field": "display_name"})
+    return spans
+
+
+def _emit_detection(
+    session: Session,
+    account: Account,
+    vip: VIP,
+    row: AccountVipScore,
+    *,
+    score: float,
+    components: dict[str, Any],
+    discount: float,
+    state: ScoreState,
+) -> Detection | None:
+    if score <= vip.impersonation_threshold:
+        return None
+    context = load_vip_context(session, vip)
+    return upsert_detection(
+        session,
+        DetectionDraft(
+            detector=IMPERSONATION_DETECTOR,
+            model_version=IMPERSONATION_MODEL_VERSION,
+            score=score,
+            label=IMPERSONATION_DETECTOR,
+            spans=_matched_spans(account, vip, context),
+            details={
+                "components": components,
+                "weights": dict(WEIGHTS),
+                "discount": discount,
+                "threshold": vip.impersonation_threshold,
+                "vip_config_version": vip.config_version,
+                "prescreen_score": row.prescreen_score,
+                "state": state.value,
+            },
+        ),
+        scope=DetectionScope.ACCOUNT,
+        account_id=account.id,
+        vip_id=vip.id,
+    )
+
+
+def _combined_score(components: dict[str, Any], discount: float) -> float:
+    raw = sum(WEIGHTS[name] * float(components.get(name, 0.0) or 0.0) for name in WEIGHTS)
+    return round(min(raw * discount, 1.0), 4)
+
+
+def finalize_row(
+    session: Session,
+    row: AccountVipScore,
+    *,
+    partial: bool = False,
+    now: datetime | None = None,
+) -> Detection | None:
+    """Finalize one pending row; the conditional UPDATE claims it exactly once."""
+
+    account = session.get(Account, row.account_id)
+    vip = session.get(VIP, row.vip_id)
+    if account is None or vip is None:
+        return None
+    context = load_vip_context(session, vip)
+    if is_official_account(account, context):
+        claim = session.execute(
+            update(AccountVipScore)
+            .where(
+                AccountVipScore.account_id == row.account_id,
+                AccountVipScore.vip_id == row.vip_id,
+                AccountVipScore.state == ScoreState.PENDING_EMBEDDINGS,
+            )
+            .values(state=ScoreState.SCREENED_OUT, components={"official_exclusion": True}, pending_since=None)
+        )
+        session.flush()
+        return None
+    stored = dict(row.components or {})
+    avatar = 0.0 if partial else avatar_component(session, account, vip.id)
+    bio = 0.0 if partial else bio_component(session, account, vip.id)
+    components: dict[str, Any] = {
+        "handle": float(stored.get("handle", 0.0) or 0.0),
+        "display_name": float(stored.get("display_name", 0.0) or 0.0),
+        "metadata": float(stored.get("metadata", 0.0) or 0.0),
+        "avatar": avatar,
+        "bio": bio,
+        "alias_token": bool(stored.get("alias_token", False)),
+        "metadata_signals": stored.get("metadata_signals", {}),
+    }
+    discount = _parody_discount(account)
+    score = _combined_score(components, discount)
+    new_state = ScoreState.PARTIAL if partial else ScoreState.SCORED
+    claim = cast(
+        CursorResult[Any],
+        session.execute(
+            update(AccountVipScore)
+            .where(
+                AccountVipScore.account_id == row.account_id,
+                AccountVipScore.vip_id == row.vip_id,
+                AccountVipScore.state == ScoreState.PENDING_EMBEDDINGS,
+            )
+            .values(
+                state=new_state,
+                score=score,
+                components=components,
+                pending_since=None,
+                scored_at=now if now is not None else datetime.now(UTC),
+                vip_config_version=vip.config_version,
+            )
+        ),
+    )
+    if not claim.rowcount:
+        session.flush()
+        return None
+    row.state = new_state
+    row.score = score
+    row.components = components
+    detection = _emit_detection(
+        session, account, vip, row, score=score, components=components, discount=discount, state=new_state
+    )
+    session.flush()
+    return detection
+
+
+def finalize_account(session: Session, account_id: uuid.UUID) -> int:
+    """Finalize every pending row for an account; returns detections emitted."""
+
+    rows = list(
+        session.execute(
+            select(AccountVipScore).where(
+                AccountVipScore.account_id == account_id,
+                AccountVipScore.state == ScoreState.PENDING_EMBEDDINGS,
+            )
+        ).scalars()
+    )
+    emitted = 0
+    for row in rows:
+        if finalize_row(session, row) is not None:
+            emitted += 1
+    session.flush()
+    return emitted
+
+
+def reevaluate_threshold(session: Session, row: AccountVipScore) -> Detection | None:
+    """Re-check a scored/partial row against the VIP's current threshold."""
+
+    if row.state not in (ScoreState.SCORED, ScoreState.PARTIAL) or row.score is None:
+        return None
+    account = session.get(Account, row.account_id)
+    vip = session.get(VIP, row.vip_id)
+    if account is None or vip is None:
+        return None
+    components = dict(row.components or {})
+    discount = _parody_discount(account)
+    return _emit_detection(
+        session, account, vip, row, score=row.score, components=components, discount=discount, state=row.state
+    )
+
+
+def recompute_row(session: Session, row: AccountVipScore, *, now: datetime | None = None) -> MediaJob | None:
+    """Recompute one row live from stored embeddings; enqueue when missing.
+
+    Returns an ``account_profile`` job when the suspect has no embeddings
+    yet and has an avatar URL or bio to embed.
+    """
+
+    account = session.get(Account, row.account_id)
+    vip = session.get(VIP, row.vip_id)
+    if account is None or vip is None:
+        return None
+    resolved_now = now if now is not None else datetime.now(UTC)
+    context = load_vip_context(session, vip)
+    if is_official_account(account, context):
+        row.state = ScoreState.SCREENED_OUT
+        row.prescreen_score = None
+        row.score = None
+        row.components = {"official_exclusion": True}
+        row.profile_hash = account.profile_hash
+        row.vip_config_version = vip.config_version
+        row.pending_since = None
+        row.scored_at = None
+        session.flush()
+        return None
+    result = prescreen_components(
+        handle=account.handle,
+        display_name=account.display_name,
+        created_at_platform=account.created_at_platform,
+        followers=account.followers,
+        following=account.following,
+        verified=account.verified,
+        source=account.source,
+        context=context,
+        now=resolved_now,
+    )
+    missing_embeddings = account.avatar_embedding is None and account.bio_embedding is None
+    if missing_embeddings and (account.avatar_url or account.bio):
+        row.state = ScoreState.PENDING_EMBEDDINGS
+        row.prescreen_score = result.prescreen_score
+        row.score = None
+        row.components = dict(result.components)
+        row.profile_hash = account.profile_hash
+        row.vip_config_version = vip.config_version
+        if row.pending_since is None:
+            row.pending_since = resolved_now
+        row.scored_at = None
+        session.flush()
+        return account_profile_job(account)
+    avatar = avatar_component(session, account, vip.id)
+    bio = bio_component(session, account, vip.id)
+    components: dict[str, Any] = {
+        "handle": result.handle_similarity,
+        "display_name": result.display_name_similarity,
+        "metadata": result.metadata,
+        "avatar": avatar,
+        "bio": bio,
+        "alias_token": result.alias_token,
+        "metadata_signals": result.metadata_signals,
+    }
+    discount = _parody_discount(account)
+    score = _combined_score(components, discount)
+    new_state = ScoreState.PARTIAL if missing_embeddings else ScoreState.SCORED
+    row.state = new_state
+    row.prescreen_score = result.prescreen_score
+    row.score = score
+    row.components = components
+    row.profile_hash = account.profile_hash
+    row.vip_config_version = vip.config_version
+    row.pending_since = None
+    row.scored_at = resolved_now
+    _emit_detection(session, account, vip, row, score=score, components=components, discount=discount, state=new_state)
+    session.flush()
+    return None
+
+
+def refresh_vip_components(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
+    """Recompute every score row for a VIP from stored embeddings.
+
+    The caller holds the per-VIP advisory lock. Returns media jobs for
+    suspects that still need embeddings.
+    """
+
+    rows = list(session.execute(select(AccountVipScore).where(AccountVipScore.vip_id == vip_id)).scalars())
+    jobs: list[MediaJob] = []
+    for row in rows:
+        if row.state is ScoreState.SCREENED_OUT and (row.components or {}).get("official_exclusion"):
+            continue
+        job = recompute_row(session, row)
+        if job is not None:
+            jobs.append(job)
+    session.flush()
+    return jobs
