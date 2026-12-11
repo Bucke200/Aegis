@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import logging
 import os
@@ -693,12 +694,20 @@ async def test_run_once_success_and_auth_failure_health() -> None:
 
 def test_runner_registry_and_unregistered_source() -> None:
     with pytest.raises(LookupError, match="no collector registered"):
-        get_collector("github")
+        get_collector("x")
 
 
 def test_runner_main_unregistered_exits_with_clear_error(capsys: pytest.CaptureFixture[str]) -> None:
-    assert runner_main(["--source", "github"]) == 1
-    assert "no collector registered for source 'github'" in capsys.readouterr().err
+    assert runner_main(["--source", "x"]) == 1
+    assert "no collector registered for source 'x'" in capsys.readouterr().err
+
+
+def test_runner_registry_github_collector() -> None:
+    importlib.import_module("aegis.collectors.github")
+
+    collector = get_collector("github")
+    assert collector.source is Source.GITHUB
+    assert collector.requires_targets is False
 
 
 async def test_runner_skips_poll_when_no_enabled_targets() -> None:
