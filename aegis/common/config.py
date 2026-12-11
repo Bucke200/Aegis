@@ -81,6 +81,9 @@ class Settings(BaseSettings):
     telegram_batch_limit: int = 50
 
     github_token: SecretStr | None = None
+    github_query_interval_hours: float = 6.0
+    github_max_file_bytes: int = 1_048_576
+    github_max_text_chars: int = 50_000
 
     clamav_host: str = "clamav"
     clamav_port: int = 3310
