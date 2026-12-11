@@ -61,6 +61,7 @@ dev = [
     { name = "pytest-timeout" },
     { name = "respx" },
     { name = "ruff" },
+    { name = "telethon" },
     { name = "tornado" },
 ]
 media = [
@@ -125,6 +126,7 @@ dev = [
     { name = "pytest-timeout", specifier = ">=2.4.0" },
     { name = "respx", specifier = ">=0.22,<1" },
     { name = "ruff", specifier = ">=0.9,<1" },
+    { name = "telethon", specifier = ">=1.40,<2" },
     { name = "tornado", specifier = ">=6.4,<7" },
 ]
 media = [
