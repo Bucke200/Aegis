@@ -72,9 +72,14 @@ def work_queue_arguments(queue_name: str) -> dict[str, object]:
     """Declaration arguments for a work queue.
 
     ``items.normalized`` is a classic durable queue: RabbitMQ quorum queues do
-    not support message priorities. Every other work queue is a quorum queue.
+    not support message priorities. Every other work queue is a quorum queue;
+    ``evidence.capture`` additionally carries ``x-delivery-limit: 1000`` so a
+    crash-looping capture consumer dead-letters instead of redelivering
+    unboundedly.
     """
 
+    if queue_name == EVIDENCE_CAPTURE:
+        return {**QUORUM, "x-delivery-limit": 1000}
     if queue_name in PRIORITY_QUEUES:
         return {"x-max-priority": PRIORITY_QUEUES[queue_name]}
     return dict(QUORUM)

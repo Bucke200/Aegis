@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -53,6 +54,13 @@ PROFILE_URL_TEMPLATES: dict[str, str] = {
 }
 
 _ERROR_LIMIT = 4000
+
+MEDIA_URL_LIMIT = 20
+
+ALLOWED_MEDIA_CONTENT_TYPES = frozenset(
+    {"image/jpeg", "image/png", "image/gif", "image/webp", "video/mp4", "video/webm"}
+)
+ALLOWED_IMAGE_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 
 
 def _truncate_error(text: str) -> str:
@@ -180,6 +188,7 @@ async def collect_artifacts(
     avatar_resolver: AvatarResolver,
     media_max_bytes: int,
     fetcher_proxy: str | None,
+    capture_deadline: float | None = None,
 ) -> CollectedCapture:
     """Collect the artifact matrix for one subject and trigger using injected fakes."""
 
@@ -201,13 +210,21 @@ async def collect_artifacts(
                 source_url = page_url
         else:
             errors.append("item_url_missing")
-        for media_url, type_hint in media_urls_from_raw(data.item_raw):
+        all_media = media_urls_from_raw(data.item_raw)
+        media_entries = all_media[:MEDIA_URL_LIMIT]
+        if len(all_media) > MEDIA_URL_LIMIT:
+            errors.append(f"media_truncated: {len(all_media) - MEDIA_URL_LIMIT} skipped")
+        skipped_media = 0
+        for media_url, type_hint in media_entries:
             if type_hint is not None and type_hint not in {"image", "video"}:
+                continue
+            if capture_deadline is not None and time.monotonic() >= capture_deadline:
+                skipped_media += 1
                 continue
             await _fetch_artifact(
                 media_url,
                 EvidenceKind.MEDIA,
-                ("image/", "video/"),
+                ALLOWED_MEDIA_CONTENT_TYPES,
                 fetcher,
                 media_max_bytes,
                 fetcher_proxy,
@@ -215,6 +232,8 @@ async def collect_artifacts(
                 errors,
                 label="media",
             )
+        if skipped_media:
+            errors.append(f"media_skipped_deadline: {skipped_media}")
     else:
         profile_url = profile_url_for_source(data.account_source, data.account_handle)
         source_url = profile_url
@@ -230,7 +249,7 @@ async def collect_artifacts(
             await _fetch_artifact(
                 avatar_url,
                 EvidenceKind.AVATAR,
-                ("image/",),
+                ALLOWED_IMAGE_CONTENT_TYPES,
                 fetcher,
                 media_max_bytes,
                 fetcher_proxy,
@@ -279,7 +298,7 @@ async def _collect_page(
 async def _fetch_artifact(
     url: str,
     kind: EvidenceKind,
-    allowed_prefixes: tuple[str, ...],
+    allowed_content_types: frozenset[str],
     fetcher: MediaFetcher,
     media_max_bytes: int,
     fetcher_proxy: str | None,
@@ -297,10 +316,10 @@ async def _fetch_artifact(
         errors.append(f"{label}_fetch_failed: {url}: HTTP {fetched.status}")
         return False
     content_type = (fetched.content_type or "").split(";")[0].strip().lower()
-    if content_type and not content_type.startswith(allowed_prefixes):
+    if content_type not in allowed_content_types:
         errors.append(f"{label}_type_not_allowed: {url}")
         return False
-    artifacts.append(ArtifactToStore(kind, fetched.body, content_type or "application/octet-stream"))
+    artifacts.append(ArtifactToStore(kind, fetched.body, content_type))
     return True
 
 
@@ -373,6 +392,34 @@ def parse_capture_request(payload: Mapping[str, Any]) -> CaptureRequest:
     return request
 
 
+def validate_capture_egress(settings: Settings, logger: Any = None) -> None:
+    """Refuse direct capture egress unless it is explicitly allowed.
+
+    Fail-closed in every environment: an empty ``capture_egress_proxy``
+    raises ``SystemExit`` before any message is consumed, unless
+    ``capture_allow_direct_egress`` is set, in which case a loud warning is
+    logged and direct egress proceeds.
+    """
+
+    if settings.capture_egress_proxy.strip():
+        return
+    active_log = logger if logger is not None else get_logger(__name__)
+    if settings.capture_allow_direct_egress:
+        active_log.warning(
+            "capture_direct_egress_allowed",
+            environment=settings.environment,
+        )
+        return
+    active_log.error(
+        "capture_egress_not_configured",
+        environment=settings.environment,
+    )
+    raise SystemExit(
+        "capture egress proxy is not configured: set AEGIS_CAPTURE_EGRESS_PROXY "
+        "or set AEGIS_CAPTURE_ALLOW_DIRECT_EGRESS=true to allow direct egress"
+    )
+
+
 class CaptureService:
     """Consumes capture requests and records evidence through the WP-07 store."""
 
@@ -404,6 +451,7 @@ class CaptureService:
         except (ValidationError, ValueError) as error:
             raise PermanentMessageError(f"invalid capture request payload: {error}") from error
         attempt_number = context.attempts + 1 if context is not None else None
+        capture_deadline = time.monotonic() + self._settings.capture_timeout_seconds
         loaded = await asyncio.to_thread(self._load_for_capture, request)
         if loaded.already_done:
             return
@@ -416,6 +464,7 @@ class CaptureService:
             avatar_resolver=self._avatar_resolver,
             media_max_bytes=self._settings.capture_media_max_bytes,
             fetcher_proxy=self._settings.capture_egress_proxy or None,
+            capture_deadline=capture_deadline,
         )
         if not collected.artifacts:
             detail = "; ".join(collected.errors) or "no artifacts collected"
@@ -578,6 +627,13 @@ class CaptureService:
                 )
                 return
             row = self._locked_capture_row(session, request)
+            if row.status is CaptureStatus.FAILED:
+                self.log.warning(
+                    "capture_failure_already_recorded",
+                    incident_id=str(request.incident_id),
+                    request_id=str(request.request_id),
+                )
+                return
             if row.status in {CaptureStatus.SUCCEEDED, CaptureStatus.PARTIAL}:
                 return
             now = datetime.now(UTC)
@@ -621,7 +677,6 @@ class CaptureService:
                 session.add(row)
                 session.flush()
         except IntegrityError:
-            session.expunge(row)
             row = session.execute(
                 select(EvidenceCapture).where(EvidenceCapture.request_id == request.request_id).with_for_update()
             ).scalar_one()
@@ -634,6 +689,7 @@ async def run_capture_worker(service: CaptureService | None = None, renderer: Pa
     configure_logging()
     log = get_logger("capture")
     settings = get_settings()
+    validate_capture_egress(settings, logger=log)
     active_renderer: PageRenderer = renderer if renderer is not None else PlaywrightRenderer(settings)
     if isinstance(active_renderer, PlaywrightRenderer):
         await active_renderer.start()

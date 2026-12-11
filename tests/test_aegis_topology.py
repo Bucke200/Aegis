@@ -33,6 +33,7 @@ from aegis.common.topology import (
     EVENTS_ACCOUNTS,
     EVENTS_CONFIG,
     EVENTS_INCIDENTS,
+    EVIDENCE_CAPTURE,
     INCIDENT_EVENT_QUEUES,
     ITEMS_NORMALIZED,
     ITEMS_RAW,
@@ -83,6 +84,10 @@ def test_work_queue_arguments_include_priority() -> None:
     assert work_queue_arguments(ITEMS_RAW) == {"x-queue-type": "quorum"}
     assert work_queue_arguments(ITEMS_NORMALIZED) == {"x-max-priority": 2}
     assert PRIORITY_QUEUES[ITEMS_NORMALIZED] == 2
+
+
+def test_evidence_capture_queue_has_delivery_limit() -> None:
+    assert work_queue_arguments(EVIDENCE_CAPTURE) == {"x-queue-type": "quorum", "x-delivery-limit": 1000}
 
 
 def test_retry_queue_dead_letters_to_the_work_queue() -> None:

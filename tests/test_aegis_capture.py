@@ -7,7 +7,11 @@ skip cleanly when ``AEGIS_TEST_DATABASE_URL`` is not set.
 from __future__ import annotations
 
 import json
+import threading
+import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, cast
 
 import httpx
@@ -15,6 +19,7 @@ import pytest
 from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session
 
+import aegis.evidence.capture as capture_module
 from aegis.common.config import Settings
 from aegis.common.events import CaptureRequest
 from aegis.common.messaging import MessageContext, PermanentMessageError
@@ -42,6 +47,8 @@ from aegis.evidence.capture import (
     media_urls_from_raw,
     parse_capture_request,
     profile_url_for_source,
+    run_capture_worker,
+    validate_capture_egress,
 )
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfake-png"
@@ -360,6 +367,252 @@ async def test_collect_with_no_artifacts_signals_all_failed() -> None:
 
     assert collected.artifacts == []
     assert collected.errors
+
+
+class _FakeLog:
+    def __init__(self) -> None:
+        self.warnings: list[tuple[str, dict[str, Any]]] = []
+        self.infos: list[tuple[str, dict[str, Any]]] = []
+        self.errors: list[tuple[str, dict[str, Any]]] = []
+
+    def warning(self, event: str, **kwargs: Any) -> None:
+        self.warnings.append((event, kwargs))
+
+    def info(self, event: str, **kwargs: Any) -> None:
+        self.infos.append((event, kwargs))
+
+    def error(self, event: str, **kwargs: Any) -> None:
+        self.errors.append((event, kwargs))
+
+
+def test_validate_capture_egress_refuses_empty_proxy_without_allow() -> None:
+    for environment in ("production", "development"):
+        settings = Settings(
+            environment=environment,
+            capture_egress_proxy="",
+            capture_allow_direct_egress=False,
+        )
+        log = _FakeLog()
+        with pytest.raises(SystemExit, match="capture egress proxy is not configured"):
+            validate_capture_egress(settings, logger=log)
+        assert [event for event, _kwargs in log.errors] == ["capture_egress_not_configured"]
+
+
+def test_validate_capture_egress_warns_when_direct_egress_allowed() -> None:
+    log = _FakeLog()
+    settings = Settings(environment="production", capture_egress_proxy="", capture_allow_direct_egress=True)
+
+    validate_capture_egress(settings, logger=log)
+
+    assert [event for event, _kwargs in log.warnings] == ["capture_direct_egress_allowed"]
+
+
+def test_validate_capture_egress_accepts_configured_proxy() -> None:
+    log = _FakeLog()
+    settings = Settings(capture_egress_proxy="http://egress-proxy:3128", capture_allow_direct_egress=False)
+
+    validate_capture_egress(settings, logger=log)
+
+    assert log.warnings == []
+
+
+async def test_run_capture_worker_refuses_before_consuming(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        capture_module,
+        "get_settings",
+        lambda: Settings(environment="production", capture_egress_proxy="", capture_allow_direct_egress=False),
+    )
+
+    def _broker_channel_must_not_be_called() -> Any:
+        raise AssertionError("broker must not be reached when egress validation refuses")
+
+    monkeypatch.setattr(capture_module, "broker_channel", _broker_channel_must_not_be_called)
+    renderer = FakeRenderer()
+
+    with pytest.raises(SystemExit, match="capture egress proxy is not configured"):
+        await run_capture_worker(renderer=renderer)
+    assert renderer.calls == []
+
+
+async def test_run_capture_worker_warns_and_reaches_broker_when_direct_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = _FakeLog()
+    monkeypatch.setattr(capture_module, "get_logger", lambda _name=None: log)
+    monkeypatch.setattr(
+        capture_module,
+        "get_settings",
+        lambda: Settings(environment="production", capture_egress_proxy="", capture_allow_direct_egress=True),
+    )
+
+    @asynccontextmanager
+    async def _broker_channel_reached() -> AsyncIterator[Any]:
+        raise RuntimeError("broker reached")
+        yield None
+
+    monkeypatch.setattr(capture_module, "broker_channel", _broker_channel_reached)
+
+    class _FakeService:
+        async def handle(self, payload: dict[str, Any]) -> None:
+            return None
+
+        async def handle_exhausted(self, payload: dict[str, Any] | None, error: Exception) -> None:
+            return None
+
+    with pytest.raises(RuntimeError, match="broker reached"):
+        await run_capture_worker(service=cast(Any, _FakeService()), renderer=FakeRenderer())
+
+    assert "capture_direct_egress_allowed" in [event for event, _kwargs in log.warnings]
+
+
+async def test_svg_media_skipped_and_png_stored() -> None:
+    svg_url = "https://cdn.example.invalid/icon.svg"
+    png_url = "https://cdn.example.invalid/photo.png"
+    data = CaptureSourceData(
+        subject_type=IncidentSubject.ITEM,
+        item_url="https://example.invalid/post/3",
+        item_raw={"text": "fixture", "media": [{"url": svg_url, "type": "image"}, {"url": png_url, "type": "image"}]},
+        account_snapshot=_snapshot(),
+        account_source="telegram",
+        account_handle="fixture_user",
+    )
+    fetcher = FakeFetcher(
+        responses={
+            svg_url: FetchResult(
+                final_url=svg_url,
+                status=200,
+                headers=httpx.Headers({"content-type": "image/svg+xml"}),
+                body=b"<svg>fixture</svg>",
+                content_type="image/svg+xml",
+                redirects=0,
+                peer_ip="203.0.113.10",
+            ),
+            png_url: FetchResult(
+                final_url=png_url,
+                status=200,
+                headers=httpx.Headers({"content-type": "image/png"}),
+                body=b"png-bytes",
+                content_type="image/png",
+                redirects=0,
+                peer_ip="203.0.113.10",
+            ),
+        }
+    )
+
+    collected = await collect_artifacts(
+        subject_type=IncidentSubject.ITEM,
+        trigger=CaptureTrigger.CREATED,
+        data=data,
+        renderer=FakeRenderer(),
+        fetcher=fetcher,
+        avatar_resolver=FakeAvatarResolver(None),
+        media_max_bytes=25_000_000,
+        fetcher_proxy=None,
+    )
+
+    media_artifacts = [artifact for artifact in collected.artifacts if artifact.kind is EvidenceKind.MEDIA]
+    assert [artifact.data for artifact in media_artifacts] == [b"png-bytes"]
+    assert any(f"media_type_not_allowed: {svg_url}" in error for error in collected.errors)
+
+
+async def test_avatar_svg_rejected_by_image_allowlist() -> None:
+    avatar_url = "https://cdn.example.invalid/avatar.svg"
+    data = CaptureSourceData(
+        subject_type=IncidentSubject.ACCOUNT,
+        item_url=None,
+        item_raw=None,
+        account_snapshot=_snapshot(),
+        account_source="github",
+        account_handle="fixture-user",
+    )
+    fetcher = FakeFetcher(
+        responses={
+            avatar_url: FetchResult(
+                final_url=avatar_url,
+                status=200,
+                headers=httpx.Headers({"content-type": "image/svg+xml"}),
+                body=b"<svg>fixture</svg>",
+                content_type="image/svg+xml",
+                redirects=0,
+                peer_ip="203.0.113.10",
+            )
+        }
+    )
+
+    collected = await collect_artifacts(
+        subject_type=IncidentSubject.ACCOUNT,
+        trigger=CaptureTrigger.CREATED,
+        data=data,
+        renderer=FakeRenderer(),
+        fetcher=fetcher,
+        avatar_resolver=FakeAvatarResolver(avatar_url),
+        media_max_bytes=25_000_000,
+        fetcher_proxy=None,
+    )
+
+    assert EvidenceKind.AVATAR not in _kinds(collected.artifacts)
+    assert any("avatar_type_not_allowed" in error for error in collected.errors)
+
+
+async def test_media_candidate_list_capped_at_twenty() -> None:
+    media = [{"url": f"https://cdn.example.invalid/m{i}.png", "type": "image"} for i in range(25)]
+    data = CaptureSourceData(
+        subject_type=IncidentSubject.ITEM,
+        item_url="https://example.invalid/post/4",
+        item_raw={"media": media},
+        account_snapshot=_snapshot(),
+        account_source="telegram",
+        account_handle="fixture_user",
+    )
+    fetcher = FakeFetcher()
+
+    collected = await collect_artifacts(
+        subject_type=IncidentSubject.ITEM,
+        trigger=CaptureTrigger.CREATED,
+        data=data,
+        renderer=FakeRenderer(),
+        fetcher=fetcher,
+        avatar_resolver=FakeAvatarResolver(None),
+        media_max_bytes=25_000_000,
+        fetcher_proxy=None,
+    )
+
+    assert len(fetcher.calls) == 20
+    assert "media_truncated: 5 skipped" in collected.errors
+
+
+async def test_media_deadline_skips_remaining_media() -> None:
+    data = CaptureSourceData(
+        subject_type=IncidentSubject.ITEM,
+        item_url="https://example.invalid/post/5",
+        item_raw={
+            "media": [
+                {"url": "https://cdn.example.invalid/a.png", "type": "image"},
+                {"url": "https://cdn.example.invalid/b.png", "type": "image"},
+                {"url": "https://cdn.example.invalid/c.png", "type": "image"},
+            ]
+        },
+        account_snapshot=_snapshot(),
+        account_source="telegram",
+        account_handle="fixture_user",
+    )
+    fetcher = FakeFetcher()
+
+    collected = await collect_artifacts(
+        subject_type=IncidentSubject.ITEM,
+        trigger=CaptureTrigger.CREATED,
+        data=data,
+        renderer=FakeRenderer(),
+        fetcher=fetcher,
+        avatar_resolver=FakeAvatarResolver(None),
+        media_max_bytes=25_000_000,
+        fetcher_proxy=None,
+        capture_deadline=time.monotonic() - 1,
+    )
+
+    assert fetcher.calls == []
+    assert "media_skipped_deadline: 3" in collected.errors
+    assert EvidenceKind.MEDIA not in _kinds(collected.artifacts)
 
 
 def test_profile_url_templates() -> None:
@@ -694,6 +947,20 @@ async def test_exhausted_path_records_failed_capture(db_session: Session, pg_eng
             .all()
         )
         assert manifests == []
+
+        await service.handle_exhausted(request.model_dump(mode="json", by_alias=True), RuntimeError("render exploded"))
+
+        db_session.expire_all()
+        events = (
+            db_session.execute(select(IncidentEvent).where(IncidentEvent.incident_id == incident.id)).scalars().all()
+        )
+        assert [event.event_type for event in events] == [IncidentEventType.CAPTURE_FAILED]
+        outbox_rows = [
+            row
+            for row in db_session.execute(select(Outbox)).scalars().all()
+            if row.payload.get("incident_id") == str(incident.id)
+        ]
+        assert len(outbox_rows) == 1
     finally:
         _cleanup(db_session, incident.id, item.id, account.id)
 
@@ -740,3 +1007,61 @@ async def test_account_capture_persists_avatar(db_session: Session, pg_engine: E
         }
     finally:
         _cleanup(db_session, incident.id, None, account.id, vip.id)
+
+
+def test_locked_capture_row_reselects_after_concurrent_insert(db_session: Session, pg_engine: Engine) -> None:
+    account = _make_account(db_session)
+    incident = Incident(
+        subject_type=IncidentSubject.ACCOUNT,
+        account_id=account.id,
+        source=Source.TELEGRAM,
+    )
+    db_session.add(incident)
+    db_session.commit()
+    request = CaptureRequest(
+        incident_id=incident.id,
+        subject_type=IncidentSubject.ACCOUNT,
+        account_id=account.id,
+        trigger=CaptureTrigger.CREATED,
+    )
+    service = _service(pg_engine, FakeRenderer(), FakeFetcher(), FakeStorage())
+    session1 = Session(pg_engine)
+    thread_result: dict[str, Any] = {}
+    try:
+        first = EvidenceCapture(
+            incident_id=incident.id,
+            request_id=request.request_id,
+            trigger=request.trigger,
+            status=CaptureStatus.QUEUED,
+            attempts=0,
+        )
+        session1.add(first)
+        session1.flush()
+        first_id = first.id
+
+        def _worker() -> None:
+            session2 = Session(pg_engine)
+            try:
+                row = service._locked_capture_row(session2, request)
+                thread_result["id"] = row.id
+                thread_result["request_id"] = row.request_id
+                session2.commit()
+            except Exception as exc:
+                thread_result["error"] = repr(exc)
+            finally:
+                session2.close()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        time.sleep(1.0)
+        session1.commit()
+        thread.join(timeout=15)
+
+        assert not thread.is_alive()
+        assert "error" not in thread_result, thread_result.get("error")
+        assert thread_result["id"] == first_id
+        assert thread_result["request_id"] == request.request_id
+    finally:
+        session1.rollback()
+        session1.close()
+        _cleanup(db_session, incident.id, None, account.id)
