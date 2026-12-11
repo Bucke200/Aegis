@@ -25,6 +25,23 @@ def test_empty_telegram_api_id_becomes_none(monkeypatch) -> None:
     assert settings.telegram_api_id is None
 
 
+def test_telegram_collector_defaults_load() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.telegram_recheck_every == 5
+    assert settings.telegram_recheck_window == 50
+    assert settings.telegram_batch_limit == 50
+
+
+def test_telegram_collector_environment_override(monkeypatch) -> None:
+    monkeypatch.setenv("AEGIS_TELEGRAM_RECHECK_EVERY", "2")
+    monkeypatch.setenv("AEGIS_TELEGRAM_RECHECK_WINDOW", "10")
+    monkeypatch.setenv("AEGIS_TELEGRAM_BATCH_LIMIT", "7")
+    settings = Settings(_env_file=None)
+    assert settings.telegram_recheck_every == 2
+    assert settings.telegram_recheck_window == 10
+    assert settings.telegram_batch_limit == 7
+
+
 def test_insecure_defaults_detected(monkeypatch) -> None:
     for variable in ("AEGIS_JWT_SECRET", "AEGIS_APP_ENCRYPTION_KEY", "AEGIS_MINIO_SECRET_KEY"):
         monkeypatch.delenv(variable, raising=False)

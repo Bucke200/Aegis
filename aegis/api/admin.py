@@ -3,18 +3,99 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import getpass
+import inspect
 import sys
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Protocol, cast
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from aegis.api.services.users import UserService
+from aegis.common.config import Settings, get_settings
 from aegis.common.db import session_scope
 from aegis.common.logging import configure_logging
 from aegis.common.models.collected import CollectorTarget
 from aegis.common.models.enums import Source, UserRole
+
+
+class TelegramLoginSession(Protocol):
+    """The session behaviour the login command uses."""
+
+    def save(self) -> str:
+        """Return the saved session string."""
+
+
+class TelegramLoginClient(Protocol):
+    """The client behaviour the login command uses."""
+
+    session: TelegramLoginSession
+
+    def start(
+        self,
+        *,
+        phone: Callable[[], str],
+        password: Callable[[], str],
+        code_callback: Callable[[], str],
+    ) -> object:
+        """Start the client and complete the interactive login."""
+
+
+TelegramLoginClientFactory = Callable[[Settings], TelegramLoginClient]
+
+_TELETHON_NOT_AVAILABLE = (
+    "telethon is not available in this image; run telegram-login from the "
+    "analysis/collector image (uv sync --group collectors)"
+)
+
+
+def _default_telegram_login_client_factory(settings: Settings) -> TelegramLoginClient:
+    if settings.telegram_api_id is None or settings.telegram_api_hash is None:
+        raise LookupError("telegram_api_id and telegram_api_hash must be configured to run telegram-login")
+    if not settings.telegram_api_hash.get_secret_value():
+        raise LookupError("telegram_api_id and telegram_api_hash must be configured to run telegram-login")
+    try:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+    except ImportError as error:
+        raise LookupError(_TELETHON_NOT_AVAILABLE) from error
+
+    client = TelegramClient(
+        StringSession(),
+        settings.telegram_api_id,
+        settings.telegram_api_hash.get_secret_value(),
+    )
+    return cast(TelegramLoginClient, client)
+
+
+def run_telegram_login(
+    *,
+    settings: Settings | None = None,
+    client_factory: TelegramLoginClientFactory | None = None,
+) -> int:
+    """Run the one-time interactive Telegram login and print the session string."""
+
+    resolved = settings if settings is not None else get_settings()
+    if resolved.telegram_api_id is None or resolved.telegram_api_hash is None:
+        raise LookupError("telegram_api_id and telegram_api_hash must be configured to run telegram-login")
+    if not resolved.telegram_api_hash.get_secret_value():
+        raise LookupError("telegram_api_id and telegram_api_hash must be configured to run telegram-login")
+    factory = client_factory if client_factory is not None else _default_telegram_login_client_factory
+    client = factory(resolved)
+    result = client.start(
+        phone=lambda: input("Phone number: "),
+        password=lambda: getpass.getpass("Two-factor password: "),
+        code_callback=lambda: input("Login code: "),
+    )
+    if inspect.iscoroutine(result):
+        asyncio.run(result)
+    saved = client.session.save()
+    print(saved)
+    print(f"AEGIS_TELEGRAM_SESSION={saved}")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -62,10 +143,18 @@ def build_parser() -> argparse.ArgumentParser:
     target_disable.add_argument("--source", required=True, choices=[source.value for source in Source])
     target_disable.add_argument("--target", required=True)
 
+    subparsers.add_parser("telegram-login", help="log in to Telegram and print the session string")
+
     return parser
 
 
-def _run(args: argparse.Namespace) -> int:
+def _run(
+    args: argparse.Namespace,
+    *,
+    telegram_client_factory: TelegramLoginClientFactory | None = None,
+) -> int:
+    if args.command == "telegram-login":
+        return run_telegram_login(client_factory=telegram_client_factory)
     with session_scope() as session:
         service = UserService(session)
         if args.command == "create-user":
@@ -133,13 +222,20 @@ def _run(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    telegram_client_factory: TelegramLoginClientFactory | None = None,
+) -> int:
     configure_logging()
     args = build_parser().parse_args(argv)
     try:
-        return _run(args)
+        return _run(args, telegram_client_factory=telegram_client_factory)
     except LookupError as error:
         print(f"error: {error}", file=sys.stderr)
+        return 2
+    except ImportError:
+        print(f"error: {_TELETHON_NOT_AVAILABLE}", file=sys.stderr)
         return 2
     except IntegrityError:
         print("error: operation conflicts with existing data (duplicate target or user)", file=sys.stderr)

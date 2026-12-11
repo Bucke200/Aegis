@@ -76,6 +76,9 @@ class Settings(BaseSettings):
     telegram_api_id: int | None = None
     telegram_api_hash: SecretStr | None = None
     telegram_session: str = ""
+    telegram_recheck_every: int = 5
+    telegram_recheck_window: int = 50
+    telegram_batch_limit: int = 50
 
     github_token: SecretStr | None = None
 
