@@ -4,16 +4,21 @@ For every VIP-linked item the worker resolves mentions, runs Stage 1 detection,
 optionally escalates to the Stage 2 LLM (within the shared daily token budget),
 persists every detection, scores the item once per linked VIP, and creates or
 updates its item incident. Stage 1 detections are persisted even when Stage 2
-degrades, so the scorer always has a signal to fall back to.
+degrades, so the scorer always has a signal to fall back to. Every newly
+created item carrying media is forked to ``media.analyze`` before the
+no-VIP-link skip, gated on ``created`` so engagement re-scores never re-fork;
+the publisher confirms on the channel and ``media.analyze`` is a quorum queue,
+so jobs carry no priority flag.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,15 +28,15 @@ from sqlalchemy.orm import Session
 
 from aegis.common.config import get_settings
 from aegis.common.db import session_scope
-from aegis.common.events import parse_config_changed
+from aegis.common.events import MediaJob, MediaJobKind, parse_config_changed
 from aegis.common.llm_budget import BudgetExhaustedError, charge_tokens
 from aegis.common.logging import configure_logging, get_logger
-from aegis.common.messaging import PermanentMessageError, QueueConsumer, broker_channel, decode_message
+from aegis.common.messaging import PermanentMessageError, Producer, QueueConsumer, broker_channel, decode_message
 from aegis.common.models.collected import Account, Item, ItemVip
-from aegis.common.models.enums import DetectionScope
+from aegis.common.models.enums import DetectionScope, MediaType
 from aegis.common.models.incidents import Detection
 from aegis.common.models.reference import VIP
-from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, declare_topology
+from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, MEDIA_ANALYZE, declare_topology
 from aegis.detectors.intent import IntentClassifier, OpenAICompatibleClient, run_stage2
 from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
 from aegis.detectors.persistence import upsert_detection
@@ -239,6 +244,53 @@ def finalize_analysis(
     )
 
 
+def media_jobs_from_payload(payload: dict[str, Any]) -> list[MediaJob]:
+    """Build one media job per attachment, gated on a newly created item.
+
+    Engagement re-scores (``created`` false/absent) and the ``media.analyzed``
+    path fork nothing, so a rescore or a media completion can never re-fork.
+    """
+
+    if not payload.get("created"):
+        return []
+    item_id_value = payload.get("item_id")
+    if not item_id_value:
+        raise PermanentMessageError("normalized payload is missing item_id")
+    try:
+        item_id = uuid.UUID(str(item_id_value))
+    except ValueError as error:
+        raise PermanentMessageError(f"normalized payload has invalid item_id: {item_id_value!r}") from error
+    attachments = payload.get("media") or []
+    if not isinstance(attachments, list):
+        raise PermanentMessageError("normalized payload media must be a list")
+    jobs: list[MediaJob] = []
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            raise PermanentMessageError("normalized payload media entries must be objects")
+        url = attachment.get("url")
+        raw_type = attachment.get("type", attachment.get("media_type"))
+        if not isinstance(url, str) or not url or raw_type is None:
+            raise PermanentMessageError("normalized payload media entries require url and type")
+        try:
+            media_type = raw_type if isinstance(raw_type, MediaType) else MediaType(str(raw_type))
+        except ValueError as error:
+            raise PermanentMessageError(f"normalized payload media has invalid type: {raw_type!r}") from error
+        platform_media_id = attachment.get("platform_media_id")
+        jobs.append(
+            MediaJob(
+                kind=MediaJobKind.ITEM_MEDIA,
+                item_id=item_id,
+                url=url,
+                media_type=media_type,
+                platform_media_id=str(platform_media_id) if platform_media_id is not None else None,
+            )
+        )
+    return jobs
+
+
+PublishMediaJob = Callable[[MediaJob], Awaitable[None]]
+
+
 class AnalysisWorker:
     """Orchestrates prepare -> (Stage 2) -> finalize across short transactions."""
 
@@ -249,13 +301,23 @@ class AnalysisWorker:
         classifier: IntentClassifier | None = None,
         trigger: str = "engagement_reach",
         vip_config_cache: VipConfigCache | None = None,
+        publish_media_job: PublishMediaJob | None = None,
     ) -> None:
         self.toxicity_scorer = toxicity_scorer
         self.classifier = classifier
         self.trigger = trigger
         self.vip_config_cache = vip_config_cache if vip_config_cache is not None else VipConfigCache()
+        self.publish_media_job = publish_media_job
+
+    async def _fork_media(self, payload: dict[str, Any]) -> None:
+        jobs = media_jobs_from_payload(payload)
+        if self.publish_media_job is None:
+            return
+        for job in jobs:
+            await self.publish_media_job(job)
 
     async def handle(self, payload: dict[str, Any]) -> AnalysisOutcome:
+        await self._fork_media(payload)
         context = await asyncio.to_thread(self._prepare, payload)
         if context is None:
             return AnalysisOutcome(
@@ -429,6 +491,15 @@ async def run_worker() -> None:
 
     async with broker_channel() as channel:
         topology = await declare_topology(channel)
+        producer = Producer(channel)
+
+        async def publish_media_job(job: MediaJob) -> None:
+            await producer.publish_raw(
+                MEDIA_ANALYZE,
+                json.dumps(job.model_dump(mode="json", by_alias=True)).encode(),
+            )
+
+        worker.publish_media_job = publish_media_job
         await start_config_invalidation_consumer(channel, topology.config, worker.vip_config_cache)
         consumer = QueueConsumer(channel, ITEMS_NORMALIZED, handle)
         recompute_consumer = QueueConsumer(channel, CONFIG_RECOMPUTE, handle_config_recompute)

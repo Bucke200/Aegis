@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import ValidationError
@@ -88,6 +88,7 @@ class NormalizedItem:
     edited: bool
     rescore: bool
     priority: int
+    media: list[dict[str, Any]] = field(default_factory=list)
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -99,6 +100,7 @@ class NormalizedItem:
             "script": self.script,
             "created": self.created,
             "rescore": self.rescore,
+            "media": list(self.media),
         }
 
 
@@ -125,6 +127,18 @@ class Normalizer:
         if item_data.source is Source.MANUAL or self._has_open_incident(session, account):
             priority = HIGH_PRIORITY
 
+        media = (
+            [
+                {
+                    "url": attachment.url,
+                    "type": attachment.type.value,
+                    "platform_media_id": attachment.platform_media_id,
+                }
+                for attachment in item_data.media
+            ]
+            if created
+            else []
+        )
         return NormalizedItem(
             item_id=str(item.id),
             dedup_key=item.dedup_key,
@@ -136,6 +150,7 @@ class Normalizer:
             edited=edited,
             rescore=rescore,
             priority=priority,
+            media=media,
         )
 
     def _upsert_account(self, session: Session, item_data: ItemV1) -> Account:
