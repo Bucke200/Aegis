@@ -28,7 +28,7 @@ class ModelSpec:
 def _download_openclip(target: Path) -> None:
     open_clip = importlib.import_module("open_clip")
     create = open_clip.create_model_and_transforms
-    create("ViT-B-32", pretrained="openai")
+    create("ViT-B-32", pretrained="openai", cache_dir=str(target))
 
 
 def _download_paddleocr(lang: str) -> Callable[[Path], None]:
