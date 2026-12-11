@@ -68,9 +68,7 @@ def seed_alert() -> None:
             row.id for row in session.execute(select(Alert).where(Alert.group_key == SEEDED_ALERT_GROUP_KEY)).scalars()
         ]
         for alert_id in seeded_ids:
-            for delivery in session.execute(
-                select(AlertDelivery).where(AlertDelivery.alert_id == alert_id)
-            ).scalars():
+            for delivery in session.execute(select(AlertDelivery).where(AlertDelivery.alert_id == alert_id)).scalars():
                 session.delete(delivery)
             session.flush()
             alert = session.get(Alert, alert_id)
