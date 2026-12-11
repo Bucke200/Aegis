@@ -49,4 +49,9 @@ JOBS: tuple[Job, ...] = (
         schedule=Every(60),
         target="aegis.alerting.jobs.send_daily_digests",
     ),
+    Job(
+        name="evidence.source_removed",
+        schedule=Every(300),
+        target="aegis.evidence.removal.run_checks",
+    ),
 )

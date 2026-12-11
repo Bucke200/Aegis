@@ -14,11 +14,13 @@ from aegis import __version__
 from aegis.api.middleware import AuditMiddleware, RateLimiter, RateLimitMiddleware
 from aegis.api.routers.alerts import router as alerts_router
 from aegis.api.routers.auth import router as auth_router
+from aegis.api.routers.evidence import router as evidence_router
 from aegis.api.routers.incidents import router as incidents_router
 from aegis.api.routers.sources import router as sources_router
 from aegis.api.routers.submissions import router as submissions_router
 from aegis.api.routers.users import router as users_router
 from aegis.api.routers.vips import router as vips_router
+from aegis.api.services.evidence import EvidenceEmptyError, EvidenceIntegrityError, EvidenceNotFoundError
 from aegis.api.services.incidents import (
     IncidentNotFoundError,
     InvalidTransitionError,
@@ -83,6 +85,7 @@ def create_app() -> FastAPI:
     app.include_router(users_router)
     app.include_router(vips_router)
     app.include_router(incidents_router)
+    app.include_router(evidence_router)
     app.include_router(submissions_router)
     app.include_router(sources_router)
     app.include_router(websocket_router)
@@ -114,6 +117,18 @@ def create_app() -> FastAPI:
     @app.exception_handler(IncidentNotFoundError)
     async def _incident_not_found(request: Request, exc: IncidentNotFoundError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @app.exception_handler(EvidenceNotFoundError)
+    async def _evidence_not_found(request: Request, exc: EvidenceNotFoundError) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": "evidence not found"})
+
+    @app.exception_handler(EvidenceIntegrityError)
+    async def _evidence_integrity(request: Request, exc: EvidenceIntegrityError) -> JSONResponse:
+        return JSONResponse(status_code=500, content={"detail": "evidence integrity check failed"})
+
+    @app.exception_handler(EvidenceEmptyError)
+    async def _evidence_empty(request: Request, exc: EvidenceEmptyError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": "incident has no evidence to export"})
 
     @app.exception_handler(InvalidTransitionError)
     async def _invalid_transition(request: Request, exc: InvalidTransitionError) -> JSONResponse:

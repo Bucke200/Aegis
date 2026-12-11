@@ -176,6 +176,7 @@ def test_registry_starts_with_the_heartbeat_job() -> None:
     from aegis.collectors.manual.jobs import expire_stuck
     from aegis.collectors.staleness import mark_stale_sources
     from aegis.common.jobs import JOBS, heartbeat
+    from aegis.evidence.removal import run_checks
 
     assert [job.name for job in JOBS] == [
         "scheduler.heartbeat",
@@ -184,6 +185,7 @@ def test_registry_starts_with_the_heartbeat_job() -> None:
         "alerting.escalate",
         "alerting.digest_hourly",
         "alerting.digest_daily",
+        "evidence.source_removed",
     ]
     assert JOBS[0].schedule == Every(60.0)
     assert JOBS[0].timeout_seconds > 0
@@ -198,6 +200,8 @@ def test_registry_starts_with_the_heartbeat_job() -> None:
     assert resolve_target(JOBS[4].target) is send_hourly_digests
     assert JOBS[5].schedule == Every(60)
     assert resolve_target(JOBS[5].target) is send_daily_digests
+    assert JOBS[6].schedule == Every(300)
+    assert resolve_target(JOBS[6].target) is run_checks
 
 
 @DB_REQUIRED
