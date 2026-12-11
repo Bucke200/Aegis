@@ -11,7 +11,7 @@ The live-proxy tests are gated separately on ``CAPTURE_TEST_PROXY_URL`` and
 their target URL, because the WP-17 compose slice owns the live Squid proof:
 it sets ``CAPTURE_TEST_PROXY_URL`` to the proxy endpoint and
 ``CAPTURE_TEST_PRIVATE_URL`` to a private-range target the proxy can route to
-on port 80 or 443. They need neither the database nor the broker.
+on port 80. They need neither the database nor the broker.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import json
 import os
 import uuid
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -82,7 +83,7 @@ LIVE_PROXY_CAPTURE_REQUIRED = pytest.mark.skipif(
     ),
 )
 
-PROXY_DENIAL_MARKERS = ("403", "err_access_denied", "access denied", "forbidden")
+PROXY_DENIAL_MARKERS = ("HTTP 403", "err_access_denied")
 
 
 class FakeRenderer:
@@ -216,8 +217,8 @@ async def test_playwright_via_live_proxy_denies_private_destination() -> None:
     """A private-range destination is refused by the live Squid proxy.
 
     The target is the URL the WP-17 compose slice publishes as
-    ``CAPTURE_TEST_PRIVATE_URL``: a private-range address the proxy itself can
-    route to on port 80 or 443, so the refusal comes from the proxy's
+    ``CAPTURE_TEST_PRIVATE_URL``: an ``http`` private-range address the proxy
+    itself can route to on port 80, so the refusal comes from the proxy's
     destination policy and not from an unroutable address. The proxy denial
     surfaces either as the proxy's HTTP 403 response page or as Chromium's
     ``net::ERR_ACCESS_DENIED``; a connection refusal or a timeout is not a
@@ -226,14 +227,19 @@ async def test_playwright_via_live_proxy_denies_private_destination() -> None:
 
     proxy = os.environ["CAPTURE_TEST_PROXY_URL"]
     private_url = os.environ["CAPTURE_TEST_PRIVATE_URL"]
+    if urlsplit(private_url).scheme.lower() != "http":
+        pytest.skip(
+            "CAPTURE_TEST_PRIVATE_URL must use the http scheme (port-80 private target): "
+            "https CONNECT tunnel errors carry no denial marker"
+        )
     renderer = await _started_proxy_renderer(proxy)
     try:
         with pytest.raises(PageCaptureError) as denial:
             await renderer.capture_page(private_url)
     finally:
         await renderer.close()
-    message = str(denial.value).lower()
-    assert any(marker in message for marker in PROXY_DENIAL_MARKERS), message
+    message = str(denial.value)
+    assert any(marker.lower() in message.lower() for marker in PROXY_DENIAL_MARKERS), message
 
 
 @LIVE_PROXY_CAPTURE_REQUIRED
