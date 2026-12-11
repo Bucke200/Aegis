@@ -126,6 +126,11 @@ class Settings(BaseSettings):
     capture_media_max_bytes: int = 25_000_000
     capture_html_max_bytes: int = 10_000_000
     capture_chromium_sandbox: bool = True
+    media_max_image_bytes: int = 25_000_000
+    media_max_video_bytes: int = 100_000_000
+    media_max_file_bytes: int = 25_000_000
+    clamav_timeout_seconds: float = 30.0
+    models_dir: str = "./models"
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod

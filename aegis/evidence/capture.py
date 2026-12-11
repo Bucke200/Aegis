@@ -29,6 +29,7 @@ from aegis.common.config import Settings, get_settings
 from aegis.common.db import get_session_factory
 from aegis.common.events import CaptureRequest, IncidentChange, build_incident_event
 from aegis.common.logging import configure_logging, get_logger
+from aegis.common.media_types import ALLOWED_IMAGE_CONTENT_TYPES, ALLOWED_MEDIA_CONTENT_TYPES
 from aegis.common.messaging import MessageContext, PermanentMessageError, QueueConsumer, RetryPolicy, broker_channel
 from aegis.common.models.collected import Account, AccountVipScore, Item
 from aegis.common.models.enums import (
@@ -56,11 +57,6 @@ PROFILE_URL_TEMPLATES: dict[str, str] = {
 _ERROR_LIMIT = 4000
 
 MEDIA_URL_LIMIT = 20
-
-ALLOWED_MEDIA_CONTENT_TYPES = frozenset(
-    {"image/jpeg", "image/png", "image/gif", "image/webp", "video/mp4", "video/webm"}
-)
-ALLOWED_IMAGE_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 
 
 def _truncate_error(text: str) -> str:
