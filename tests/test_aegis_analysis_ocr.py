@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from datetime import UTC, datetime
@@ -36,6 +37,7 @@ DB_REQUIRED = pytest.mark.skipif(
 
 OCR_THREAT = "I will shoot asha example with a gun tomorrow"
 OCR_THREAT_V2 = "I will shoot asha example with a gun tomorrow at the office"
+HINDI_OCR_THREAT = "\u0924\u0941\u092e\u094d\u0939\u0947\u0902 \u0917\u094b\u0932\u0940 \u092e\u093e\u0930 \u092c\u0902\u0926\u0942\u0915 \u0918\u0930"
 
 GOOD: dict[str, Any] = {
     "intent": "violent_threat",
@@ -80,12 +82,29 @@ class _FakeLlmClient:
         return response
 
 
+class _BarrierLlmClient:
+    model_version = "fake-llm-barrier"
+
+    def __init__(self, responses: list[Any]) -> None:
+        self.responses = list(responses)
+        self.calls = 0
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def complete_json(self, system: str, user: str) -> dict[str, Any]:
+        self.calls += 1
+        self.entered.set()
+        await asyncio.wait_for(self.release.wait(), timeout=30)
+        return self.responses.pop(0)
+
+
 def _setup(
     db_session: Session,
     sink: dict[str, Any],
     *,
     ocr_text: str | None = OCR_THREAT,
     caption: str = "lovely day at the park with friends",
+    language: str | None = None,
 ) -> tuple[VIP, Item]:
     vip = VIP(name=f"Asha Example {uuid.uuid4().hex[:8]}")
     db_session.add(vip)
@@ -110,6 +129,7 @@ def _setup(
         url="https://example.invalid/post/wp22-analysis",
         collected_at=datetime(2026, 12, 1, tzinfo=UTC),
         text=caption,
+        language=language,
         ocr_text=ocr_text,
         raw={"text": "fixture"},
     )
@@ -337,5 +357,107 @@ async def test_media_analyzed_without_ocr_text_produces_no_ocr_detections(db_ses
             .where(Detection.item_id == item.id, Detection.input_variant == InputVariant.OCR_TEXT)
         ).scalar_one()
         assert count == 0
+    finally:
+        _cleanup(db_session, sink, budget_before)
+
+
+@DB_REQUIRED
+async def test_hindi_ocr_scanned_under_english_caption_language(db_session: Session) -> None:
+    sink: dict[str, Any] = {}
+    budget_before = _budget_used(db_session)
+    client = _FakeLlmClient([GOOD])
+    try:
+        _vip, item = _setup(db_session, sink, ocr_text=HINDI_OCR_THREAT, language="en")
+        worker = AnalysisWorker(
+            toxicity_scorer=_FakeToxicityScorer(0.0),  # type: ignore[arg-type]
+            classifier=IntentClassifier(client),  # type: ignore[arg-type]
+        )
+        outcome = await worker.handle_media_analyzed(_payload(item.id, HINDI_OCR_THREAT))
+
+        assert outcome.created is True
+        assert client.calls == 1
+        db_session.rollback()
+        db_session.expire_all()
+        lexicon = db_session.execute(
+            select(Detection).where(
+                Detection.item_id == item.id,
+                Detection.detector == "text_lexicon",
+                Detection.input_variant == InputVariant.OCR_TEXT,
+            )
+        ).scalar_one()
+        assert lexicon.details["threat_class"] is True
+        assert lexicon.score >= 0.35
+    finally:
+        _cleanup(db_session, sink, budget_before)
+
+
+@DB_REQUIRED
+async def test_concurrent_media_analyzed_charges_stage2_once(db_session: Session) -> None:
+    sink: dict[str, Any] = {}
+    budget_before = _budget_used(db_session)
+    reserved = get_settings().llm_reserved_tokens_per_call
+    client = _BarrierLlmClient([GOOD, GOOD])
+    try:
+        _vip, item = _setup(db_session, sink)
+        worker = AnalysisWorker(
+            toxicity_scorer=_FakeToxicityScorer(0.0),  # type: ignore[arg-type]
+            classifier=IntentClassifier(client),  # type: ignore[arg-type]
+        )
+        payload = _payload(item.id)
+        tasks = [
+            asyncio.create_task(worker.handle_media_analyzed(payload)),
+            asyncio.create_task(worker.handle_media_analyzed(payload)),
+        ]
+        calls_before_release = 0
+        try:
+            await asyncio.wait_for(client.entered.wait(), timeout=30)
+            await asyncio.sleep(0.5)
+            calls_before_release = client.calls
+        finally:
+            client.release.set()
+        outcomes = await asyncio.gather(*tasks)
+
+        assert calls_before_release == 1
+        assert client.calls == 1
+        assert _budget_used(db_session) - budget_before == reserved
+        assert outcomes[0].incident_id is not None
+        assert outcomes[0].incident_id == outcomes[1].incident_id
+        assert sorted(outcome.created for outcome in outcomes) == [False, True]
+    finally:
+        _cleanup(db_session, sink, budget_before)
+
+
+@DB_REQUIRED
+async def test_text_handler_degraded_marks_only_text_rows(db_session: Session) -> None:
+    sink: dict[str, Any] = {}
+    budget_before = _budget_used(db_session)
+    try:
+        _vip, item = _setup(db_session, sink, caption=OCR_THREAT)
+        db_session.add(
+            Detection(
+                scope=DetectionScope.ITEM,
+                item_id=item.id,
+                vip_id=None,
+                detector="text_lexicon",
+                model_version="2026.10.1",
+                input_variant=InputVariant.OCR_TEXT,
+                score=0.1,
+                details={"threat_class": False},
+            )
+        )
+        db_session.commit()
+        worker = AnalysisWorker(toxicity_scorer=_FakeToxicityScorer(0.0))  # type: ignore[arg-type]
+        outcome = await worker.handle({"item_id": str(item.id), "created": False, "rescore": False})
+
+        assert outcome.degraded is True
+        db_session.rollback()
+        db_session.expire_all()
+        rows = db_session.execute(select(Detection).where(Detection.item_id == item.id)).scalars().all()
+        ocr_rows = [row for row in rows if row.input_variant == InputVariant.OCR_TEXT]
+        text_rows = [row for row in rows if row.input_variant == InputVariant.TEXT]
+        assert ocr_rows
+        assert text_rows
+        assert all((row.details or {}).get("degraded") is not True for row in ocr_rows)
+        assert all((row.details or {}).get("degraded") is True for row in text_rows)
     finally:
         _cleanup(db_session, sink, budget_before)

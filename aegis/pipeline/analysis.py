@@ -31,11 +31,11 @@ from urllib.parse import urlparse
 
 from aio_pika.abc import AbstractChannel, AbstractExchange, AbstractIncomingMessage, AbstractQueue
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import Connection, select, text
 from sqlalchemy.orm import Session
 
 from aegis.common.config import get_settings
-from aegis.common.db import session_scope
+from aegis.common.db import get_engine, session_scope
 from aegis.common.events import MediaJob, MediaJobKind, parse_config_changed, parse_media_analyzed
 from aegis.common.llm_budget import BudgetExhaustedError, charge_tokens
 from aegis.common.logging import configure_logging, get_logger
@@ -58,6 +58,9 @@ from aegis.pipeline.incidents import (
     upsert_item_incident,
 )
 from aegis.pipeline.scoring import VipLink, score_item
+
+_MEDIA_OCR_LOCK = text("SELECT pg_advisory_lock(hashtext(:lock_key))")
+_MEDIA_OCR_UNLOCK = text("SELECT pg_advisory_unlock(hashtext(:lock_key))")
 
 
 class VipConfigCache:
@@ -386,6 +389,7 @@ class AnalysisWorker:
             stage2_detection,
             degraded,
             trigger,
+            InputVariant.TEXT,
         )
 
     async def handle_media_analyzed(self, payload: dict[str, Any]) -> AnalysisOutcome:
@@ -396,44 +400,79 @@ class AnalysisWorker:
         Stage 2 is charged only when the aggregate changed: its sha is stored
         in the OCR Stage 2 detection details, and a redelivered event whose
         aggregate sha is already recorded neither re-charges nor re-calls.
+        A per-item session advisory lock is held across prepare, Stage 2, and
+        finalize so concurrent handlers for one item cannot both pass the sha
+        guard and double-charge; different items hash to different locks.
         """
 
         try:
             event = parse_media_analyzed(payload)
         except (ValidationError, ValueError) as error:
             raise PermanentMessageError(f"invalid media analyzed payload: {error}") from error
-        snapshot = await asyncio.to_thread(self._prepare_media_ocr, event.item_id)
-        stage2_detection: DetectionDraft | None = None
-        degraded = False
-        degraded_variant: InputVariant | None = None
-        if snapshot.aggregate_sha256 is not None and snapshot.stage1_passes and not snapshot.stage2_already_run:
-            if self.classifier is None:
-                degraded = True
-                degraded_variant = InputVariant.OCR_TEXT
-            else:
-                outcome = await run_stage2(
-                    self.classifier,
-                    snapshot.ocr_text,
-                    snapshot.context.vip_names,
-                    charge_budget=self._charge_budget,
-                    input_variant=InputVariant.OCR_TEXT,
-                )
-                if outcome.detection is not None:
-                    stage2_detection = replace(
-                        outcome.detection,
-                        details={**outcome.detection.details, "ocr_sha256": snapshot.aggregate_sha256},
-                    )
-                else:
+        connection = await asyncio.to_thread(self._acquire_media_ocr_lock, event.item_id)
+        try:
+            snapshot = await asyncio.to_thread(self._prepare_media_ocr, event.item_id)
+            stage2_detection: DetectionDraft | None = None
+            degraded = False
+            degraded_variant: InputVariant | None = None
+            if snapshot.aggregate_sha256 is not None and snapshot.stage1_passes and not snapshot.stage2_already_run:
+                if self.classifier is None:
                     degraded = True
                     degraded_variant = InputVariant.OCR_TEXT
-        return await asyncio.to_thread(
-            self._finalize,
-            snapshot.context,
-            stage2_detection,
-            degraded,
-            "media_analyzed",
-            degraded_variant,
-        )
+                else:
+                    outcome = await run_stage2(
+                        self.classifier,
+                        snapshot.ocr_text,
+                        snapshot.context.vip_names,
+                        charge_budget=self._charge_budget,
+                        input_variant=InputVariant.OCR_TEXT,
+                    )
+                    if outcome.detection is not None:
+                        stage2_detection = replace(
+                            outcome.detection,
+                            details={**outcome.detection.details, "ocr_sha256": snapshot.aggregate_sha256},
+                        )
+                    else:
+                        degraded = True
+                        degraded_variant = InputVariant.OCR_TEXT
+            return await asyncio.to_thread(
+                self._finalize,
+                snapshot.context,
+                stage2_detection,
+                degraded,
+                "media_analyzed",
+                degraded_variant,
+            )
+        finally:
+            await asyncio.shield(asyncio.to_thread(self._release_media_ocr_lock, connection, event.item_id))
+
+    @staticmethod
+    def _acquire_media_ocr_lock(item_id: uuid.UUID) -> Connection:
+        connection = get_engine().connect()
+        try:
+            connection.execute(_MEDIA_OCR_LOCK, {"lock_key": f"media-ocr:{item_id}"})
+            if connection.in_transaction():
+                connection.commit()
+        except Exception:
+            try:
+                connection.invalidate()
+            finally:
+                connection.close()
+            raise
+        return connection
+
+    @staticmethod
+    def _release_media_ocr_lock(connection: Connection, item_id: uuid.UUID) -> None:
+        try:
+            unlocked = bool(connection.execute(_MEDIA_OCR_UNLOCK, {"lock_key": f"media-ocr:{item_id}"}).scalar_one())
+            if connection.in_transaction():
+                connection.commit()
+            if not unlocked:
+                connection.invalidate()
+        except Exception:
+            connection.invalidate()
+        finally:
+            connection.close()
 
     def _prepare_media_ocr(self, item_id: uuid.UUID) -> _MediaOcrSnapshot:
         with session_scope() as session:
@@ -461,7 +500,7 @@ class AnalysisWorker:
                 )
             result = run_stage1(
                 ocr_text,
-                item.language,
+                None,
                 toxicity_scorer=self.toxicity_scorer,
                 input_variant=InputVariant.OCR_TEXT,
             )
