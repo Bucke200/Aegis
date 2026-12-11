@@ -5,36 +5,16 @@ import { Link, useParams } from 'react-router-dom'
 import { ApiError } from '../api/client'
 import { fetchIncident } from '../api/incidents'
 import { fetchDirectory } from '../api/users'
-import type { EvidenceArtifact, IncidentDetail } from '../api/types'
+import type { IncidentDetail } from '../api/types'
 import { useAuth } from '../auth/AuthContext'
 import { SeverityBadge, StatusBadge } from '../components/Badges'
 import { AssignControl } from '../components/incidents/AssignControl'
 import { DetectionPanel } from '../components/incidents/DetectionPanel'
+import { EvidencePanel } from '../components/incidents/EvidencePanel'
 import { HistoryTimeline } from '../components/incidents/HistoryTimeline'
 import { NotesPanel } from '../components/incidents/NotesPanel'
 import { StatusControls } from '../components/incidents/StatusControls'
-import { canEditIncidents, formatBytes, formatDateTime, OUTCOME_LABELS } from '../lib/format'
-
-function EvidenceList({ artifacts }: { artifacts: EvidenceArtifact[] }) {
-  if (artifacts.length === 0) {
-    return <p className="text-sm text-slate-500">No evidence captured.</p>
-  }
-  return (
-    <ul className="space-y-2">
-      {artifacts.map((artifact) => (
-        <li key={artifact.id} className="rounded border border-slate-200 p-2 text-xs">
-          <p className="font-medium text-slate-700">{artifact.kind}</p>
-          <p className="truncate text-slate-500" title={artifact.object_key}>
-            {artifact.object_key}
-          </p>
-          <p className="text-slate-400">
-            {formatBytes(artifact.size)} · {formatDateTime(artifact.captured_at)}
-          </p>
-        </li>
-      ))}
-    </ul>
-  )
-}
+import { canEditIncidents, formatDateTime, OUTCOME_LABELS } from '../lib/format'
 
 function Panel({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -112,6 +92,14 @@ export function IncidentDetailPage() {
             <span className="text-xs text-slate-500">outcome: {OUTCOME_LABELS[incident.outcome]}</span>
           ) : null}
           {incident.below_threshold ? <span className="text-xs text-amber-600">below threshold</span> : null}
+          {incident.source_removed ? (
+            <span
+              data-testid="source-removed-badge"
+              className="inline-flex items-center rounded bg-red-100 px-2 py-0.5 text-xs font-medium text-red-800"
+            >
+              Source removed
+            </span>
+          ) : null}
           <span className="ml-auto text-xs text-slate-500">
             detected {formatDateTime(incident.created_at)} · updated {formatDateTime(incident.updated_at)}
           </span>
@@ -205,7 +193,7 @@ export function IncidentDetailPage() {
           ) : null}
 
           <Panel title="Evidence">
-            <EvidenceList artifacts={detail.evidence} />
+            <EvidencePanel incidentId={incident.id} />
           </Panel>
         </div>
       </div>
