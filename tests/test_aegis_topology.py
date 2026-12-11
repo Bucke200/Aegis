@@ -86,8 +86,13 @@ def test_work_queue_arguments_include_priority() -> None:
     assert PRIORITY_QUEUES[ITEMS_NORMALIZED] == 2
 
 
-def test_evidence_capture_queue_has_delivery_limit() -> None:
-    assert work_queue_arguments(EVIDENCE_CAPTURE) == {"x-queue-type": "quorum", "x-delivery-limit": 1000}
+def test_evidence_capture_queue_has_delivery_limit_and_dead_letter_exchange() -> None:
+    arguments = work_queue_arguments(EVIDENCE_CAPTURE)
+    assert arguments["x-queue-type"] == "quorum"
+    assert arguments["x-delivery-limit"] == 1000
+    assert arguments["x-dead-letter-exchange"] == ""
+    assert arguments["x-dead-letter-routing-key"] == dead_letter_queue(EVIDENCE_CAPTURE)
+    assert dead_letter_queue(EVIDENCE_CAPTURE) == "evidence.capture.dlq"
 
 
 def test_retry_queue_dead_letters_to_the_work_queue() -> None:
@@ -143,6 +148,56 @@ def test_decode_message_rejects_non_object() -> None:
     message.body = b"[1, 2]"
     with pytest.raises(ValueError, match="JSON object"):
         decode_message(message)
+
+
+class _DeclaredQueue:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    async def bind(self, exchange: Any, routing_key: str = "") -> None:
+        return None
+
+
+class _DeclaredExchange:
+    pass
+
+
+class _RecordingChannel:
+    def __init__(self) -> None:
+        self.queues: dict[str, dict[str, Any]] = {}
+
+    async def declare_queue(self, name: str, *, durable: bool = True, arguments: Any = None) -> _DeclaredQueue:
+        self.queues[name] = dict(arguments or {})
+        return _DeclaredQueue(name)
+
+    async def declare_exchange(self, name: str, exchange_type: str, *, durable: bool = True) -> _DeclaredExchange:
+        return _DeclaredExchange()
+
+
+async def test_declare_topology_declares_evidence_capture_with_limit_and_dead_letter_exchange() -> None:
+    channel = _RecordingChannel()
+
+    await declare_topology(cast(Any, channel))
+
+    arguments = channel.queues[EVIDENCE_CAPTURE]
+    assert arguments["x-queue-type"] == "quorum"
+    assert arguments["x-delivery-limit"] == 1000
+    assert arguments["x-dead-letter-exchange"] == ""
+    assert arguments["x-dead-letter-routing-key"] == "evidence.capture.dlq"
+    assert channel.queues["evidence.capture.dlq"] == {"x-queue-type": "quorum"}
+
+
+@RABBITMQ_REQUIRED
+async def test_declare_topology_is_idempotent_on_a_fresh_broker() -> None:
+    async with broker_channel(os.environ["AEGIS_TEST_RABBITMQ_URL"]) as channel:
+        await declare_topology(channel)
+        await declare_topology(channel)
+        queue = await channel.declare_queue(
+            EVIDENCE_CAPTURE,
+            durable=True,
+            arguments=cast(Any, work_queue_arguments(EVIDENCE_CAPTURE)),
+        )
+        assert queue is not None
 
 
 @RABBITMQ_REQUIRED

@@ -1,4 +1,10 @@
-"""RabbitMQ topology: queues, exchanges, retries, and dead letters."""
+"""RabbitMQ topology: queues, exchanges, retries, and dead letters.
+
+The declaration arguments of ``evidence.capture`` changed (delivery limit and
+dead-letter exchange), so a broker that already declared that queue needs it
+deleted once before this version redeclares it; see
+``work_queue_arguments``.
+"""
 
 from __future__ import annotations
 
@@ -72,14 +78,30 @@ def work_queue_arguments(queue_name: str) -> dict[str, object]:
     """Declaration arguments for a work queue.
 
     ``items.normalized`` is a classic durable queue: RabbitMQ quorum queues do
-    not support message priorities. Every other work queue is a quorum queue;
+    not support message priorities. Every other work queue is a quorum queue.
     ``evidence.capture`` additionally carries ``x-delivery-limit: 1000`` so a
-    crash-looping capture consumer dead-letters instead of redelivering
-    unboundedly.
+    crash-looping capture consumer stops redelivering unboundedly, and a
+    dead-letter exchange that routes limit-exceeded messages to
+    ``evidence.capture.dlq``. A message that exceeds the delivery limit is
+    dead-lettered by the broker: the consumer's ``on_exhausted`` callback
+    never fires for it and no ``capture_failed`` record is written, so the
+    dead-letter queue is the only signal for that path (accepted residual; the
+    HTML pre-cap bounds the main crash-loop source).
+
+    Redeclaring ``evidence.capture`` with these arguments fails on a broker
+    that already declared the queue without them, because RabbitMQ rejects a
+    mismatched redeclaration. An existing stack must delete the old queue once
+    (``rabbitmqctl delete_queue evidence.capture``) or wipe the RabbitMQ
+    volume before this version runs; a fresh broker is unaffected.
     """
 
     if queue_name == EVIDENCE_CAPTURE:
-        return {**QUORUM, "x-delivery-limit": 1000}
+        return {
+            **QUORUM,
+            "x-delivery-limit": 1000,
+            "x-dead-letter-exchange": "",
+            "x-dead-letter-routing-key": dead_letter_queue(queue_name),
+        }
     if queue_name in PRIORITY_QUEUES:
         return {"x-max-priority": PRIORITY_QUEUES[queue_name]}
     return dict(QUORUM)
