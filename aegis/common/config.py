@@ -93,6 +93,7 @@ class Settings(BaseSettings):
     slack_webhook_url: str = ""
 
     capture_egress_proxy: str = ""
+    capture_allow_direct_egress: bool = False
 
     fetch_max_bytes: int = 10 * 1024 * 1024
     fetch_timeout_seconds: float = 15.0
@@ -117,6 +118,7 @@ class Settings(BaseSettings):
     capture_timeout_seconds: int = 30
     capture_max_screenshot_height: int = 8000
     capture_media_max_bytes: int = 25_000_000
+    capture_html_max_bytes: int = 10_000_000
 
     @field_validator("telegram_api_id", mode="before")
     @classmethod

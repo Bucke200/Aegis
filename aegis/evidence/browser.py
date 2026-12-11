@@ -5,14 +5,16 @@ is enforced at the network layer: in Compose the capture container sits on
 ``capture_net`` (``internal: true``) whose only route out is the Squid
 ``egress-proxy``, and Playwright is launched with
 ``proxy=capture_egress_proxy`` so Squid resolves DNS itself at connect time
-and denies the D-08 ranges. An empty proxy setting means direct egress for
-tests and local runs.
+and denies the D-08 ranges. An empty proxy setting means direct egress and
+the capture startup guard refuses it unless ``capture_allow_direct_egress``
+is explicitly set.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from aegis import __version__
 from aegis.common.config import Settings, get_settings
@@ -53,6 +55,7 @@ class PlaywrightRenderer:
         *,
         timeout_seconds: int | None = None,
         max_screenshot_height: int | None = None,
+        html_max_bytes: int | None = None,
         proxy: str | None = None,
     ) -> None:
         resolved = settings if settings is not None else get_settings()
@@ -62,6 +65,7 @@ class PlaywrightRenderer:
         self._max_screenshot_height = (
             max_screenshot_height if max_screenshot_height is not None else resolved.capture_max_screenshot_height
         )
+        self._html_max_bytes = html_max_bytes if html_max_bytes is not None else resolved.capture_html_max_bytes
         self._proxy = proxy if proxy is not None else resolved.capture_egress_proxy
         self._playwright: Any = None
         self._browser: Any = None
@@ -74,7 +78,7 @@ class PlaywrightRenderer:
         from playwright.async_api import async_playwright
 
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(headless=True)
+        self._browser = await self._playwright.chromium.launch(headless=True, chromium_sandbox=True)
 
     async def close(self) -> None:
         """Close the browser and the Playwright driver."""
@@ -89,6 +93,12 @@ class PlaywrightRenderer:
     async def capture_page(self, url: str) -> PageCaptureResult:
         """Render ``url`` in a fresh context and return screenshot plus HTML."""
 
+        try:
+            scheme = urlsplit(url.strip()).scheme.lower()
+        except ValueError as exc:
+            raise PageCaptureError("unsupported URL scheme") from exc
+        if scheme not in {"http", "https"}:
+            raise PageCaptureError("unsupported URL scheme")
         await self.start()
         browser = self._browser
         context_options: dict[str, Any] = {
@@ -112,6 +122,9 @@ class PlaywrightRenderer:
                 "() => Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)"
             )
             page_height = int(height_value or 0)
+            html_length_value = await page.evaluate("() => document.documentElement.outerHTML.length")
+            if int(html_length_value or 0) > self._html_max_bytes:
+                raise PageCaptureError("page too large")
             if page_height > self._max_screenshot_height:
                 screenshot = await page.screenshot(
                     type="png",

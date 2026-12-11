@@ -6,7 +6,9 @@ with an explicit reason; CI installs neither and the skips stay visible.
 
 from __future__ import annotations
 
+import sys
 import threading
+import types
 import uuid
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -24,7 +26,7 @@ from aegis.common.models.enums import CaptureTrigger, DiscoveredVia, EvidenceKin
 from aegis.common.models.incidents import Incident
 from aegis.common.models.ops import EvidenceArtifact, EvidenceManifest, Outbox
 from aegis.common.storage import StoredObject, sha256_hex
-from aegis.evidence.browser import PlaywrightRenderer
+from aegis.evidence.browser import PageCaptureError, PlaywrightRenderer
 from aegis.evidence.capture import CaptureService
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "web"
@@ -56,6 +58,168 @@ class FakeStorage:
 class UnusedFetcher:
     async def fetch(self, url: str, **kwargs: Any) -> Any:
         raise AssertionError(f"unexpected fetch for {url}")
+
+
+class _FakeHarness:
+    def __init__(self) -> None:
+        self.launch_kwargs: dict[str, Any] = {}
+        self.context_kwargs: dict[str, Any] = {}
+        self.page_height = 100
+        self.html_length = 200
+        self.html = "<html>fake fixture</html>"
+        self.page = _FakePage(self)
+        self.browser = _FakeBrowser(self)
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async_api = types.ModuleType("playwright.async_api")
+        async_api.async_playwright = lambda: _FakePlaywrightRoot(self)  # type: ignore[attr-defined]
+        package = types.ModuleType("playwright")
+        package.async_api = async_api  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "playwright", package)
+        monkeypatch.setitem(sys.modules, "playwright.async_api", async_api)
+
+
+class _FakeResponse:
+    status = 200
+
+
+class _FakePage:
+    def __init__(self, harness: _FakeHarness) -> None:
+        self._harness = harness
+        self.url = "about:blank"
+        self.goto_calls: list[tuple[str, dict[str, Any]]] = []
+        self.screenshot_calls: list[dict[str, Any]] = []
+        self.content_calls = 0
+        self.evaluate_scripts: list[str] = []
+
+    async def goto(self, url: str, **kwargs: Any) -> _FakeResponse:
+        self.goto_calls.append((url, kwargs))
+        self.url = url
+        return _FakeResponse()
+
+    async def evaluate(self, script: str) -> int:
+        self.evaluate_scripts.append(script)
+        if "outerHTML" in script:
+            return self._harness.html_length
+        if "scrollHeight" in script:
+            return self._harness.page_height
+        return 0
+
+    async def screenshot(self, **kwargs: Any) -> bytes:
+        self.screenshot_calls.append(kwargs)
+        return b"\x89PNG\r\n\x1a\nfake-screenshot"
+
+    async def content(self) -> str:
+        self.content_calls += 1
+        return self._harness.html
+
+
+class _FakeContext:
+    def __init__(self, harness: _FakeHarness) -> None:
+        self._harness = harness
+        self.timeout_ms: int | None = None
+
+    def set_default_timeout(self, timeout_ms: int) -> None:
+        self.timeout_ms = timeout_ms
+
+    async def new_page(self) -> _FakePage:
+        return self._harness.page
+
+    async def close(self) -> None:
+        return None
+
+
+class _FakeBrowser:
+    def __init__(self, harness: _FakeHarness) -> None:
+        self._harness = harness
+
+    async def new_context(self, **kwargs: Any) -> _FakeContext:
+        self._harness.context_kwargs = kwargs
+        return _FakeContext(self._harness)
+
+    async def close(self) -> None:
+        return None
+
+
+class _FakeChromium:
+    def __init__(self, harness: _FakeHarness) -> None:
+        self._harness = harness
+
+    async def launch(self, **kwargs: Any) -> _FakeBrowser:
+        self._harness.launch_kwargs = kwargs
+        return self._harness.browser
+
+
+class _FakePlaywrightRoot:
+    def __init__(self, harness: _FakeHarness) -> None:
+        self.chromium = _FakeChromium(harness)
+
+    async def start(self) -> _FakePlaywrightRoot:
+        return self
+
+    async def stop(self) -> None:
+        return None
+
+
+async def test_playwright_launch_enables_chromium_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _FakeHarness()
+    harness.install(monkeypatch)
+    renderer = PlaywrightRenderer(Settings(capture_egress_proxy="", capture_allow_direct_egress=True))
+
+    await renderer.start()
+    try:
+        assert harness.launch_kwargs["chromium_sandbox"] is True
+        assert "--no-sandbox" not in harness.launch_kwargs.get("args", [])
+    finally:
+        await renderer.close()
+
+
+async def test_playwright_new_context_uses_configured_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _FakeHarness()
+    harness.install(monkeypatch)
+    renderer = PlaywrightRenderer(Settings(capture_egress_proxy="http://egress-proxy:3128"))
+
+    result = await renderer.capture_page("https://example.invalid/page")
+    try:
+        assert harness.context_kwargs["proxy"] == {"server": "http://egress-proxy:3128"}
+        assert result.html == harness.html
+    finally:
+        await renderer.close()
+
+
+async def test_playwright_new_context_omits_proxy_when_direct_egress_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _FakeHarness()
+    harness.install(monkeypatch)
+    renderer = PlaywrightRenderer(Settings(capture_egress_proxy="", capture_allow_direct_egress=True))
+
+    await renderer.capture_page("https://example.invalid/page")
+    try:
+        assert "proxy" not in harness.context_kwargs
+    finally:
+        await renderer.close()
+
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://example.invalid/file", "", "example.invalid/page"])
+async def test_playwright_renderer_rejects_non_http_schemes(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    harness = _FakeHarness()
+    harness.install(monkeypatch)
+    renderer = PlaywrightRenderer(Settings(capture_egress_proxy="http://egress-proxy:3128"))
+
+    with pytest.raises(PageCaptureError, match="unsupported URL scheme"):
+        await renderer.capture_page(url)
+    assert harness.page.goto_calls == []
+
+
+async def test_playwright_renderer_rejects_oversized_html_before_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _FakeHarness()
+    harness.html_length = 10_000
+    harness.install(monkeypatch)
+    renderer = PlaywrightRenderer(Settings(capture_egress_proxy="http://egress-proxy:3128", capture_html_max_bytes=100))
+
+    with pytest.raises(PageCaptureError, match="page too large"):
+        await renderer.capture_page("https://example.invalid/big")
+    assert harness.page.content_calls == 0
+    await renderer.close()
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
