@@ -96,7 +96,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - _Requirements: 1.1, 1.2, 1.5, 1.6_
 
 - [x] 5.2 Implement reference media upload
-  - Upload reference images and compute pHash/dHash and embeddings; pre-14.2 rows are backfilled by `aegis-media-backfill` (WP-21)
+  - Upload reference images — hashes on upload; embeddings computed by media worker for item media and by `aegis-media-backfill` for reference rows (re-run backfill after new reference uploads)
   - Done when: uploaded references have stored hashes and are queryable per VIP
   - _Requirements: 1.3_
 
