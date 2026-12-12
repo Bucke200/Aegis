@@ -1,5 +1,10 @@
 """Add impersonation confirmation columns to incidents.
 
+Downgrade drops the confirmation columns, losing the confirmer and
+timestamp recorded on every incident (``incident.impersonation_confirmed``
+audit rows remain, but the incident-to-confirmer linkage is lost). This
+data loss is acceptable pre-release, the same pattern as the 0015 note.
+
 Revision ID: 0016_impersonation_confirmation
 Revises: 0015_account_incident_links
 Create Date: 2026-12-12
