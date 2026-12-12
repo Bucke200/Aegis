@@ -24,7 +24,7 @@ def test_scrub_sensitive_values_masks_raw_values_everywhere() -> None:
         "event": "call 9876543210 about victim@example.test",
         "email": "victim@example.test",
         "aadhaar": "123456789012",
-        "nested": {"phone": "98765 43210", "values": ["pan ABCDE1234F", 3]},
+        "nested": {"phone": "98765 43210", "values": ["pan ABCDE1234F", 3, "c816c086-bfdd-4477-8d5a-030856c29595"]},
         "incident_id": "12345678-9abc-4def-8abc-1234567890ab",
         "timestamp": "2026-10-13T01:02:03Z",
         "level": "info",
@@ -40,6 +40,7 @@ def test_scrub_sensitive_values_masks_raw_values_everywhere() -> None:
     assert scrubbed["timestamp"] == event["timestamp"]
     assert scrubbed["level"] == "info"
     assert scrubbed["nested"]["values"][1] == 3
+    assert scrubbed["nested"]["values"][2] == "c816c086-bfdd-4477-8d5a-030856c29595"
 
 
 def test_scrubbed_logging_output_contains_no_raw_values(capsys) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from collections.abc import MutableMapping
 from typing import Any
@@ -13,6 +14,7 @@ from aegis.common.config import check_insecure_defaults, get_settings
 from aegis.common.masking import mask_text
 
 _SCRUB_EXEMPT_KEYS = frozenset({"timestamp", "level"})
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 def _scrub_exempt(key: str) -> bool:
@@ -21,6 +23,8 @@ def _scrub_exempt(key: str) -> bool:
 
 def _scrub_value(value: Any) -> Any:
     if isinstance(value, str):
+        if _UUID.fullmatch(value):
+            return value
         return mask_text(value)
     if isinstance(value, dict):
         return {
@@ -37,9 +41,10 @@ def _scrub_value(value: Any) -> Any:
 def scrub_sensitive_values(logger: Any, method_name: str, event_dict: MutableMapping[str, Any]) -> dict[str, Any]:
     """Mask sensitive values in every string field before JSON rendering.
 
-    Identifier fields (``id`` / ``*_id``), the timestamp, and the level are
-    left intact so logs stay correlatable; everything else, including the
-    event message and nested structures, goes through the full masker.
+    Identifier fields (``id`` / ``*_id``), UUID-shaped values, the timestamp,
+    and the level are left intact so logs stay correlatable; everything else,
+    including the event message and nested structures, goes through the full
+    masker.
     """
 
     return {key: value if _scrub_exempt(key) else _scrub_value(value) for key, value in event_dict.items()}
