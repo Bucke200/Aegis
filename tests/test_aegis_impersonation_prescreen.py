@@ -1150,3 +1150,201 @@ def test_manual_profile_prescreens_only_submitted_vip(pg_engine) -> None:
             if user_id is not None:
                 session.execute(delete(User).where(User.id == user_id))
             session.commit()
+
+
+@DB_REQUIRED
+def test_manual_profile_without_vip_id_prescreens_alias_token_match(pg_engine) -> None:
+    import asyncio
+    import json as json_module
+
+    from sqlalchemy.orm import Session as PgSession
+
+    from aegis.collectors.manual.service import ManualSubmissionService
+    from aegis.common.db import session_scope
+    from aegis.common.models.enums import SubmissionKind, SubmissionStatus, UserRole
+    from aegis.common.models.ops import User
+    from aegis.common.models.submissions import Submission
+    from aegis.common.topology import MEDIA_ANALYZE
+
+    suffix = uuid.uuid4().hex[:8]
+    user_id: uuid.UUID | None = None
+    vip_a_id: uuid.UUID | None = None
+    vip_b_id: uuid.UUID | None = None
+    account_after: uuid.UUID | None = None
+    with PgSession(pg_engine) as session:
+        user = User(email=f"manual-{suffix}@example.test", password_hash="x", role=UserRole.ANALYST)
+        session.add(user)
+        session.flush()
+        user_id = user.id
+        vip_a = VIP(name="Asha Example")
+        session.add(vip_a)
+        session.flush()
+        vip_a_id = vip_a.id
+        session.add(VipAlias(vip_id=vip_a.id, alias="Asha Example", kind=AliasKind.NAME))
+        session.add(
+            OfficialAccount(
+                vip_id=vip_a.id,
+                source=Source.X,
+                platform_account_id=f"official-a-{suffix}",
+                handle="asha_example",
+                verified_at=NOW,
+            )
+        )
+        vip_b = VIP(name="Meera Solvane")
+        session.add(vip_b)
+        session.flush()
+        vip_b_id = vip_b.id
+        session.add(VipAlias(vip_id=vip_b.id, alias="Meera Solvane", kind=AliasKind.NAME))
+        session.add(
+            OfficialAccount(
+                vip_id=vip_b.id,
+                source=Source.X,
+                platform_account_id=f"official-b-{suffix}",
+                handle="meera_example",
+                verified_at=NOW,
+            )
+        )
+        submission = Submission(
+            url=f"https://x.com/xxashaexamplexx{suffix}",
+            normalized_url=f"https://x.com/xxashaexamplexx{suffix}",
+            kind=SubmissionKind.PROFILE,
+            submitted_by=user.id,
+            vip_id=None,
+            status=SubmissionStatus.QUEUED,
+            analyst_text="profile bio text",
+            item_dedup_key=f"manual-{suffix}",
+        )
+        session.add(submission)
+        session.flush()
+        submission_id = submission.id
+        session.commit()
+
+    published: list[tuple[str, bytes]] = []
+
+    class FakeProducer:
+        async def publish_raw(self, queue_name: str, body: bytes, **kwargs: object) -> None:
+            published.append((queue_name, body))
+
+    service = ManualSubmissionService(session_scope_factory=session_scope, producer=FakeProducer())
+    try:
+        result = asyncio.run(service.process_submission(submission_id))
+        assert result is SubmissionStatus.PUBLISHED
+        media_publishes = [body for queue, body in published if queue == MEDIA_ANALYZE]
+        assert len(media_publishes) == 1
+        account_after = uuid.UUID(json_module.loads(media_publishes[0].decode())["account_id"])
+        with PgSession(pg_engine) as session:
+            rows_a = list(
+                session.execute(
+                    select(AccountVipScore).where(
+                        AccountVipScore.account_id == account_after, AccountVipScore.vip_id == vip_a_id
+                    )
+                ).scalars()
+            )
+            rows_b = list(
+                session.execute(
+                    select(AccountVipScore).where(
+                        AccountVipScore.account_id == account_after, AccountVipScore.vip_id == vip_b_id
+                    )
+                ).scalars()
+            )
+            assert len(rows_a) == 1
+            assert rows_a[0].state is ScoreState.PENDING_EMBEDDINGS
+            assert rows_b == []
+    finally:
+        with PgSession(pg_engine) as session:
+            if account_after is not None:
+                session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_after))
+                session.execute(delete(Account).where(Account.id == account_after))
+            session.execute(delete(Submission).where(Submission.id == submission_id))
+            if vip_a_id is not None:
+                session.execute(delete(VIP).where(VIP.id == vip_a_id))
+            if vip_b_id is not None:
+                session.execute(delete(VIP).where(VIP.id == vip_b_id))
+            if user_id is not None:
+                session.execute(delete(User).where(User.id == user_id))
+            session.commit()
+
+
+@DB_REQUIRED
+def test_manual_profile_without_vip_id_or_token_creates_no_rows(pg_engine) -> None:
+    import asyncio
+
+    from sqlalchemy.orm import Session as PgSession
+
+    from aegis.collectors.manual.service import ManualSubmissionService
+    from aegis.common.db import session_scope
+    from aegis.common.models.enums import SubmissionKind, SubmissionStatus, UserRole
+    from aegis.common.models.ops import User
+    from aegis.common.models.submissions import Submission
+    from aegis.common.topology import MEDIA_ANALYZE
+
+    suffix = uuid.uuid4().hex[:8]
+    user_id: uuid.UUID | None = None
+    vip_id: uuid.UUID | None = None
+    account_after: uuid.UUID | None = None
+    with PgSession(pg_engine) as session:
+        user = User(email=f"manual-{suffix}@example.test", password_hash="x", role=UserRole.ANALYST)
+        session.add(user)
+        session.flush()
+        user_id = user.id
+        vip = VIP(name="Asha Example")
+        session.add(vip)
+        session.flush()
+        vip_id = vip.id
+        session.add(VipAlias(vip_id=vip.id, alias="Asha Example", kind=AliasKind.NAME))
+        session.add(
+            OfficialAccount(
+                vip_id=vip.id,
+                source=Source.X,
+                platform_account_id=f"official-{suffix}",
+                handle="asha_example",
+                verified_at=NOW,
+            )
+        )
+        submission = Submission(
+            url=f"https://x.com/plainprofile{suffix}",
+            normalized_url=f"https://x.com/plainprofile{suffix}",
+            kind=SubmissionKind.PROFILE,
+            submitted_by=user.id,
+            vip_id=None,
+            status=SubmissionStatus.QUEUED,
+            analyst_text="profile bio text",
+            item_dedup_key=f"manual-{suffix}",
+        )
+        session.add(submission)
+        session.flush()
+        submission_id = submission.id
+        session.commit()
+
+    published: list[tuple[str, bytes]] = []
+
+    class FakeProducer:
+        async def publish_raw(self, queue_name: str, body: bytes, **kwargs: object) -> None:
+            published.append((queue_name, body))
+
+    service = ManualSubmissionService(session_scope_factory=session_scope, producer=FakeProducer())
+    try:
+        result = asyncio.run(service.process_submission(submission_id))
+        assert result is SubmissionStatus.PUBLISHED
+        assert [body for queue, body in published if queue == MEDIA_ANALYZE] == []
+        with PgSession(pg_engine) as session:
+            stored_submission = session.get(Submission, submission_id)
+            assert stored_submission is not None
+            account_after = stored_submission.account_id
+            assert account_after is not None
+            assert session.get(Account, account_after) is not None
+            rows = list(
+                session.execute(select(AccountVipScore).where(AccountVipScore.account_id == account_after)).scalars()
+            )
+            assert rows == []
+    finally:
+        with PgSession(pg_engine) as session:
+            if account_after is not None:
+                session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_after))
+                session.execute(delete(Account).where(Account.id == account_after))
+            session.execute(delete(Submission).where(Submission.id == submission_id))
+            if vip_id is not None:
+                session.execute(delete(VIP).where(VIP.id == vip_id))
+            if user_id is not None:
+                session.execute(delete(User).where(User.id == user_id))
+            session.commit()

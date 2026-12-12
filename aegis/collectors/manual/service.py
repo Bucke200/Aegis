@@ -42,6 +42,7 @@ from aegis.common.text import MAX_EXTRACTED_TEXT_CHARS, strip_control_chars
 from aegis.common.topology import ITEMS_RAW, MEDIA_ANALYZE
 from aegis.detectors.impersonation.prescreen import (
     PrescreenCacheEntry,
+    alias_token_candidate_vip_ids,
     compute_profile_hash,
     run_prescreen,
     store_prescreen_cache_entries,
@@ -619,7 +620,13 @@ class ManualSubmissionService:
             if account_row is not None:
                 account_row.profile_hash = merged_hash
                 if snapshot.vip_id is not None:
-                    outcome = run_prescreen(session, account_row, [snapshot.vip_id])
+                    candidate_vip_ids = [snapshot.vip_id]
+                else:
+                    candidate_vip_ids = alias_token_candidate_vip_ids(
+                        session, handle=account_row.handle, display_name=account_row.display_name
+                    )
+                if candidate_vip_ids:
+                    outcome = run_prescreen(session, account_row, candidate_vip_ids)
                     account_profile_jobs = outcome.jobs
                     prescreen_cache_entries = outcome.cache_entries
         store_prescreen_cache_entries(prescreen_cache_entries)
