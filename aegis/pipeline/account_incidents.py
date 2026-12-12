@@ -39,6 +39,7 @@ from aegis.common.models.enums import (
     SuppressionScope,
 )
 from aegis.common.models.incidents import Detection, Incident, IncidentEvent, IncidentItem, IncidentNote, IncidentVip
+from aegis.common.models.ops import SUPPRESSION_EXPIRY_DAYS as SUPPRESSION_EXPIRY_DAYS
 from aegis.common.models.ops import SuppressionRule
 from aegis.common.models.reference import VIP
 from aegis.common.outbox import (
@@ -66,7 +67,6 @@ from aegis.pipeline.scoring import (
 log = get_logger(__name__)
 
 BACKFILL_WINDOW_DAYS = 30
-SUPPRESSION_EXPIRY_DAYS = 90
 
 
 @dataclass(frozen=True)

@@ -35,7 +35,7 @@ from aegis.common.models.incidents import (
     IncidentNote,
     IncidentVip,
 )
-from aegis.common.models.ops import EvidenceArtifact, Label, SuppressionRule, User
+from aegis.common.models.ops import SUPPRESSION_EXPIRY_DAYS, EvidenceArtifact, Label, SuppressionRule, User
 from aegis.common.outbox import INCIDENT_UPDATED, enqueue
 
 SEVERITY_RANKS = {"low": 0, "medium": 1, "high": 2, "critical": 3}
@@ -472,7 +472,7 @@ class IncidentService:
                             "profile_hash": account.profile_hash if account is not None else None,
                         },
                         reason="false_positive account incident",
-                        expires_at=datetime.now(UTC) + timedelta(days=90),
+                        expires_at=datetime.now(UTC) + timedelta(days=SUPPRESSION_EXPIRY_DAYS),
                         created_by=user.id,
                     )
                 )
