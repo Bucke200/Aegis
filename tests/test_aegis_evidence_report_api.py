@@ -41,6 +41,7 @@ from aegis.common.models.enums import (
     ItemType,
     Severity,
     Source,
+    UserRole,
 )
 from aegis.common.models.incidents import Detection, Incident, IncidentItem, IncidentVip
 from aegis.common.models.incidents import IncidentEvent as IncidentEventRow
@@ -98,7 +99,7 @@ def test_build_report_pdf_sections_side_by_side_components_fallback_and_embed() 
         risk_score=0.91,
         status="under_review",
         created_at="2026-12-01T09:00:00+00:00",
-        confirmed_by="analyst-1",
+        confirmed_by="analyst@example.test",
         confirmed_at="2026-12-01T09:30:00+00:00",
         generated_at="2026-12-01T10:00:00+00:00",
         suspect=ProfileReport(
@@ -171,6 +172,9 @@ def test_build_report_pdf_sections_side_by_side_components_fallback_and_embed() 
         "high",
         "0.91",
         "under_review",
+        "Confirmedby",
+        "analyst@example.test",
+        "Confirmedat",
         "2026-12-01T09:30:00+00:00",
         "2026-12-01T10:00:00+00:00",
         "Suspectandofficialprofiles",
@@ -180,6 +184,8 @@ def test_build_report_pdf_sections_side_by_side_components_fallback_and_embed() 
         "officialbio",
         "123",
         "Accountcreated",
+        "Recordadded",
+        "2020-01-01T00:00:00+00:00",
         "Verifiedat",
         "2020-06-01T00:00:00+00:00",
         "parody",
@@ -216,6 +222,40 @@ def test_build_report_pdf_sections_side_by_side_components_fallback_and_embed() 
         assert expected in compact, expected
     assert "<script>bio</script>" in text
     assert b"/Subtype /Image" in pdf
+
+
+def test_build_report_pdf_omits_confirmed_by_when_unresolved_but_keeps_confirmed_at() -> None:
+    pdf = build_report_pdf(
+        incident_id="incident-123",
+        subject_vip="Scope Vip",
+        suspect_handle="@suspect_handle",
+        severity="high",
+        risk_score=0.91,
+        status="under_review",
+        created_at="2026-12-01T09:00:00+00:00",
+        confirmed_by=None,
+        confirmed_at="2026-12-01T09:30:00+00:00",
+        generated_at="2026-12-01T10:00:00+00:00",
+        suspect=ProfileReport(
+            handle="suspect_handle",
+            display_name=None,
+            bio=None,
+            followers=None,
+            following=None,
+            verified=None,
+            created_at=None,
+        ),
+        officials=(),
+        detection=None,
+        attached_items=(),
+        artifacts=(),
+        manifests=(),
+    )
+
+    compact = _compact(_pdf_text(pdf))
+    assert "Confirmedat" in compact
+    assert "2026-12-01T09:30:00+00:00" in compact
+    assert "Confirmedby" not in compact
 
 
 @dataclass(frozen=True)
@@ -307,6 +347,8 @@ def _make_account_incident(
     official_media_avatar: bool = False,
     attached_text: str | None = None,
     add_evidence: bool = True,
+    suspect_bio: str | None = None,
+    official_bio: str | None = None,
 ) -> _ReportData:
     suffix = seed.suffix
     suspect_avatar_key: str | None = None
@@ -328,7 +370,7 @@ def _make_account_incident(
             platform_account_id=f"suspect-{uuid.uuid4().hex}",
             handle=f"suspect{suffix}",
             display_name=f"Suspect Display {suffix}",
-            bio=f"suspect bio {suffix}; {other_name}",
+            bio=suspect_bio if suspect_bio is not None else f"suspect bio {suffix}; {other_name}",
             avatar_object_key=suspect_avatar_key,
             created_at_platform=datetime(2026, 11, 1, tzinfo=UTC),
             followers=1234,
@@ -348,7 +390,7 @@ def _make_account_incident(
             platform_account_id=f"official-{uuid.uuid4().hex}",
             handle=f"official{suffix}",
             display_name=f"Official Display {suffix}",
-            bio=f"official bio {suffix}; {other_name}",
+            bio=official_bio if official_bio is not None else f"official bio {suffix}; {other_name}",
             avatar_object_key=official_avatar_key,
             verified_at=datetime(2020, 6, 1, tzinfo=UTC),
         )
@@ -577,6 +619,85 @@ def test_concurrent_confirm_impersonation_writes_one_audit_and_confirmed_outbox(
         assert [parse_incident_event(payload).change for payload in payloads] == [IncidentChange.CONFIRMED]
         assert incident_events == []
         assert stored_confirmed_at == confirmed_at
+
+
+@DB_REQUIRED
+def test_report_package_confirmer_email_bio_masking_and_record_added_label(
+    client: TestClient, pg_engine, storage: FakeStorage
+) -> None:
+    with _report_seed(pg_engine, storage) as (seed, account_ids):
+        data = _make_account_incident(
+            seed,
+            pg_engine,
+            storage,
+            account_ids,
+            suspect_bio=f"suspect bio {seed.suffix} call 9123456780",
+            official_bio=f"official bio {seed.suffix} call 9988776655",
+        )
+        analyst_id = seed.user_ids_by_role["analyst"]
+        analyst_email = f"analyst-ev-{seed.suffix}@example.test"
+
+        scoped = client.post(f"/incidents/{data.incident_id}/report-package", headers=seed.auth("analyst"))
+        assert scoped.status_code == 200, scoped.text
+        scoped_archive = zipfile.ZipFile(io.BytesIO(scoped.content))
+        scoped_text = _pdf_text(scoped_archive.read("summary.pdf"))
+        scoped_compact = _compact(scoped_text)
+        assert analyst_email in scoped_compact
+        assert str(analyst_id) not in scoped_text
+        assert "Confirmedby" in scoped_compact
+        assert "Confirmedat" in scoped_compact
+        assert "2026-12-01T09:30:00Z" in scoped_compact
+        assert "Recordadded" in scoped_compact
+        assert "Accountcreated" in scoped_compact
+        assert "9123456780" not in scoped_text
+        assert "9988776655" not in scoped_text
+        assert "[masked]" in scoped_compact
+
+        admin = client.get(f"/incidents/{data.incident_id}/report-package", headers=seed.auth("admin"))
+        assert admin.status_code == 200, admin.text
+        admin_archive = zipfile.ZipFile(io.BytesIO(admin.content))
+        admin_text = _pdf_text(admin_archive.read("summary.pdf"))
+        assert "9123456780" in admin_text
+        assert "9988776655" in admin_text
+        assert analyst_email in _compact(admin_text)
+
+
+@DB_REQUIRED
+def test_report_package_deleted_confirmer_omits_by_keeps_at(
+    client: TestClient, pg_engine, storage: FakeStorage
+) -> None:
+    with _report_seed(pg_engine, storage) as (seed, account_ids):
+        data = _make_account_incident(seed, pg_engine, storage, account_ids)
+        temp_email = f"deleted-confirmer-{uuid.uuid4().hex[:8]}@example.test"
+        with Session(pg_engine) as session:
+            temp_user = User(email=temp_email, password_hash="x", role=UserRole.ANALYST)
+            session.add(temp_user)
+            session.flush()
+            temp_id = temp_user.id
+            incident = session.get(Incident, data.incident_id)
+            assert incident is not None
+            incident.impersonation_confirmed_by = temp_id
+            session.commit()
+        with Session(pg_engine) as session:
+            temp_user = session.get(User, temp_id)
+            assert temp_user is not None
+            session.delete(temp_user)
+            session.commit()
+            incident = session.get(Incident, data.incident_id)
+            assert incident is not None
+            assert incident.impersonation_confirmed_by is None
+            assert incident.impersonation_confirmed_at == CONFIRMED_AT
+
+        response = client.post(f"/incidents/{data.incident_id}/report-package", headers=seed.auth("analyst"))
+        assert response.status_code == 200, response.text
+        archive = zipfile.ZipFile(io.BytesIO(response.content))
+        text = _pdf_text(archive.read("summary.pdf"))
+        compact = _compact(text)
+        assert "Confirmedat" in compact
+        assert "2026-12-01T09:30:00Z" in compact
+        assert "Confirmedby" not in compact
+        assert temp_email not in compact
+        assert str(temp_id) not in text
 
 
 @DB_REQUIRED

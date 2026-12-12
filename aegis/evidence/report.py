@@ -178,10 +178,12 @@ def build_report_pdf(
         ["Risk score", "" if risk_score is None else str(risk_score)],
         ["Status", status],
         ["Created at", created_at],
-        ["Confirmed by", confirmed_by or ""],
-        ["Confirmed at", confirmed_at or ""],
-        ["Generated at", generated_at],
     ]
+    if confirmed_by:
+        detail_rows.append(["Confirmed by", confirmed_by])
+    if confirmed_at:
+        detail_rows.append(["Confirmed at", confirmed_at])
+    detail_rows.append(["Generated at", generated_at])
     story.append(Paragraph("Incident", heading))
     story.append(Table([[para(left), para(right)] for left, right in detail_rows], colWidths=[38 * mm, 122 * mm]))
 
@@ -197,7 +199,8 @@ def build_report_pdf(
             [para("Followers"), para(suspect.followers), para(official.followers)],
             [para("Following"), para(suspect.following), para(official.following)],
             [para("Verified"), para(suspect.verified), para(official.verified)],
-            [para("Account created"), para(suspect.created_at), para(official.created_at)],
+            [para("Account created"), para(suspect.created_at), para("")],
+            [para("Record added"), para(""), para(official.created_at)],
             [para("Verified at"), para(suspect.verified_at), para(official.verified_at)],
             [para("Self-labels"), para(", ".join(suspect.self_labels)), para(", ".join(official.self_labels))],
             [para("Profile URL"), para(suspect.profile_url), para(official.profile_url)],

@@ -207,6 +207,11 @@ class ReportService:
             manifest_streams.append((entry, stream))
             hash_checks.append((stream, manifest.manifest_sha256))
 
+        confirmer = (
+            self.session.get(User, incident.impersonation_confirmed_by)
+            if incident.impersonation_confirmed_by is not None
+            else None
+        )
         generated_at = datetime.now(UTC)
         report_pdf = build_report_pdf(
             incident_id=str(incident.id),
@@ -218,7 +223,7 @@ class ReportService:
             risk_score=incident.risk_score,
             status=incident.status.value,
             created_at=format_rfc3339(incident.created_at),
-            confirmed_by=str(incident.impersonation_confirmed_by) if incident.impersonation_confirmed_by else None,
+            confirmed_by=confirmer.email if confirmer is not None else None,
             confirmed_at=format_rfc3339(incident.impersonation_confirmed_at),
             generated_at=format_rfc3339(generated_at),
             suspect=suspect,
@@ -286,6 +291,19 @@ class ReportService:
             return value
         return redact_vip_names(value, hidden_names, visible_names) or value
 
+    def _bio_text(
+        self,
+        value: str | None,
+        scopes: set[uuid.UUID] | None,
+        hidden_names: list[str],
+        visible_names: list[str],
+    ) -> str | None:
+        if value is None:
+            return None
+        if scopes is not None:
+            value = mask_text(value)
+        return self._scoped_text(value, scopes, hidden_names, visible_names)
+
     def _read_bounded(self, bucket: str, object_key: str) -> bytes | None:
         max_bytes = self.settings.media_max_image_bytes
         chunks: list[bytes] = []
@@ -342,7 +360,7 @@ class ReportService:
         return ProfileReport(
             handle=handle,
             display_name=display_name,
-            bio=self._scoped_text(account.bio, scopes, hidden_names, visible_names),
+            bio=self._bio_text(account.bio, scopes, hidden_names, visible_names),
             followers=account.followers,
             following=account.following,
             verified=account.verified,
@@ -378,7 +396,7 @@ class ReportService:
         return ProfileReport(
             handle=handle,
             display_name=display_name,
-            bio=self._scoped_text(official.bio, scopes, hidden_names, visible_names),
+            bio=self._bio_text(official.bio, scopes, hidden_names, visible_names),
             followers=None,
             following=None,
             verified=official.verified_at is not None,
