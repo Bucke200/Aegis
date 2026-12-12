@@ -333,16 +333,30 @@ def finalize_account(
 
 
 def reevaluate_threshold(session: Session, row: AccountVipScore) -> Detection | None:
-    """Re-check a scored/partial row against the VIP's current threshold."""
+    """Re-check a scored/partial row against the VIP's current threshold.
 
-    if row.state not in (ScoreState.SCORED, ScoreState.PARTIAL) or row.score is None:
-        return None
+    A verified official is screened out in place (score cleared,
+    components replaced by the official-exclusion marker, config
+    version bumped so the sweeper clears it) and never emits.
+    """
+
     account = session.get(Account, row.account_id)
     vip = session.get(VIP, row.vip_id)
     if account is None or vip is None:
         return None
     context = load_vip_context(session, vip)
     if is_official_account(account, context):
+        row.state = ScoreState.SCREENED_OUT
+        row.prescreen_score = None
+        row.score = None
+        row.components = {"official_exclusion": True}
+        row.profile_hash = account.profile_hash
+        row.vip_config_version = vip.config_version
+        row.pending_since = None
+        row.scored_at = None
+        session.flush()
+        return None
+    if row.state not in (ScoreState.SCORED, ScoreState.PARTIAL) or row.score is None:
         return None
     components = dict(row.components or {})
     discount = _parody_discount(account)

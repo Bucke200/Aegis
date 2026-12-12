@@ -724,14 +724,33 @@ def test_reevaluate_threshold_skips_verified_official(db_session: Session) -> No
             verified_at=NOW,
         )
         db_session.add(verified)
+        row.vip_config_version = 1
+        vip.config_version = 2
         db_session.flush()
         assert reevaluate_threshold(db_session, row) is None
         assert _detections(db_session, account.id) == []
+        db_session.refresh(row)
+        assert row.state is ScoreState.SCREENED_OUT
+        assert row.score is None
+        assert row.prescreen_score is None
+        assert row.components == {"official_exclusion": True}
+        assert row.vip_config_version == vip.config_version
 
-        verified.verified_at = None
+        vip2, _official2, account2, row2 = db.setup(threshold=0.60)
+        row2.state = ScoreState.SCORED
+        row2.score = 0.65
+        row2.components = {"handle": 1.0, "display_name": 1.0, "metadata": 1.0, "avatar": 0.0, "bio": 0.0}
+        unverified = OfficialAccount(
+            vip_id=vip2.id,
+            source=account2.source,
+            platform_account_id=account2.platform_account_id,
+            handle=account2.handle,
+            verified_at=None,
+        )
+        db_session.add(unverified)
         db_session.flush()
-        assert reevaluate_threshold(db_session, row) is not None
-        assert len(_detections(db_session, account.id)) == 1
+        assert reevaluate_threshold(db_session, row2) is not None
+        assert len(_detections(db_session, account2.id)) == 1
     finally:
         db.cleanup()
 
