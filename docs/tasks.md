@@ -269,7 +269,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Produce a PDF plus artifacts showing the official and suspect profiles side by side, available after an analyst confirms
   - _Requirements: 6.6_
 
-- [ ] 13.4 Build account incidents end-to-end
+- [x] 13.4 Build account incidents end-to-end
   - Create or update one open account incident per (account, VIP) from `impersonation` detections, inserting its `incident_vips` row in the same transaction; attach the account's VIP-linked items from the last 30 days, then each later one, via `incident_items` with their `item_risk`
   - Reconcile items that already have their own incident, following the design's merge table: set `merged_into_id`, freeze scoring, hide from the default feed, carry the assignee, take `item_risk` from the item incident (0 if it was False Positive), write `merged_into` and `item_attached` events, and make merged incidents read-only apart from notes
   - Implement account-incident scoring (impersonation risk combined with the worst attached item's stored `item_risk`), the solicitation and violent-threat overrides, re-scoring on attachment, the Resolved → new linked incident rule, and the 90-day suppression rule on False Positive

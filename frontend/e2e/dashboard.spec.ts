@@ -6,6 +6,7 @@ import { expect, test } from '@playwright/test'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const fixture = path.join(repoRoot, 'frontend', 'e2e', '.artifacts', 'incident.jsonl')
+const replayThreatSnippet = 'I will shoot e2e vip with a gun and bomb tomorrow at his house'
 
 function replayFixture(): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -35,11 +36,13 @@ test('login, live incident, assign, note, and resolve', async ({ page }) => {
 
   await replayFixture()
 
-  const card = page.getByTestId('incident-card').first()
+  const card = page.getByTestId('incident-card').filter({ hasText: replayThreatSnippet }).first()
   await expect(card).toBeVisible({ timeout: 45_000 })
+  await expect(card).toContainText(replayThreatSnippet)
   await card.click()
 
   await expect(page).toHaveURL(/\/incidents\/[0-9a-f-]+/)
+  await expect(page.getByText(replayThreatSnippet).first()).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Detections' })).toBeVisible()
 
   await expect(page.getByLabel('Assignee').locator('option', { hasText: 'E2E Admin' })).toHaveCount(1)

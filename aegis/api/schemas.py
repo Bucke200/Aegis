@@ -238,6 +238,7 @@ class IncidentRead(BaseModel):
     below_threshold: bool
     merged_into_id: uuid.UUID | None
     predecessor_id: uuid.UUID | None = None
+    author_impersonation_pending: bool = False
     created_at: datetime
     updated_at: datetime
     vip_ids: list[uuid.UUID] = Field(default_factory=list)

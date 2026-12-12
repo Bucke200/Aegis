@@ -132,6 +132,19 @@ export function timeAgo(value: string): string {
   return `${Math.round(hours / 24)}d ago`
 }
 
+export function safeExternalUrl(url: string | null | undefined): string | null {
+  if (!url) {
+    return null
+  }
+  const trimmed = url.trim()
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? trimmed : null
+  } catch {
+    return null
+  }
+}
+
 export function formatBytes(size: number): string {
   if (size < 1024) {
     return `${size} B`

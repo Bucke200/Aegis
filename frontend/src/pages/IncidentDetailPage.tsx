@@ -8,13 +8,17 @@ import { fetchDirectory } from '../api/users'
 import type { IncidentDetail } from '../api/types'
 import { useAuth } from '../auth/AuthContext'
 import { SeverityBadge, StatusBadge } from '../components/Badges'
+import { SuspectProfileBlock } from '../components/accounts/SuspectProfileBlock'
 import { AssignControl } from '../components/incidents/AssignControl'
+import { AttachedTimeline } from '../components/incidents/AttachedTimeline'
+import { ComponentScores } from '../components/incidents/ComponentScores'
 import { DetectionPanel } from '../components/incidents/DetectionPanel'
 import { EvidencePanel } from '../components/incidents/EvidencePanel'
 import { HistoryTimeline } from '../components/incidents/HistoryTimeline'
 import { NotesPanel } from '../components/incidents/NotesPanel'
+import { ProfilesPanel } from '../components/incidents/ProfilesPanel'
 import { StatusControls } from '../components/incidents/StatusControls'
-import { canEditIncidents, formatDateTime, OUTCOME_LABELS } from '../lib/format'
+import { canEditIncidents, formatDateTime, OUTCOME_LABELS, safeExternalUrl } from '../lib/format'
 
 function Panel({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -73,6 +77,7 @@ export function IncidentDetailPage() {
   const detail = detailQuery.data as IncidentDetail
   const incident = detail.incident
   const itemText = incident.item?.text ?? null
+  const itemSourceUrl = safeExternalUrl(incident.item?.url)
 
   return (
     <div className="space-y-6">
@@ -100,6 +105,14 @@ export function IncidentDetailPage() {
               Source removed
             </span>
           ) : null}
+          {incident.subject_type === 'item' && incident.author_impersonation_pending ? (
+            <span
+              data-testid="impersonation-pending"
+              className="inline-flex items-center rounded bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800"
+            >
+              Impersonation check pending
+            </span>
+          ) : null}
           <span className="ml-auto text-xs text-slate-500">
             detected {formatDateTime(incident.created_at)} · updated {formatDateTime(incident.updated_at)}
           </span>
@@ -119,16 +132,46 @@ export function IncidentDetailPage() {
         <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-500">
           <span>{incident.source}</span>
           {incident.language ? <span>{incident.language}</span> : null}
-          {incident.item?.url ? (
-            <a href={incident.item.url} target="_blank" rel="noreferrer noopener">
+          {itemSourceUrl ? (
+            <a href={itemSourceUrl} target="_blank" rel="noreferrer noopener">
               Open source
             </a>
           ) : null}
         </div>
       </header>
 
+      {incident.merged_into_id ? (
+        <div data-testid="merged-banner" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900 shadow-sm">
+          This item incident was merged into an account incident and is read-only apart from notes.{' '}
+          <Link to={`/incidents/${incident.merged_into_id}`} className="font-medium underline">
+            View account incident
+          </Link>
+        </div>
+      ) : null}
+      {incident.predecessor_id ? (
+        <p className="text-sm text-slate-600">
+          Previous account incident:{' '}
+          <Link to={`/incidents/${incident.predecessor_id}`} className="font-medium underline">
+            view predecessor
+          </Link>
+        </p>
+      ) : null}
+
       <div className="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(280px,1fr)]">
         <div className="space-y-6">
+          {incident.subject_type === 'account' ? (
+            <>
+              <Panel title="Profiles">
+                <ProfilesPanel incident={incident} suspect={detail.account} />
+              </Panel>
+              <Panel title="Impersonation components">
+                <ComponentScores detections={detail.detections} />
+              </Panel>
+              <Panel title="Attached items">
+                <AttachedTimeline attached={detail.attached_items ?? incident.attached_items ?? []} />
+              </Panel>
+            </>
+          ) : null}
           <Panel title="Detections">
             <DetectionPanel detections={detail.detections} itemText={itemText} />
           </Panel>
@@ -149,7 +192,9 @@ export function IncidentDetailPage() {
           </Panel>
 
           <Panel title={incident.subject_type === 'account' ? 'Suspect account' : 'Account'}>
-            {detail.account ? (
+            {detail.account && incident.subject_type === 'account' ? (
+              <SuspectProfileBlock profile={detail.account} />
+            ) : detail.account ? (
               <dl className="space-y-1 text-sm text-slate-700">
                 <div>
                   <dt className="text-xs text-slate-500">Handle</dt>

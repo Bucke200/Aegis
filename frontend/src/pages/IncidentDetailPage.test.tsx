@@ -6,8 +6,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fetchMe } from '../api/auth'
 import { fetchEvidenceDetail } from '../api/evidence'
 import { fetchIncident } from '../api/incidents'
-import type { Incident, IncidentDetail, MeResponse } from '../api/types'
+import type { AccountSummary, Incident, IncidentDetail, MeResponse } from '../api/types'
 import { fetchDirectory } from '../api/users'
+import { fetchOfficialAccounts } from '../api/vips'
 import { AuthProvider } from '../auth/AuthContext'
 import { IncidentDetailPage } from './IncidentDetailPage'
 
@@ -27,6 +28,10 @@ vi.mock('../api/evidence', () => ({
 
 vi.mock('../api/users', () => ({
   fetchDirectory: vi.fn(),
+}))
+
+vi.mock('../api/vips', () => ({
+  fetchOfficialAccounts: vi.fn(),
 }))
 
 vi.mock('../api/auth', () => ({
@@ -81,6 +86,78 @@ function detailFor(sourceRemoved: boolean): IncidentDetail {
     history: [],
     notes: [],
     evidence: [],
+    attached_items: [],
+  }
+}
+
+const suspectAccount: AccountSummary = {
+  id: 'account-1',
+  source: 'telegram',
+  platform_account_id: 'acct-9',
+  handle: 'fake_official',
+  display_name: 'Fake Official',
+  bio: 'suspect bio',
+  followers: 10,
+  verified: false,
+  avatar_object_key: null,
+  created_at_platform: null,
+  self_labels: [],
+}
+
+function accountDetail(): IncidentDetail {
+  return {
+    incident: {
+      ...incident,
+      subject_type: 'account',
+      item_id: null,
+      account_id: 'account-1',
+      language: null,
+      vip_ids: ['vip-1'],
+      item: null,
+      account: suspectAccount,
+      predecessor_id: 'predecessor-1',
+    },
+    detections: [
+      {
+        id: 'detection-1',
+        detector: 'impersonation',
+        model_version: 'impersonation-v1',
+        input_variant: 'text',
+        score: 0.82,
+        label: 'impersonation',
+        spans: [],
+        details: {
+          components: { handle: 0.95, display_name: 0.9, metadata: 0.6, avatar: 0, bio: 0.75 },
+          discount: 1,
+          threshold: 0.7,
+          prescreen_score: 0.65,
+          state: 'scored',
+        },
+        created_at: '2026-10-05T12:00:00Z',
+      },
+    ],
+    account: suspectAccount,
+    campaign: null,
+    history: [],
+    notes: [],
+    evidence: [],
+    attached_items: [
+      {
+        item: {
+          id: 'item-9',
+          source: 'telegram',
+          platform_item_id: 'tg-9',
+          url: 'https://example.test/tg-9',
+          text: 'attached impersonator post',
+          language: 'en',
+          collected_at: '2026-10-05T11:00:00Z',
+        },
+        item_risk: 0.66,
+        attached_at: '2026-10-05T12:00:00Z',
+        merged_into_id: 'incident-1',
+        item_incident_id: 'merged-item-1',
+      },
+    ],
   }
 }
 
@@ -119,6 +196,7 @@ function renderPage() {
 describe('IncidentDetailPage source removed badge', () => {
   beforeEach(() => {
     vi.mocked(fetchDirectory).mockResolvedValue([])
+    vi.mocked(fetchOfficialAccounts).mockResolvedValue([])
     vi.mocked(fetchEvidenceDetail).mockResolvedValue({
       incident_id: 'incident-1',
       artifacts: [],
@@ -140,5 +218,64 @@ describe('IncidentDetailPage source removed badge', () => {
 
     expect(await screen.findByText('threat text')).toBeInTheDocument()
     expect(screen.queryByTestId('source-removed-badge')).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Open source' })).toHaveAttribute('href', 'https://example.test/post')
+  })
+
+  it('shows the impersonation pending badge only while the author is being scored', async () => {
+    vi.mocked(fetchIncident).mockResolvedValue({
+      ...detailFor(false),
+      incident: { ...incident, author_impersonation_pending: true },
+    })
+    renderPage()
+
+    expect(await screen.findByTestId('impersonation-pending')).toHaveTextContent('Impersonation check pending')
+  })
+
+  it('shows the merged banner and read-only workflow notices with a link to the account incident', async () => {
+    vi.mocked(fetchIncident).mockResolvedValue({
+      ...detailFor(false),
+      incident: { ...incident, merged_into_id: 'account-incident-1' },
+    })
+    renderPage()
+
+    const banner = await screen.findByTestId('merged-banner')
+    expect(banner).toHaveTextContent(/merged into an account incident/i)
+    expect(screen.getAllByRole('link', { name: 'View account incident' }).length).toBeGreaterThan(0)
+    expect(screen.getAllByRole('link', { name: 'View account incident' })[0]).toHaveAttribute(
+      'href',
+      '/incidents/account-incident-1',
+    )
+    expect(screen.queryByRole('button', { name: 'Under review' })).not.toBeInTheDocument()
+  })
+
+  it('renders account profiles, component scores, attached timeline, and predecessor link', async () => {
+    vi.mocked(fetchOfficialAccounts).mockResolvedValue([
+      {
+        id: 'official-1',
+        vip_id: 'vip-1',
+        source: 'telegram',
+        platform_account_id: 'official-9',
+        handle: 'real_official',
+        display_name: 'Real Official',
+        bio: 'official bio',
+        verification_evidence: null,
+        profile_refreshed_at: null,
+        verified_at: null,
+      },
+    ])
+    vi.mocked(fetchIncident).mockResolvedValue(accountDetail())
+    renderPage()
+
+    expect((await screen.findAllByText(/@fake_official/)).length).toBeGreaterThan(0)
+    expect(await screen.findByText(/@real_official/)).toBeInTheDocument()
+    expect(screen.getAllByTestId('component-score')).toHaveLength(5)
+    expect(screen.getByText('handle')).toBeInTheDocument()
+    expect(await screen.findByText('attached impersonator post')).toBeInTheDocument()
+    expect(screen.getByText('risk 0.66')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'View merged incident' })).toHaveAttribute(
+      'href',
+      '/incidents/merged-item-1',
+    )
+    expect(screen.getByRole('link', { name: 'view predecessor' })).toHaveAttribute('href', '/incidents/predecessor-1')
   })
 })

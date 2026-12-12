@@ -1,8 +1,10 @@
-import { Link } from 'react-router-dom'
+import type { ReactNode } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
 
 import type { Incident } from '../../api/types'
 import { timeAgo } from '../../lib/format'
 import { Chip, SeverityBadge, StatusBadge } from '../Badges'
+import { SuspectProfileBlock } from '../accounts/SuspectProfileBlock'
 
 interface IncidentCardProps {
   incident: Incident
@@ -10,18 +12,12 @@ interface IncidentCardProps {
 }
 
 export function IncidentCard({ incident, vipNames }: IncidentCardProps) {
+  const navigate = useNavigate()
   const vipLabels = incident.vip_ids.map((vipId) => vipNames.get(vipId) ?? vipId.slice(0, 8))
   const isAccount = incident.subject_type === 'account'
-  const snippet = isAccount
-    ? `${incident.account?.display_name ?? 'Unknown'} · @${incident.account?.handle ?? 'unknown'}`
-    : (incident.item?.text ?? 'No text content')
 
-  return (
-    <Link
-      to={`/incidents/${incident.id}`}
-      data-testid="incident-card"
-      className="block rounded-lg border border-slate-200 bg-white p-4 shadow-sm transition hover:border-slate-300 hover:shadow"
-    >
+  const content: ReactNode = (
+    <>
       <div className="flex flex-wrap items-center gap-2">
         <SeverityBadge severity={incident.severity} />
         <StatusBadge status={incident.status} />
@@ -31,10 +27,18 @@ export function IncidentCard({ incident, vipNames }: IncidentCardProps) {
         </span>
       </div>
 
-      <p className="mt-3 line-clamp-2 text-sm text-slate-800">{snippet}</p>
+      {isAccount && incident.account ? (
+        <div className="mt-3">
+          <SuspectProfileBlock profile={incident.account} />
+        </div>
+      ) : (
+        <p className="mt-3 line-clamp-2 text-sm text-slate-800">{incident.item?.text ?? 'No text content'}</p>
+      )}
 
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
         {isAccount ? <Chip>account incident</Chip> : null}
+        {incident.merged_into_id ? <Chip>merged</Chip> : null}
+        {incident.below_threshold ? <Chip>below threshold</Chip> : null}
         {incident.threat_types.map((threat) => (
           <Chip key={threat}>{threat.replace(/_/g, ' ')}</Chip>
         ))}
@@ -52,6 +56,36 @@ export function IncidentCard({ incident, vipNames }: IncidentCardProps) {
         {incident.language ? <span>{incident.language}</span> : null}
         <span>assignee: {incident.assignee?.display_name ?? incident.assignee?.email ?? 'unassigned'}</span>
       </div>
-    </Link>
+    </>
+  )
+
+  if (!incident.merged_into_id) {
+    return (
+      <Link
+        to={`/incidents/${incident.id}`}
+        data-testid="incident-card"
+        className="block rounded-lg border border-slate-200 bg-white p-4 shadow-sm transition hover:border-slate-300 hover:shadow"
+      >
+        {content}
+      </Link>
+    )
+  }
+
+  return (
+    <div
+      data-testid="incident-card"
+      className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm transition hover:border-slate-300 hover:shadow"
+    >
+      <Link to={`/incidents/${incident.merged_into_id}`} className="block">
+        {content}
+      </Link>
+      <button
+        type="button"
+        onClick={() => navigate(`/incidents/${incident.id}`)}
+        className="mt-2 text-xs font-medium text-slate-600 underline"
+      >
+        merged original
+      </button>
+    </div>
   )
 }
