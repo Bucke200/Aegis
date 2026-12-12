@@ -52,17 +52,26 @@ def test_verhoeff_invalid_checksum_never_fires() -> None:
 
 
 def test_verhoeff_every_single_digit_mutation_fails() -> None:
-    for position, original in enumerate(VALID_AADHAAR):
-        for replacement in "0123456789":
-            if replacement == original:
-                continue
-            mutated = VALID_AADHAAR[:position] + replacement + VALID_AADHAAR[position + 1 :]
-            assert _by_type(mutated, "aadhaar") == []
+    for valid in (VALID_AADHAAR, VALID_AADHAAR_2, VALID_AADHAAR_91):
+        for position, original in enumerate(valid):
+            for replacement in "0123456789":
+                if replacement == original:
+                    continue
+                mutated = valid[:position] + replacement + valid[position + 1 :]
+                assert _by_type(mutated, "aadhaar") == []
 
 
 def test_aadhaar_overlap_suppresses_inner_mobile() -> None:
     findings = extract_leak_findings(VALID_AADHAAR_91)
     assert [(finding.type, finding.normalized) for finding in findings] == [("aadhaar", VALID_AADHAAR_91)]
+
+
+def test_91_prefixed_checksum_invalid_is_mobile_not_aadhaar() -> None:
+    mutated = VALID_AADHAAR_91[:-1] + str((int(VALID_AADHAAR_91[-1]) + 1) % 10)
+    assert _verhoeff_valid(mutated) is False
+    findings = extract_leak_findings(mutated)
+    assert _by_type(mutated, "aadhaar") == []
+    assert [(finding.type, finding.normalized) for finding in findings] == [("mobile", "+919876543217")]
 
 
 @pytest.mark.parametrize(
@@ -102,6 +111,27 @@ def test_mobile_negatives_do_not_fire(raw: str) -> None:
     assert _by_type(raw, "mobile") == []
 
 
+def test_mobile_letter_boundaries() -> None:
+    assert _by_type("abc9876543210xyz", "mobile") == []
+    findings = _by_type("call-9876543210", "mobile")
+    assert len(findings) == 1
+    assert findings[0].normalized == "+919876543210"
+
+
+def test_email_contained_mobile_suppressed_in_favour_of_email() -> None:
+    findings = extract_leak_findings("9876543210@example.com")
+    assert [(finding.type, finding.normalized) for finding in findings] == [("email", "9876543210@example.com")]
+    standalone = extract_leak_findings("9876543210")
+    assert [(finding.type, finding.normalized) for finding in standalone] == [("mobile", "+919876543210")]
+
+
+def test_mobile_partially_overlapping_email_follows_priority() -> None:
+    # Expectation: partial (not contained) overlap keeps the existing
+    # mobile > email priority, so the mobile wins and the email is suppressed.
+    findings = extract_leak_findings("+91 9876543210@example.com")
+    assert [(finding.type, finding.normalized) for finding in findings] == [("mobile", "+919876543210")]
+
+
 def test_email_positives_and_edges() -> None:
     findings = _by_type("write to Victim.Name@Example.CO.in please", "email")
     assert len(findings) == 1
@@ -130,10 +160,13 @@ def test_address_pin_plus_keyword_fires() -> None:
     assert len(findings) == 1
     assert findings[0].raw.endswith("560001")
     assert "560001" in findings[0].normalized
-    hinglish = _by_type("uska ghar is 12 gali mein, 560001 area", "address")
+    hinglish = _by_type("uska makaan is 12 sadak mein, 560001 area", "address")
     assert len(hinglish) == 1
     hindi = _by_type("पता: 12 सड़क नंबर 4, 560001", "address")
     assert len(hindi) == 1
+    marg = _by_type("मार्ग 110001", "address")
+    assert len(marg) == 1
+    assert _by_type("MG Road, Bengaluru 560001", "address")[0].raw.endswith("560001")
 
 
 def test_address_negatives_do_not_fire() -> None:
@@ -141,6 +174,10 @@ def test_address_negatives_do_not_fire() -> None:
     assert _by_type("the price is 560001 rupees today", "address") == []
     assert _by_type("road " + "x " * 60 + "560001", "address") == []
     assert _by_type("12 MG Road, Bengaluru 012345", "address") == []
+    assert _by_type("block 450000", "address") == []
+    assert _by_type("flat rent 450000", "address") == []
+    for generic in ("sector", "colony", "lane", "building", "floor"):
+        assert _by_type(f"{generic} 450000", "address") == []
 
 
 def _secret(rule: str) -> str:

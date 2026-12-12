@@ -1,21 +1,76 @@
 """Leak pattern detectors with validators, plus a vendored gitleaks subset.
 
-Secret rules are adapted from gitleaks (MIT License) rule IDs
-``aws-access-token`` (AKIA/ASIA forms only), ``github-access-token``,
-``github-pat``, ``slack-token``, ``private-key``, ``google-api-key``,
-``stripe-access-token`` (live keys only), ``sendgrid-api-token``,
-``twilio-api-key``, and ``jwt``, with no binary or runtime dependency and no
-generic high-entropy ``key=value`` rule (precision). Aadhaar candidates must
-pass the Verhoeff checksum or they produce no finding (a deliberate
-false-negative tradeoff against benign numerics); PAN holder type is
-recorded but not gated. ``extract_leak_findings`` returns raw and normalized
-values for in-memory use only -- WP-30 fingerprint matching reuses them --
-while ``leak_draft`` persists masked previews and salted hashes only, never
-raw values. Families run in priority order (secret, aadhaar, pan, mobile,
-email, address) and overlapping spans are suppressed, so a validated or
-prefixed format wins over a plainer one that contains it. The shared loose
-email shape is compiled with length bounds so one huge token cannot force
-quadratic backtracking; every pattern is length-bounded.
+Secret rule definitions are adapted from gitleaks (MIT License, see the
+attribution block below); the internal ``rule_id`` values are snake_case
+names mapped from the gitleaks rule names: ``aws-access-token`` ->
+``aws_access_key_id`` (AKIA/ASIA forms only), ``github-access-token`` ->
+``github_token``, ``github-pat`` -> ``github_fine_grained_token``,
+``slack-token`` -> ``slack_token``, ``private-key`` -> ``private_key``,
+``google-api-key`` -> ``google_api_key``, ``stripe-access-token`` ->
+``stripe_key`` (live keys only), ``sendgrid-api-token`` -> ``sendgrid_key``,
+``twilio-api-key`` -> ``twilio_key``, and ``jwt`` -> ``jwt``. There is no
+binary or runtime dependency and no generic high-entropy ``key=value`` rule
+(precision).
+
+Aadhaar candidates must pass the Verhoeff checksum or they produce no
+finding (a deliberate false-negative tradeoff against benign numerics); PAN
+holder type is recorded but not gated. ``extract_leak_findings`` returns raw
+and normalized values for in-memory use only -- WP-30 fingerprint matching
+reuses them -- while ``leak_draft`` persists masked previews and salted
+hashes only, never raw values. Secret findings' HMACs use the OTHER
+fingerprint-kind normalization (NFKC, stripped, lowercased) and are
+informational only: WP-30 fingerprint matching applies to the
+phone/email/address kinds (registered VIP fingerprints), secrets are not
+matched against registered fingerprints, and the case-collapse of secret
+HMAC inputs is accepted.
+
+Families run in priority order (secret, aadhaar, pan, mobile, email,
+address) and overlapping spans are suppressed, so a validated or prefixed
+format wins over a plainer one that contains it. Exception: a mobile
+finding strictly contained in an email span is suppressed in favour of the
+email (two-pass acceptance), so an email whose local part is a mobile
+number keeps its email fingerprint; a mobile only partially overlapping an
+email span follows the normal priority (mobile wins).
+
+The leak email pattern is a deliberate length-bounded copy of the shared
+``patterns.EMAIL_PATTERN`` shape (1-64 / 1-255 / 2-63 bounds in this module
+only, so one huge token cannot force quadratic backtracking); masking in
+``aegis.common.masking`` keeps the shared loose pattern unchanged.
+
+Address findings require a PIN within 80 characters of a strong address
+keyword (road, street, marg, nagar, mohalla, district, society, chowk,
+house/plot-no labels, address/pincode labels, and their Hindi/Hinglish
+equivalents); generic words such as flat, block, floor, building, lane,
+sector, and colony are not triggers on their own. This strong-keyword-only
+heuristic trades recall for precision (accepted): text using only generic
+words plus a PIN does not fire.
+
+One ``leak_pattern`` detection row is stored per item and input variant
+with ``vip_id=None`` (the detections unique key has no ``vip_id``), so the
+row scores toward every VIP linked to the item, consistent with stage 1;
+per-VIP attribution refinement for leaks is deferred (known limitation).
+
+MIT attribution for the vendored gitleaks rule definitions
+------------------------------------------------------------
+Copyright (c) 2019 Zachary Rice
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 """
 
 from __future__ import annotations
@@ -71,7 +126,7 @@ _EMAIL_RE = re.compile(r"[^\s@]{1,64}@[^\s@]{1,255}\.[^\s@]{2,63}")
 _AADHAAR_GROUPED_RE = re.compile(AADHAAR_GROUPED_PATTERN)
 _AADHAAR_PLAIN_RE = re.compile(AADHAAR_PLAIN_PATTERN)
 _PAN_RE = re.compile(rf"(?<![A-Za-z0-9]){PAN_PATTERN}(?![A-Za-z0-9])", re.IGNORECASE)
-_MOBILE_RE = re.compile(rf"(?<!\d){INDIAN_MOBILE_PATTERN}(?!\d)")
+_MOBILE_RE = re.compile(rf"(?<![0-9A-Za-z]){INDIAN_MOBILE_PATTERN}(?![0-9A-Za-z])")
 _PIN_RE = re.compile(rf"(?<!\d){PIN_PATTERN}(?!\d)")
 _NON_DIGITS = re.compile(r"\D+")
 
@@ -92,21 +147,12 @@ ADDRESS_KEYWORDS: tuple[str, ...] = (
     "address",
     "road",
     "street",
-    "lane",
-    "sector",
-    "colony",
+    "marg",
     "nagar",
     "mohalla",
-    "gali",
-    "apartment",
-    "flat",
-    "building",
-    "block",
-    "floor",
-    "village",
     "district",
-    "landmark",
-    "shehar",
+    "society",
+    "chowk",
     "house no",
     "house number",
     "plot no",
@@ -116,16 +162,13 @@ ADDRESS_KEYWORDS: tuple[str, ...] = (
     "pata",
     "sadak",
     "makaan",
-    "ghar",
-    "ilaaka",
     "\u092a\u0924\u093e",
-    "\u0917\u0932\u0940",
     "\u092e\u094b\u0939\u0932\u094d\u0932\u093e",
     "\u0928\u0917\u0930",
     "\u0938\u0921\u093c\u0915",
     "\u092e\u0915\u093e\u0928",
-    "\u092d\u0935\u0928",
-    "\u0907\u0932\u093e\u0915\u093e",
+    "\u092e\u093e\u0930\u094d\u0917",
+    "\u091a\u094c\u0915",
 )
 
 _ADDRESS_GAP = 80
@@ -312,11 +355,22 @@ def extract_leak_findings(text: str) -> list[LeakFinding]:
     if not normalized.strip():
         return []
     accepted: list[LeakFinding] = []
+    emails = _email_findings(normalized)
+    mobiles = [
+        finding
+        for finding in _mobile_findings(normalized)
+        if not any(
+            email.start <= finding.start
+            and finding.end <= email.end
+            and (email.start, email.end) != (finding.start, finding.end)
+            for email in emails
+        )
+    ]
     _accept(_secret_findings(normalized), accepted)
     _accept(_aadhaar_findings(normalized), accepted)
     _accept(_pan_findings(normalized), accepted)
-    _accept(_mobile_findings(normalized), accepted)
-    _accept(_email_findings(normalized), accepted)
+    _accept(mobiles, accepted)
+    _accept(emails, accepted)
     _accept(_address_findings(normalized), accepted)
     return sorted(accepted, key=lambda finding: (finding.start, finding.end, finding.type))
 
@@ -340,7 +394,11 @@ def leak_draft(
     input_variant: InputVariant = InputVariant.TEXT,
     salts: list[Salt] | None = None,
 ) -> DetectionDraft | None:
-    """Build the single per-item ``leak_pattern`` draft, masked values only."""
+    """Build the single per-item ``leak_pattern`` draft, masked values only.
+
+    Secret hashes use the OTHER (lowercased) normalization and are
+    informational only; WP-30 matching covers phone/email/address kinds.
+    """
 
     findings = extract_leak_findings(text)
     if not findings:
