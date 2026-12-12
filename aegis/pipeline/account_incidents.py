@@ -163,7 +163,6 @@ def _override_for_attached(session: Session, incident: Incident) -> str | None:
         session.execute(
             select(Incident.item_id).where(
                 Incident.subject_type == IncidentSubject.ITEM,
-                Incident.merged_into_id == incident.id,
                 Incident.status == IncidentStatus.FALSE_POSITIVE,
             )
         ).scalars()
@@ -389,7 +388,9 @@ def attach_item(
     existing_row = session.get(IncidentItem, (incident.id, item.id))
     item_incident = item_incident_for(session, item.id)
     if existing_row is not None:
-        if item_incident is not None and item_incident.merged_into_id == incident.id:
+        if item_incident is not None and (
+            item_incident.status is IncidentStatus.FALSE_POSITIVE or item_incident.merged_into_id == incident.id
+        ):
             risk = merged_item_risk(session, item_incident, item, vip, resolved_config)
         else:
             risk = compute_item_risk_vip(session, item, vip, resolved_config)
@@ -407,7 +408,9 @@ def attach_item(
 
     if item_incident is not None and item_incident.merged_into_id is None:
         risk = merge_item_incident(session, item_incident, incident, vip, resolved_config)
-    elif item_incident is not None and item_incident.merged_into_id == incident.id:
+    elif item_incident is not None and (
+        item_incident.status is IncidentStatus.FALSE_POSITIVE or item_incident.merged_into_id == incident.id
+    ):
         risk = merged_item_risk(session, item_incident, item, vip, resolved_config)
     else:
         risk = compute_item_risk_vip(session, item, vip, resolved_config)

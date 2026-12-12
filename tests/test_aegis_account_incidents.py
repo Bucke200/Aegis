@@ -793,6 +793,53 @@ def test_solicitation_and_violent_overrides_when_attached(pg_engine) -> None:
         _cleanup(pg_engine, tracker)
 
 
+@DB_REQUIRED
+def test_false_positive_item_stays_zero_on_second_account_incident(pg_engine) -> None:
+    tracker = _Tracker()
+    try:
+        with Session(pg_engine) as session:
+            vip_a = _vip(session, tracker)
+            vip_b = _vip(session, tracker)
+            account = _account(session, tracker)
+            item = _item(session, tracker, account, vip_a)
+            session.add(
+                ItemVip(
+                    item_id=item.id,
+                    vip_id=vip_b.id,
+                    match_confidence=1.0,
+                    match_source=MatchSource.ALIAS,
+                )
+            )
+            _detection(session, item, "solicitation", 1.0, label="upi")
+            item_incident = _item_incident(session, tracker, item, vip_a, status=IncidentStatus.FALSE_POSITIVE)
+            row_a = _score_row(session, account, vip_a, score=0.80)
+            row_b = _score_row(session, account, vip_b, score=0.80)
+            session.commit()
+
+            incident_a = upsert_account_incident(session, account, vip_a, row_a)
+            assert incident_a is not None
+            tracker.incident_ids.append(incident_a.id)
+            session.flush()
+            assert item_incident.merged_into_id == incident_a.id
+            attached_a = session.get(IncidentItem, (incident_a.id, item.id))
+            assert attached_a is not None
+            assert attached_a.item_risk == 0.0
+            session.commit()
+
+            incident_b = upsert_account_incident(session, account, vip_b, row_b)
+            assert incident_b is not None
+            tracker.incident_ids.append(incident_b.id)
+            session.flush()
+            attached_b = session.get(IncidentItem, (incident_b.id, item.id))
+            assert attached_b is not None
+            assert attached_b.item_risk == 0.0
+            assert incident_b.severity is not Severity.CRITICAL
+            assert incident_b.risk_score < 1.0
+            session.rollback()
+    finally:
+        _cleanup(pg_engine, tracker)
+
+
 def _raised_threshold(session: Session, vip: VIP) -> None:
     vip.impersonation_threshold = 0.90
     vip.config_version += 1
