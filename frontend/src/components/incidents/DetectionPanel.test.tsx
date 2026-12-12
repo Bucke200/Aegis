@@ -1,5 +1,6 @@
 import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
 
 import type { Detection } from '../../api/types'
 import { DetectionPanel, HighlightedText } from './DetectionPanel'
@@ -50,5 +51,52 @@ describe('DetectionPanel', () => {
     expect(screen.getByText('Explicit threat.')).toBeInTheDocument()
     expect(screen.getByText('anonymous fragment')).toBeInTheDocument()
     expect(screen.getByTestId('span-highlight')).toHaveTextContent('shoot')
+  })
+
+  const masked = `+9${'X'.repeat(9)}10`
+
+  function leakDetection(revealable?: boolean): Detection {
+    return {
+      ...detection,
+      id: 'd-leak',
+      detector: 'leak_pattern',
+      label: 'mobile',
+      spans: [],
+      details: { findings: [{ type: 'mobile', masked, count: 1 }] },
+      revealable,
+    }
+  }
+
+  it('shows no Reveal button unless the server marks the detection revealable', () => {
+    const onReveal = vi.fn()
+    for (const revealable of [false, undefined]) {
+      const { unmount } = render(
+        <DetectionPanel detections={[leakDetection(revealable)]} itemText={null} incidentId="inc-1" onReveal={onReveal} />,
+      )
+      expect(screen.getByText(masked)).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Reveal' })).not.toBeInTheDocument()
+      unmount()
+    }
+    expect(onReveal).not.toHaveBeenCalled()
+  })
+
+  it('reveals in place and hides back to masked', async () => {
+    const user = userEvent.setup()
+    const onReveal = vi.fn().mockResolvedValue({ value: '+919876543210', masked, category: 'mobile' })
+    render(
+      <DetectionPanel detections={[leakDetection(true)]} itemText={null} incidentId="inc-1" onReveal={onReveal} />,
+    )
+
+    expect(screen.getByText(masked)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Reveal' }))
+
+    expect(onReveal).toHaveBeenCalledWith('inc-1', 'd-leak', 0)
+    expect(await screen.findByText('+919876543210')).toBeInTheDocument()
+    expect(screen.queryByText(masked)).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Hide' }))
+
+    expect(screen.getByText(masked)).toBeInTheDocument()
+    expect(screen.queryByText('+919876543210')).not.toBeInTheDocument()
   })
 })

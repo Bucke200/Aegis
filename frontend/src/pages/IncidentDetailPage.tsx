@@ -173,7 +173,7 @@ export function IncidentDetailPage() {
             </>
           ) : null}
           <Panel title="Detections">
-            <DetectionPanel detections={detail.detections} itemText={itemText} />
+            <DetectionPanel detections={detail.detections} itemText={itemText} incidentId={incident.id} />
           </Panel>
           <Panel title="Notes">
             <NotesPanel incidentId={incident.id} notes={detail.notes} userNames={userNames} />

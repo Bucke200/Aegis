@@ -5,6 +5,7 @@ import type {
   IncidentListResponse,
   IncidentOutcome,
   IncidentStatus,
+  RevealResponse,
 } from './types'
 
 export interface IncidentFilters {
@@ -107,4 +108,15 @@ export async function assignIncident(incidentId: string, assigneeId: string): Pr
 
 export async function addNote(incidentId: string, body: string) {
   return apiFetch(`/incidents/${incidentId}/notes`, { method: 'POST', body: { body } })
+}
+
+export async function revealDetection(
+  incidentId: string,
+  detectionId: string,
+  findingIndex: number,
+): Promise<RevealResponse> {
+  return apiFetch<RevealResponse>(`/incidents/${incidentId}/detections/${detectionId}/reveal`, {
+    method: 'POST',
+    body: { finding_index: findingIndex },
+  })
 }

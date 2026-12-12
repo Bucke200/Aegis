@@ -1,4 +1,41 @@
-import type { Detection, DetectionSpan } from '../../api/types'
+import { useState } from 'react'
+
+import { revealDetection } from '../../api/incidents'
+import type { Detection, DetectionSpan, RevealResponse } from '../../api/types'
+
+export type RevealFn = (incidentId: string, detectionId: string, findingIndex: number) => Promise<RevealResponse>
+
+interface MaskedEntry {
+  index: number
+  masked: string
+  category: string
+}
+
+function maskedEntries(detection: Detection): MaskedEntry[] {
+  const source = Array.isArray(detection.details.findings)
+    ? (detection.details.findings as unknown[])
+    : Array.isArray(detection.details.matched)
+      ? (detection.details.matched as unknown[])
+      : []
+  const entries: MaskedEntry[] = []
+  source.forEach((entry, index) => {
+    if (!entry || typeof entry !== 'object') {
+      return
+    }
+    const record = entry as Record<string, unknown>
+    if (typeof record.masked !== 'string' || !record.masked) {
+      return
+    }
+    const category =
+      typeof record.type === 'string'
+        ? record.type
+        : typeof record.kind === 'string'
+          ? record.kind
+          : (detection.label ?? detection.detector)
+    entries.push({ index, masked: record.masked, category })
+  })
+  return entries
+}
 
 interface Interval {
   start: number
@@ -81,9 +118,49 @@ export function HighlightedText({ text, spans }: { text: string; spans: Detectio
   )
 }
 
-export function DetectionPanel({ detections, itemText }: { detections: Detection[]; itemText: string | null }) {
+export function DetectionPanel({
+  detections,
+  itemText,
+  incidentId,
+  onReveal,
+}: {
+  detections: Detection[]
+  itemText: string | null
+  incidentId?: string | null
+  onReveal?: RevealFn
+}) {
+  const [revealed, setRevealed] = useState<Record<string, RevealResponse>>({})
+  const [pending, setPending] = useState<Record<string, boolean>>({})
+  const [revealError, setRevealError] = useState<string | null>(null)
+
   if (detections.length === 0) {
     return <p className="text-sm text-slate-500">No detections recorded.</p>
+  }
+
+  const reveal = async (detection: Detection, entry: MaskedEntry) => {
+    if (!incidentId) {
+      return
+    }
+    const key = `${detection.id}:${entry.index}`
+    setPending((current) => ({ ...current, [key]: true }))
+    setRevealError(null)
+    try {
+      const result = await (onReveal ?? revealDetection)(incidentId, detection.id, entry.index)
+      setRevealed((current) => ({ ...current, [key]: result }))
+    } catch {
+      setRevealError('Reveal failed.')
+    } finally {
+      setPending((current) => ({ ...current, [key]: false }))
+    }
+  }
+
+  const hide = (detection: Detection, entry: MaskedEntry) => {
+    const key = `${detection.id}:${entry.index}`
+    setRevealed((current) => {
+      const next = { ...current }
+      delete next[key]
+      return next
+    })
   }
   return (
     <ul className="space-y-3">
@@ -93,6 +170,7 @@ export function DetectionPanel({ detections, itemText }: { detections: Detection
         )
         const rationale = typeof detection.details.rationale === 'string' ? detection.details.rationale : null
         const specificity = detection.details.specificity
+        const entries = maskedEntries(detection)
         return (
           <li key={detection.id} data-testid="detection" className="rounded border border-slate-200 p-3">
             <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -127,6 +205,41 @@ export function DetectionPanel({ detections, itemText }: { detections: Detection
                   .map(([key, value]) => `${key}=${String(value)}`)
                   .join(', ') || 'none'}
               </p>
+            ) : null}
+            {entries.length > 0 ? (
+              <div className="mt-2 space-y-1">
+                {entries.map((entry) => {
+                  const key = `${detection.id}:${entry.index}`
+                  const shown = revealed[key]
+                  return (
+                    <div key={entry.index} className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="text-slate-500">{entry.category}:</span>
+                      <span className="font-mono text-slate-800">{shown ? shown.value : entry.masked}</span>
+                      {detection.revealable === true && incidentId ? (
+                        shown ? (
+                          <button
+                            type="button"
+                            className="text-blue-700 underline"
+                            onClick={() => hide(detection, entry)}
+                          >
+                            Hide
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="text-blue-700 underline disabled:text-slate-400"
+                            disabled={Boolean(pending[key])}
+                            onClick={() => void reveal(detection, entry)}
+                          >
+                            Reveal
+                          </button>
+                        )
+                      ) : null}
+                    </div>
+                  )
+                })}
+                {revealError ? <p className="text-xs text-red-600">{revealError}</p> : null}
+              </div>
             ) : null}
           </li>
         )

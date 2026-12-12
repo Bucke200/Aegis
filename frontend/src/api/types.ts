@@ -187,7 +187,14 @@ export interface Detection {
   label: string | null
   spans: DetectionSpan[]
   details: Record<string, unknown>
+  revealable?: boolean
   created_at: string
+}
+
+export interface RevealResponse {
+  value: string
+  masked: string
+  category: string
 }
 
 export interface DetectionSpan {
