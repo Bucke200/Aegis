@@ -627,6 +627,7 @@ def handle_below_threshold(
         incident.status is IncidentStatus.NEW
         and incident.assignee_id is None
         and not has_notes
+        and not incident.severity_manual
         and incident.severity is not Severity.CRITICAL
         and worst_risk < float(resolved_config.bands.get("medium", 0.55))
     )

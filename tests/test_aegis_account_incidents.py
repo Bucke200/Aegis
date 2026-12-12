@@ -919,6 +919,30 @@ def test_below_threshold_flags_touched_incidents(pg_engine) -> None:
 
 
 @DB_REQUIRED
+def test_below_threshold_flags_manual_severity_incident(pg_engine) -> None:
+    tracker = _Tracker()
+    try:
+        with Session(pg_engine) as session:
+            vip = _vip(session, tracker)
+            account = _account(session, tracker)
+            row = _score_row(session, account, vip, score=0.80)
+            session.commit()
+            incident = upsert_account_incident(session, account, vip, row)
+            assert incident is not None
+            tracker.incident_ids.append(incident.id)
+            incident.severity_manual = True
+            session.commit()
+            _raised_threshold(session, vip)
+            assert reevaluate_threshold(session, row) is None
+            session.flush()
+            assert incident.status is IncidentStatus.NEW
+            assert incident.below_threshold is True
+            session.rollback()
+    finally:
+        _cleanup(pg_engine, tracker)
+
+
+@DB_REQUIRED
 def test_below_threshold_flag_clears_when_score_recrosses(pg_engine) -> None:
     tracker = _Tracker()
     try:
