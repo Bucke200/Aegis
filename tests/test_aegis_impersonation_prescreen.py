@@ -231,6 +231,164 @@ class _Db:
         self.session.commit()
 
 
+def _committed_cache_setup(pg_engine, *, with_embeddings: bool, matching: bool) -> tuple[uuid.UUID, uuid.UUID, str]:
+    suffix = uuid.uuid4().hex[:8]
+    with Session(pg_engine) as session:
+        vip = VIP(name="Asha Example")
+        session.add(vip)
+        session.flush()
+        vip_id = vip.id
+        session.add(VipAlias(vip_id=vip.id, alias="Asha Example", kind=AliasKind.NAME))
+        session.add(
+            OfficialAccount(
+                vip_id=vip.id,
+                source=Source.X,
+                platform_account_id=f"official-{suffix}",
+                handle="asha_example",
+                display_name="Asha Example",
+                bio_embedding=[1.0] + [0.0] * 383,
+                avatar_embedding=[1.0] + [0.0] * 511,
+                verified_at=NOW,
+            )
+        )
+        account = Account(
+            source=Source.X,
+            platform_account_id=f"acct-{suffix}",
+            handle="asha_example" if matching else "zzzzqqqq",
+            display_name="Asha Example" if matching else "Zzz Qqq",
+            bio="hello",
+            avatar_url="https://cdn.example.invalid/avatar.png",
+            avatar_phash="f" * 16 if with_embeddings else None,
+            avatar_embedding=([1.0] + [0.0] * 511) if with_embeddings else None,
+            bio_embedding=([1.0] + [0.0] * 383) if with_embeddings else None,
+            created_at_platform=NOW - timedelta(days=10),
+            followers=10,
+            following=500,
+            verified=False,
+            self_labels=[],
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+            profile_hash=f"hash-{suffix}",
+        )
+        session.add(account)
+        session.commit()
+        return account.id, vip_id, account.profile_hash
+
+
+def _committed_cleanup(pg_engine, account_id: uuid.UUID | None, vip_id: uuid.UUID | None) -> None:
+    with Session(pg_engine) as session:
+        session.rollback()
+        if account_id is not None:
+            session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_id))
+            session.execute(delete(Account).where(Account.id == account_id))
+        if vip_id is not None:
+            session.execute(delete(VIP).where(VIP.id == vip_id))
+        session.commit()
+
+
+@DB_REQUIRED
+def test_cache_updated_after_refresh_recompute_to_scored(pg_engine) -> None:
+    from aegis.detectors.impersonation.prescreen import (
+        _screen_cache_lookup,
+        clear_prescreen_cache,
+        note_profile_job_published,
+        store_prescreen_cache_entries,
+    )
+    from aegis.pipeline.impersonation import batch_recompute_vip, refresh_vip_components
+
+    clear_prescreen_cache()
+    account_id, vip_id, profile_hash = _committed_cache_setup(pg_engine, with_embeddings=True, matching=True)
+    try:
+        with Session(pg_engine) as session:
+            account = session.get(Account, account_id)
+            assert account is not None
+            outcome = run_prescreen(session, account, [vip_id])
+            session.commit()
+            store_prescreen_cache_entries(outcome.cache_entries)
+            assert len(outcome.jobs) == 1
+        with Session(pg_engine) as session:
+            note_profile_job_published(session, account_id)
+            session.commit()
+        hit, pending, _enqueued = _screen_cache_lookup(account_id, vip_id, profile_hash, 1)
+        assert hit is True
+        assert pending is True
+
+        with Session(pg_engine) as session:
+            jobs = refresh_vip_components(session, vip_id)
+            session.commit()
+            assert jobs == []
+            stored = session.get(AccountVipScore, (account_id, vip_id))
+            assert stored is not None
+            assert stored.state is ScoreState.SCORED
+        hit, pending, _enqueued = _screen_cache_lookup(account_id, vip_id, profile_hash, 1)
+        assert hit is True
+        assert pending is False
+
+        with Session(pg_engine) as session:
+            account = session.get(Account, account_id)
+            assert account is not None
+            assert run_prescreen(session, account, [vip_id]).jobs == []
+
+        with Session(pg_engine) as session:
+            vip = session.get(VIP, vip_id)
+            assert vip is not None
+            vip.config_version = 2
+            session.commit()
+        with Session(pg_engine) as session:
+            batch_recompute_vip(session, vip_id)
+        hit, pending, _enqueued = _screen_cache_lookup(account_id, vip_id, profile_hash, 1)
+        assert hit is True
+        assert pending is False
+    finally:
+        clear_prescreen_cache()
+        _committed_cleanup(pg_engine, account_id, vip_id)
+
+
+@DB_REQUIRED
+def test_cache_updated_after_refresh_recompute_to_pending(pg_engine) -> None:
+    from aegis.detectors.impersonation.prescreen import (
+        _screen_cache_lookup,
+        clear_prescreen_cache,
+        store_prescreen_cache_entries,
+    )
+    from aegis.pipeline.impersonation import refresh_vip_components
+
+    clear_prescreen_cache()
+    account_id, vip_id, profile_hash = _committed_cache_setup(pg_engine, with_embeddings=False, matching=False)
+    try:
+        with Session(pg_engine) as session:
+            account = session.get(Account, account_id)
+            assert account is not None
+            outcome = run_prescreen(session, account, [vip_id])
+            session.commit()
+            store_prescreen_cache_entries(outcome.cache_entries)
+            assert outcome.jobs == []
+            stored = session.get(AccountVipScore, (account_id, vip_id))
+            assert stored is not None
+            assert stored.state is ScoreState.SCREENED_OUT
+        hit, pending, _enqueued = _screen_cache_lookup(account_id, vip_id, profile_hash, 1)
+        assert hit is True
+        assert pending is False
+
+        with Session(pg_engine) as session:
+            jobs = refresh_vip_components(session, vip_id)
+            session.commit()
+            assert len(jobs) == 1
+            stored = session.get(AccountVipScore, (account_id, vip_id))
+            assert stored is not None
+            assert stored.state is ScoreState.PENDING_EMBEDDINGS
+        hit, pending, _enqueued = _screen_cache_lookup(account_id, vip_id, profile_hash, 1)
+        assert hit is True
+        assert pending is True
+
+        with Session(pg_engine) as session:
+            account = session.get(Account, account_id)
+            assert account is not None
+            assert len(run_prescreen(session, account, [vip_id]).jobs) == 1
+    finally:
+        clear_prescreen_cache()
+        _committed_cleanup(pg_engine, account_id, vip_id)
+
+
 @DB_REQUIRED
 def test_official_account_is_excluded(db_session: Session) -> None:
     db = _Db(db_session)

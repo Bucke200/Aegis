@@ -393,6 +393,32 @@ def note_screen_finalized(account_id: uuid.UUID, vip_id: uuid.UUID) -> None:
         )
 
 
+def note_screen_recomputed(account_id: uuid.UUID, vip_id: uuid.UUID, *, pending: bool) -> None:
+    """Update-if-present the cached pending flag after a recompute in this process.
+
+    Batch/refresh recomputation runs in the analysis process and can
+    move a row between pending and scored/partial; without this the
+    prescreen cache would keep the stale flag in both directions
+    (re-enqueueing scored rows, or missing enqueue for newly pending
+    rows until expiry). Never creates an entry — the DB-hit path
+    stays authoritative cross-process — and preserves the entry's
+    hash, version, expiry, and enqueue marker.
+    """
+
+    with _SCREEN_CACHE_LOCK:
+        entry = _SCREEN_CACHE.get((account_id, vip_id))
+        if entry is None:
+            return
+        cached_hash, cached_version, expires_at, _pending, cached_enqueued_at = entry
+        _SCREEN_CACHE[(account_id, vip_id)] = (
+            cached_hash,
+            cached_version,
+            expires_at,
+            pending,
+            cached_enqueued_at,
+        )
+
+
 def note_profile_job_published(session: Session, account_id: uuid.UUID, *, now: datetime | None = None) -> None:
     """Persist the enqueue marker for an account's pending rows after a publish succeeds.
 

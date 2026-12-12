@@ -471,6 +471,34 @@ def test_recompute_row_stored_not_ready_stays_partial_not_pending(db_session: Se
 
 
 @DB_REQUIRED
+def test_recompute_row_preserves_enqueue_marker_across_pending(db_session: Session) -> None:
+    from aegis.detectors.impersonation.prescreen import PROFILE_JOB_ENQUEUED_MARKER, run_prescreen
+
+    db = _Db(db_session)
+    try:
+        vip, _official, account, row = db.setup()
+        account.avatar_embedding = None
+        account.avatar_phash = None
+        account.bio_embedding = None
+        assert account.avatar_url
+        assert account.bio
+        marker = NOW.isoformat()
+        row.components = {**row.components, PROFILE_JOB_ENQUEUED_MARKER: marker}
+        db_session.flush()
+        job = recompute_row(db_session, row, now=NOW)
+        assert job is not None
+        db_session.refresh(row)
+        assert row.state is ScoreState.PENDING_EMBEDDINGS
+        assert row.components[PROFILE_JOB_ENQUEUED_MARKER] == marker
+        assert "avatar_ready" not in row.components
+        assert "bio_ready" not in row.components
+        outcome = run_prescreen(db_session, account, [vip.id], now=NOW)
+        assert outcome.jobs == []
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
 def test_finalize_row_official_clears_both_scores(db_session: Session) -> None:
     db = _Db(db_session)
     try:

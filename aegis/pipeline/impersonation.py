@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import Connection, and_, func, or_, select, text, update
+from sqlalchemy import Connection, Exists, and_, or_, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -36,11 +36,13 @@ from aegis.detectors.impersonation.prescreen import (
     DISPLAY_NAME_WEIGHT,
     HANDLE_WEIGHT,
     METADATA_WEIGHT,
+    PROFILE_JOB_ENQUEUED_MARKER,
     VipPrescreenContext,
     account_profile_job,
     is_official_account,
     load_vip_context,
     note_screen_finalized,
+    note_screen_recomputed,
     prescreen_components,
 )
 from aegis.detectors.impersonation.similarity import display_name_similarity
@@ -436,7 +438,10 @@ def recompute_row(session: Session, row: AccountVipScore, *, now: datetime | Non
         row.state = ScoreState.PENDING_EMBEDDINGS
         row.prescreen_score = result.prescreen_score
         row.score = None
-        row.components = dict(result.components)
+        preserved_marker: dict[str, Any] = {}
+        if PROFILE_JOB_ENQUEUED_MARKER in stored_components:
+            preserved_marker[PROFILE_JOB_ENQUEUED_MARKER] = stored_components[PROFILE_JOB_ENQUEUED_MARKER]
+        row.components = {**dict(result.components), **preserved_marker}
         row.profile_hash = account.profile_hash
         row.vip_config_version = vip.config_version
         if row.pending_since is None:
@@ -490,17 +495,63 @@ def _job_subject_key(job: MediaJob) -> tuple[uuid.UUID | None, uuid.UUID | None]
     return (job.account_id, job.official_account_id)
 
 
+def official_lagging_exists() -> Exists:
+    """Correlated EXISTS: this score row lags its VIP's official accounts.
+
+    True for scored/partial/stale rows whose official was refreshed
+    after the row was scored, or while any official of the VIP has
+    never been stamped (``profile_refreshed_at IS NULL``). Shared by
+    the config sweeper's inclusion query and batch row selection so
+    the two can never drift (a never-stamped VIP must both be swept
+    and have its rows actually selected by the batch).
+    """
+
+    return (
+        select(OfficialAccount.id)
+        .where(
+            OfficialAccount.vip_id == AccountVipScore.vip_id,
+            AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL, ScoreState.STALE]),
+            or_(
+                OfficialAccount.profile_refreshed_at.is_(None),
+                and_(
+                    AccountVipScore.scored_at.is_not(None),
+                    AccountVipScore.scored_at < OfficialAccount.profile_refreshed_at,
+                ),
+            ),
+        )
+        .exists()
+    )
+
+
+def _official_stampable(official: OfficialAccount) -> bool:
+    """True when an official's worker-computed fields are in their terminal state.
+
+    Avatar is terminal when embedded or legitimately absent (no
+    ``avatar_object_key``); bio is terminal when embedded or
+    legitimately absent (no bio text). Such officials need no media
+    job — batch may stamp ``profile_refreshed_at`` directly to clear
+    the never-stamped sweep lag. Officials with embeddable facts but
+    missing embeddings are not stampable and keep their enqueue path.
+    """
+
+    avatar_terminal = official.avatar_embedding is not None or not official.avatar_object_key
+    bio_terminal = official.bio_embedding is not None or not official.bio
+    return avatar_terminal and bio_terminal
+
+
 def batch_recompute_vip(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
     """Stale-and-batch recompute for one VIP; caller holds the advisory lock.
 
-    Official embedding jobs come first for officials still missing
-    embeddings. Every row behind the current config version, and every
-    scored/partial/stale row scored before an official's latest
-    ``profile_refreshed_at`` (stale covers rows a crashed batch left
-    behind), is first
+    Officials whose worker-computed fields are terminal are stamped
+    in this transaction when never stamped (no media job needed);
+    officials still missing embeddings get official jobs first. Every
+    row behind the current config version, and every
+    scored/partial/stale row lagging its officials (refreshed after
+    the row was scored, never stamped, or left stale by a crashed
+    batch — see ``official_lagging_exists``), is first
     bulk-marked ``stale`` and that mark commits, so a crash mid-batch
-    leaves the unrecomputed rows visibly stale (their config version
-    still lags, so the hourly sweeper resumes them). Rows are then
+    leaves the unrecomputed rows visibly stale (still lagging, so the
+    hourly sweeper resumes them). Rows are then
     recomputed from stored embeddings in chunks, committing every
     ``RECOMPUTE_CHUNK_SIZE`` rows; the per-VIP advisory lock is held on
     its own connection by the caller across all chunks. Account-profile
@@ -513,31 +564,24 @@ def batch_recompute_vip(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
         return []
     jobs: list[MediaJob] = []
     seen_jobs: set[tuple[uuid.UUID | None, uuid.UUID | None]] = set()
+    batch_now = datetime.now(UTC)
     officials = session.execute(select(OfficialAccount).where(OfficialAccount.vip_id == vip_id)).scalars()
     for official in officials:
+        if _official_stampable(official):
+            if official.profile_refreshed_at is None:
+                official.profile_refreshed_at = batch_now
+            continue
         if official.avatar_embedding is None or official.bio_embedding is None:
             official_job = official_profile_job(official)
             key = _job_subject_key(official_job)
             if key not in seen_jobs:
                 seen_jobs.add(key)
                 jobs.append(official_job)
+    session.flush()
     version_lagging = (AccountVipScore.vip_config_version.is_(None)) | (
         AccountVipScore.vip_config_version < vip.config_version
     )
-    refreshed_at = session.execute(
-        select(func.max(OfficialAccount.profile_refreshed_at)).where(OfficialAccount.vip_id == vip_id)
-    ).scalar_one()
-    if refreshed_at is not None:
-        lagging = or_(
-            version_lagging,
-            and_(
-                AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL, ScoreState.STALE]),
-                AccountVipScore.scored_at.is_not(None),
-                AccountVipScore.scored_at < refreshed_at,
-            ),
-        )
-    else:
-        lagging = version_lagging
+    lagging = or_(version_lagging, official_lagging_exists())
     lagging_account_ids = list(
         session.execute(select(AccountVipScore.account_id).where(AccountVipScore.vip_id == vip_id, lagging)).scalars()
     )
@@ -561,6 +605,7 @@ def batch_recompute_vip(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
                 continue
             seen_accounts.add(row.account_id)
             suspect_job = recompute_row(session, row)
+            note_screen_recomputed(row.account_id, row.vip_id, pending=row.state is ScoreState.PENDING_EMBEDDINGS)
             if suspect_job is not None:
                 key = _job_subject_key(suspect_job)
                 if key not in seen_jobs:
@@ -625,6 +670,7 @@ def refresh_vip_components(session: Session, vip_id: uuid.UUID) -> list[MediaJob
         if row.state is ScoreState.SCREENED_OUT and (row.components or {}).get("official_exclusion"):
             continue
         job = recompute_row(session, row)
+        note_screen_recomputed(row.account_id, row.vip_id, pending=row.state is ScoreState.PENDING_EMBEDDINGS)
         if job is not None:
             key = _job_subject_key(job)
             if key not in seen_jobs:

@@ -19,7 +19,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from aegis.common.config import get_settings
@@ -28,10 +28,10 @@ from aegis.common.events import MediaJob
 from aegis.common.messaging import Producer, broker_channel
 from aegis.common.models.collected import AccountVipScore
 from aegis.common.models.enums import ScoreState
-from aegis.common.models.reference import VIP, OfficialAccount
+from aegis.common.models.reference import VIP
 from aegis.common.topology import MEDIA_ANALYZE
 from aegis.detectors.impersonation.prescreen import note_profile_job_published
-from aegis.pipeline.impersonation import batch_recompute_vip, finalize_row, vip_advisory_lock
+from aegis.pipeline.impersonation import batch_recompute_vip, finalize_row, official_lagging_exists, vip_advisory_lock
 
 PublishJob = Callable[[MediaJob], Awaitable[None]]
 
@@ -86,21 +86,7 @@ def _lagging_vip_ids(session: Session) -> list[uuid.UUID]:
     included there too.
     """
 
-    official_fresher = (
-        select(OfficialAccount.id)
-        .where(
-            OfficialAccount.vip_id == AccountVipScore.vip_id,
-            AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL, ScoreState.STALE]),
-            or_(
-                OfficialAccount.profile_refreshed_at.is_(None),
-                and_(
-                    AccountVipScore.scored_at.is_not(None),
-                    AccountVipScore.scored_at < OfficialAccount.profile_refreshed_at,
-                ),
-            ),
-        )
-        .exists()
-    )
+    official_fresher = official_lagging_exists()
     rows = session.execute(
         select(AccountVipScore.vip_id)
         .join(VIP, VIP.id == AccountVipScore.vip_id)
