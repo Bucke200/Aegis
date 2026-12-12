@@ -495,8 +495,9 @@ def batch_recompute_vip(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
 
     Official embedding jobs come first for officials still missing
     embeddings. Every row behind the current config version, and every
-    scored/partial row scored before an official's latest
-    ``profile_refreshed_at``, is first
+    scored/partial/stale row scored before an official's latest
+    ``profile_refreshed_at`` (stale covers rows a crashed batch left
+    behind), is first
     bulk-marked ``stale`` and that mark commits, so a crash mid-batch
     leaves the unrecomputed rows visibly stale (their config version
     still lags, so the hourly sweeper resumes them). Rows are then
@@ -530,7 +531,7 @@ def batch_recompute_vip(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
         lagging = or_(
             version_lagging,
             and_(
-                AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL]),
+                AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL, ScoreState.STALE]),
                 AccountVipScore.scored_at.is_not(None),
                 AccountVipScore.scored_at < refreshed_at,
             ),

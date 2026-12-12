@@ -181,6 +181,47 @@ def test_config_sweep_includes_official_fresher_than_rows(pg_engine) -> None:
 
 
 @DB_REQUIRED
+def test_config_sweep_never_stamped_official_keeps_vip_lagging_until_stamped(pg_engine) -> None:
+    from aegis.pipeline.impersonation_jobs import _lagging_vip_ids
+
+    refreshed_at = datetime(2026, 1, 2, tzinfo=UTC)
+    with Session(pg_engine) as session:
+        db = _Db(session)
+        vip, account, row = db.pending_row(
+            pending_since=None,
+            state=ScoreState.SCORED,
+            row_version=5,
+            vip_version=5,
+        )
+        row.scored_at = datetime(2026, 1, 1, tzinfo=UTC)
+        official = session.execute(select(OfficialAccount).where(OfficialAccount.vip_id == vip.id)).scalar_one()
+        assert official.profile_refreshed_at is None
+        vip_id = vip.id
+        account_id = account.id
+        assert vip_id in _lagging_vip_ids(session)
+        official.profile_refreshed_at = refreshed_at
+        session.commit()
+    published: list = []
+
+    async def publish(job) -> None:
+        published.append(job)
+
+    try:
+        assert asyncio.run(sweep_lagging_vips(publish_job=publish)) >= 1
+        assert published == []
+        with Session(pg_engine) as session:
+            stored = session.get(AccountVipScore, (account_id, vip_id))
+            assert stored is not None
+            assert stored.state is ScoreState.SCORED
+            assert stored.scored_at is not None
+            assert stored.scored_at >= refreshed_at
+            assert vip_id not in _lagging_vip_ids(session)
+    finally:
+        with Session(pg_engine) as session:
+            db.cleanup()
+
+
+@DB_REQUIRED
 def test_config_sweeper_picks_up_lagging_vip(pg_engine) -> None:
     with Session(pg_engine) as session:
         db = _Db(session)

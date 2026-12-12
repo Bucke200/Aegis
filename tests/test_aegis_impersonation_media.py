@@ -271,6 +271,61 @@ async def test_official_avatar_from_object_key(pg_engine) -> None:
 
 
 @DB_REQUIRED
+async def test_official_failed_bio_does_not_stamp_refreshed_at(pg_engine) -> None:
+    from datetime import UTC, datetime
+
+    prior = datetime(2026, 1, 1, tzinfo=UTC)
+    vip_ids: list[uuid.UUID] = []
+    with Session(pg_engine) as session:
+        vip = VIP(name="Official VIP")
+        session.add(vip)
+        session.flush()
+        vip_ids.append(vip.id)
+        official = OfficialAccount(
+            vip_id=vip.id,
+            source=Source.X,
+            platform_account_id=f"off-{uuid.uuid4().hex[:8]}",
+            handle="official_vip",
+            bio="the official bio",
+            avatar_object_key="reference/avatar.png",
+            profile_refreshed_at=prior,
+        )
+        session.add(official)
+        session.commit()
+        official_id = official.id
+    published: list[AccountEmbeddedEvent] = []
+    storage = FakeStorage({("aegis-media", "reference/avatar.png"): _png()})
+
+    class ExplodingSentenceEmbedder:
+        def embed(self, text: str) -> list[float]:
+            raise RuntimeError("bio embedder down")
+
+    service = _service(pg_engine, FakeFetcher(), storage, published, sentence_embedder=ExplodingSentenceEmbedder())  # type: ignore[arg-type]
+    try:
+        await service.handle(
+            {
+                "schema": 1,
+                "kind": "account_profile",
+                "official_account_id": str(official_id),
+                "url": "",
+                "media_type": "image",
+            }
+        )
+        with Session(pg_engine) as session:
+            row = session.get(OfficialAccount, official_id)
+            assert row is not None
+            assert row.avatar_embedding is not None
+            assert row.bio_embedding is None
+            assert row.profile_refreshed_at == prior
+        assert len(published) == 1
+        assert published[0].avatar_ready is True
+        assert published[0].bio_ready is False
+    finally:
+        with Session(pg_engine) as session:
+            _cleanup(session, [], vip_ids)
+
+
+@DB_REQUIRED
 @BROKER_REQUIRED
 async def test_broker_account_embedded_publishes_on_events_accounts(pg_engine) -> None:
     import asyncio

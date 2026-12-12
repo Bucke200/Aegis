@@ -412,8 +412,10 @@ class MediaService:
         A present component that failed to embed keeps its stored value
         (the ``account.embedded`` event reports it unready, so finalize
         treats the row partial). An official write stamps
-        ``profile_refreshed_at`` so the config sweep can recover rows
-        scored before the refresh.
+        ``profile_refreshed_at`` only when every present component
+        succeeded (legitimately absent components count as success), so
+        the config sweep can recover rows scored before a *successful*
+        refresh; a partial failure leaves any prior stamp untouched.
         """
 
         with self._transaction() as session:
@@ -435,7 +437,11 @@ class MediaService:
                     row.bio_embedding = list(bio_embedding)
             else:
                 row.bio_embedding = None
-            if subject.official and official_row is not None:
+            avatar_ok = not (subject.avatar_url or subject.avatar_object_key) or (
+                avatar_phash is not None and avatar_embedding is not None
+            )
+            bio_ok = not subject.bio or bio_embedding is not None
+            if subject.official and official_row is not None and avatar_ok and bio_ok:
                 official_row.profile_refreshed_at = datetime.now(UTC)
             session.flush()
 

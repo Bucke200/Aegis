@@ -772,6 +772,65 @@ def test_batch_recompute_marks_stale_and_stops_mid_batch(db_session: Session, mo
 
 
 @DB_REQUIRED
+def test_official_fresher_batch_crash_recovers_stale_rows(db_session: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    import aegis.pipeline.impersonation as impersonation_module
+    from aegis.pipeline.impersonation_jobs import _lagging_vip_ids
+
+    db = _Db(db_session)
+    try:
+        vip, accounts = _three_row_setup(db)
+        refreshed_at = datetime(2026, 1, 2, tzinfo=UTC)
+        official = db_session.execute(select(OfficialAccount).where(OfficialAccount.vip_id == vip.id)).scalar_one()
+        official.profile_refreshed_at = refreshed_at
+        for account in accounts:
+            row = db_session.get(AccountVipScore, (account.id, vip.id))
+            assert row is not None
+            row.vip_config_version = vip.config_version
+            row.scored_at = datetime(2026, 1, 1, tzinfo=UTC)
+        db_session.flush()
+        assert vip.id in _lagging_vip_ids(db_session)
+
+        calls: list[uuid.UUID] = []
+        original = impersonation_module.avatar_component
+
+        def flaky(session, account, vip_id):  # type: ignore[no-untyped-def]
+            calls.append(account.id)
+            if len(calls) == 2:
+                raise RuntimeError("embedder boom")
+            return original(session, account, vip_id)
+
+        monkeypatch.setattr(impersonation_module, "avatar_component", flaky)
+        with pytest.raises(RuntimeError, match="embedder boom"):
+            batch_recompute_vip(db_session, vip.id)
+        monkeypatch.undo()
+        db_session.expire_all()
+        states = {
+            account.id: db_session.get(AccountVipScore, (account.id, vip.id)).state  # type: ignore[union-attr]
+            for account in accounts
+        }
+        assert states[calls[0]] is ScoreState.SCORED
+        assert states[calls[1]] is ScoreState.STALE
+        remaining = {account.id for account in accounts} - set(calls)
+        assert len(remaining) == 1
+        assert states[next(iter(remaining))] is ScoreState.STALE
+        assert vip.id in _lagging_vip_ids(db_session)
+
+        batch_recompute_vip(db_session, vip.id)
+        db_session.expire_all()
+        for account in accounts:
+            row = db_session.get(AccountVipScore, (account.id, vip.id))
+            assert row is not None
+            assert row.state is ScoreState.SCORED
+            assert row.scored_at is not None
+            assert row.scored_at >= refreshed_at
+        assert vip.id not in _lagging_vip_ids(db_session)
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
 def test_batch_recompute_happy_path_leaves_no_stale(db_session: Session) -> None:
     db = _Db(db_session)
     try:
@@ -840,7 +899,8 @@ def test_threshold_reevaluate_bumps_screened_out_versions(db_session: Session) -
 
     db = _Db(db_session)
     try:
-        vip, _official, account, row = db.setup(threshold=0.60)
+        vip, official, account, row = db.setup(threshold=0.60)
+        official.profile_refreshed_at = NOW
         row.state = ScoreState.SCORED
         row.score = 0.65
         row.components = {"handle": 1.0, "display_name": 1.0, "metadata": 1.0, "avatar": 0.0, "bio": 0.0}

@@ -4,10 +4,11 @@
 ``pending_embeddings`` past the configured timeout as ``partial`` with the
 avatar/bio components at zero. ``impersonation.config_sweep`` (hourly)
 recovers lost ``config.recompute`` events: VIPs whose score rows lag the
-current ``vips.config_version``, or whose scored/partial rows predate an
-official account's ``profile_refreshed_at`` (the official-refresh DLQ
-recovery marker), are recomputed inline under the per-VIP advisory
-lock, publishing any embedding jobs that recompute enqueues.
+current ``vips.config_version``, whose scored/partial/stale rows predate
+an official account's ``profile_refreshed_at`` (the official-refresh DLQ
+recovery marker), or that have such rows while an official has never
+been stamped, are recomputed inline under the per-VIP advisory lock,
+publishing any embedding jobs that recompute enqueues.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from aegis.common.config import get_settings
@@ -73,14 +74,30 @@ def finalize_timed_out_pending(
 
 
 def _lagging_vip_ids(session: Session) -> list[uuid.UUID]:
+    """VIPs the sweep must recompute: version lag, official-fresher rows, or never-stamped officials.
+
+    The official branch covers scored/partial/stale rows (a crashed
+    batch leaves version-current STALE rows that keep their old
+    ``scored_at``) whose official was refreshed after they were scored,
+    plus any such row while an official has never been stamped
+    (``profile_refreshed_at IS NULL``) — that VIP stays lagging until a
+    successful official job stamps it and a recompute bumps scored_at.
+    The version-lag branch has no state filter, so STALE rows are
+    included there too.
+    """
+
     official_fresher = (
         select(OfficialAccount.id)
         .where(
             OfficialAccount.vip_id == AccountVipScore.vip_id,
-            OfficialAccount.profile_refreshed_at.is_not(None),
-            AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL]),
-            AccountVipScore.scored_at.is_not(None),
-            AccountVipScore.scored_at < OfficialAccount.profile_refreshed_at,
+            AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL, ScoreState.STALE]),
+            or_(
+                OfficialAccount.profile_refreshed_at.is_(None),
+                and_(
+                    AccountVipScore.scored_at.is_not(None),
+                    AccountVipScore.scored_at < OfficialAccount.profile_refreshed_at,
+                ),
+            ),
         )
         .exists()
     )
