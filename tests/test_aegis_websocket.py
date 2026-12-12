@@ -119,6 +119,34 @@ def test_merged_payload_carries_target() -> None:
     assert payload["merged_into_id"] == "b"
 
 
+def test_merged_broadcast_yields_merged_payload() -> None:
+    manager = ConnectionManager()
+    socket = FakeWebSocket()
+    manager.register(uuid.uuid4(), {VIP_A}, socket)  # type: ignore[arg-type]
+    incident_id = str(uuid.uuid4())
+    merged_into_id = str(uuid.uuid4())
+
+    sent = asyncio.run(
+        manager.broadcast(
+            "incident.merged",
+            {
+                "incident_id": incident_id,
+                "merged_into_id": merged_into_id,
+                "vip_ids": [str(VIP_A)],
+                "severity": "high",
+                "risk_score": 0.8,
+            },
+        )
+    )
+
+    assert sent == 1
+    assert len(socket.sent) == 1
+    payload = socket.sent[0]
+    assert payload["type"] == "merged"
+    assert payload["incident_id"] == incident_id
+    assert payload["merged_into_id"] == merged_into_id
+
+
 @pytest.fixture
 def client(pg_engine, request: pytest.FixtureRequest) -> Iterator[TestClient]:
     def override_session() -> Iterator[Session]:

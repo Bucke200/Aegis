@@ -3,8 +3,11 @@
 Synthetic replay (three homoglyph impersonators, index 0 parody) flows
 through normalization, analysis pre-screen, fake media embedding,
 ``account.embedded`` handling, and final scoring: detections above 0.70
-for the non-parody impersonators only. A solicitation pattern on one item
-is stored inert and creates no item incident.
+for the non-parody impersonators only, each building exactly one live
+account incident that backfills its pre-flag items. A solicitation
+pattern on one item is stored inert on the item incident path and makes
+the account incident critical once attached; an item posted after the
+flag attaches to the same account incident with no item incident (WP-26).
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import json
 import os
 import random
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from typing import Any
 
@@ -28,8 +31,8 @@ from aegis.collectors.synthetic import SyntheticConfig, generate
 from aegis.common.events import AccountEmbeddedEvent, MediaJob
 from aegis.common.images import hash_image
 from aegis.common.models.collected import Account, AccountVipScore, Item
-from aegis.common.models.enums import AliasKind, ScoreState, Source
-from aegis.common.models.incidents import Detection, Incident
+from aegis.common.models.enums import AliasKind, IncidentStatus, IncidentSubject, ScoreState, Severity, Source
+from aegis.common.models.incidents import Detection, Incident, IncidentItem
 from aegis.common.models.reference import VIP, OfficialAccount, VipAlias
 from aegis.common.safe_fetch import FetchResult
 from aegis.common.storage import MissingObjectError
@@ -118,7 +121,15 @@ def test_impersonation_e2e_prescreen_embed_finalize(pg_engine) -> None:
         )
         session.commit()
 
-    config = SyntheticConfig(seed=seed, campaign_accounts=0, impersonators=3, leaks=0, hinglish_threats=0, criticism=0)
+    config = SyntheticConfig(
+        seed=seed,
+        campaign_accounts=0,
+        impersonators=3,
+        leaks=0,
+        hinglish_threats=0,
+        criticism=0,
+        base_time=datetime.now(UTC) - timedelta(days=1),
+    )
     generated = [item for item in generate(config) if "impersonator" in item.platform_item_id]
     assert len(generated) == 3
     payloads: list[dict[str, Any]] = []
@@ -201,6 +212,59 @@ def test_impersonation_e2e_prescreen_embed_finalize(pg_engine) -> None:
             assert len(ours_solicitation) == 1
             incidents = list(session.execute(select(Incident).where(Incident.item_id.in_(item_ids))).scalars())
             assert incidents == []
+
+            account_incidents = list(
+                session.execute(
+                    select(Incident).where(
+                        Incident.subject_type == IncidentSubject.ACCOUNT,
+                        Incident.account_id.in_(account_ids),
+                    )
+                ).scalars()
+            )
+            assert len(account_incidents) == 2
+            live = [
+                row
+                for row in account_incidents
+                if row.status not in (IncidentStatus.RESOLVED, IncidentStatus.FALSE_POSITIVE)
+            ]
+            assert len(live) == 2
+            assert {row.account_id for row in live} == detected_accounts
+            solicitation_account_id = account_ids[1]
+            solicitation_incident = next(row for row in live if row.account_id == solicitation_account_id)
+            assert solicitation_incident.severity is Severity.CRITICAL
+            assert solicitation_incident.risk_score == 1.0
+            solicitation_attach = session.get(IncidentItem, (solicitation_incident.id, item_ids[1]))
+            assert solicitation_attach is not None
+
+        post_payload = json.loads(generated[2].model_dump_json())
+        post_payload["platform_item_id"] = f"syn-impersonator-postflag-{seed}"
+        post_payload["dedup_key"] = None
+        post_payload["url"] = f"https://example.test/manual/{post_payload['platform_item_id']}"
+        post_payload["content"]["text"] += " more updates"
+        with Session(pg_engine) as session:
+            normalized_post = Normalizer().normalize(session, post_payload)
+            session.commit()
+            post_item_id = uuid.UUID(normalized_post.item_id)
+            item_ids.append(post_item_id)
+        asyncio.run(worker.handle({"item_id": str(post_item_id), "created": True, "media": []}))
+
+        with Session(pg_engine) as session:
+            post_account_incidents = list(
+                session.execute(
+                    select(Incident).where(
+                        Incident.subject_type == IncidentSubject.ACCOUNT,
+                        Incident.account_id == account_ids[2],
+                        Incident.status.not_in([IncidentStatus.RESOLVED, IncidentStatus.FALSE_POSITIVE]),
+                    )
+                ).scalars()
+            )
+            assert len(post_account_incidents) == 1
+            post_attach = session.get(IncidentItem, (post_account_incidents[0].id, post_item_id))
+            assert post_attach is not None
+            post_item_incidents = list(
+                session.execute(select(Incident).where(Incident.item_id == post_item_id)).scalars()
+            )
+            assert post_item_incidents == []
     finally:
         with Session(pg_engine) as session:
             session.rollback()
@@ -210,6 +274,10 @@ def test_impersonation_e2e_prescreen_embed_finalize(pg_engine) -> None:
                 session.execute(text("DELETE FROM incidents WHERE item_id::text = ANY(:ids)"), {"ids": item_values})
                 session.execute(delete(Item).where(Item.id.in_(item_ids)))
             if account_ids:
+                session.execute(
+                    text("DELETE FROM outbox WHERE payload->>'account_id' = ANY(:ids)"),
+                    {"ids": [str(account_id) for account_id in account_ids]},
+                )
                 session.execute(delete(AccountVipScore).where(AccountVipScore.account_id.in_(account_ids)))
                 session.execute(delete(Detection).where(Detection.account_id.in_(account_ids)))
                 session.execute(delete(Account).where(Account.id.in_(account_ids)))
