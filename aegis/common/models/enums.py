@@ -138,6 +138,7 @@ class IncidentEventType(StrEnum):
     CAPTURE_COMPLETED = "capture_completed"
     CAPTURE_FAILED = "capture_failed"
     SOURCE_REMOVED = "source_removed"
+    PREDECESSOR = "predecessor"
 
 
 class CampaignStatus(StrEnum):
