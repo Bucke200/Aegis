@@ -40,6 +40,7 @@ from sqlalchemy.orm import Session
 
 from aegis.common.config import get_settings
 from aegis.common.db import get_engine, session_scope
+from aegis.common.encryption import validate_encryption_startup
 from aegis.common.events import (
     MediaJob,
     MediaJobKind,
@@ -329,7 +330,7 @@ def prepare_analysis(
     if pattern_draft is not None:
         upsert_detection(session, pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
     leak_findings = extract_leak_findings(item.text or "")
-    leak_pattern_draft = leak_draft_from_findings(leak_findings)
+    leak_pattern_draft = leak_draft_from_findings(leak_findings, item_id=item.id)
     if leak_pattern_draft is not None:
         upsert_detection(session, leak_pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
     fingerprint_match = match_fingerprints(
@@ -337,6 +338,7 @@ def prepare_analysis(
         leak_findings,
         input_variant=InputVariant.TEXT,
         linked_vip_ids=[link.vip_id for link in links],
+        item_id=item.id,
     )
     if fingerprint_match is not None:
         upsert_detection(
@@ -968,7 +970,9 @@ class AnalysisWorker:
         if pattern_draft is not None:
             upsert_detection(session, pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
         leak_findings = extract_leak_findings(ocr_text)
-        leak_pattern_draft = leak_draft_from_findings(leak_findings, input_variant=InputVariant.OCR_TEXT)
+        leak_pattern_draft = leak_draft_from_findings(
+            leak_findings, input_variant=InputVariant.OCR_TEXT, item_id=item.id
+        )
         if leak_pattern_draft is not None:
             upsert_detection(session, leak_pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
         fingerprint_match = match_fingerprints(
@@ -976,6 +980,7 @@ class AnalysisWorker:
             leak_findings,
             input_variant=InputVariant.OCR_TEXT,
             linked_vip_ids=[link.vip_id for link in links],
+            item_id=item.id,
         )
         if fingerprint_match is not None:
             upsert_detection(
@@ -1162,6 +1167,7 @@ async def run_worker() -> None:
     """Consume ``items.normalized`` and ``media.analyzed`` until stopped."""
 
     configure_logging()
+    validate_encryption_startup()
     log = get_logger("analysis-worker")
     classifier = build_classifier()
     if classifier is None:

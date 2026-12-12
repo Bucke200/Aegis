@@ -261,7 +261,18 @@ class DetectionRead(BaseModel):
     label: str | None
     spans: list[Any]
     details: dict[str, Any]
+    revealable: list[bool] = Field(default_factory=list)
     created_at: datetime
+
+
+class RevealRequest(BaseModel):
+    finding_index: int
+
+
+class RevealResponse(BaseModel):
+    value: str
+    masked: str
+    category: str
 
 
 class IncidentEventRead(BaseModel):

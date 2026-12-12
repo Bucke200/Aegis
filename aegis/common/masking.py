@@ -10,7 +10,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aegis.common.models.reference import VIP
-from aegis.common.patterns import AADHAAR_GROUPED_PATTERN, AADHAAR_PLAIN_PATTERN, EMAIL_PATTERN, PAN_PATTERN
+from aegis.common.patterns import (
+    AADHAAR_GROUPED_PATTERN,
+    AADHAAR_PLAIN_PATTERN,
+    EMAIL_PATTERN,
+    INDIAN_MOBILE_PATTERN,
+    PAN_PATTERN,
+)
 
 MASK = "[masked]"
 REDACTED_VIP = "[other VIP]"
@@ -21,6 +27,21 @@ _AADHAAR_PLAIN = re.compile(AADHAAR_PLAIN_PATTERN)
 _PAN = re.compile(rf"(?<![A-Za-z0-9]){PAN_PATTERN}(?![A-Za-z0-9])", re.IGNORECASE)
 _PHONE_GENERIC = re.compile(r"(?<![\d+])\+?\(?\d[\d\s.\-()/]*\d(?!\d)")
 _DIGIT_RUN = re.compile(r"(?<!\d)\d{6,}(?!\d)")
+_INDIAN_MOBILE = re.compile(rf"(?<![0-9A-Za-z]){INDIAN_MOBILE_PATTERN}(?![0-9A-Za-z])")
+_NON_DIGITS = re.compile(r"\D+")
+
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,255}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,255}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,48}\b"),
+    re.compile(r"-{5}BEGIN [A-Z0-9 ]{0,30}PRIVATE KEY-{5}"),
+    re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"),
+    re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{10,99}\b"),
+    re.compile(r"\bSG\.[A-Za-z0-9_-]{16,32}\.[A-Za-z0-9_-]{16,64}\b"),
+    re.compile(r"\bSK[0-9a-fA-F]{32}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,512}\.[A-Za-z0-9_-]{10,512}\.[A-Za-z0-9_-]{10,512}\b"),
+)
 
 MIN_PHONE_DIGITS = 7
 MAX_CONTIGUOUS_PHONE_DIGITS = 15
@@ -36,12 +57,64 @@ def _mask_phone_match(match: re.Match[str]) -> str:
 
 
 def mask_text(text: str) -> str:
-    """Mask emails, phones, Aadhaar/PAN-format strings, and long digit runs."""
+    """Mask secrets, emails, phones, Aadhaar/PAN-format strings, and long digit runs."""
 
-    masked = _EMAIL.sub(MASK, text)
+    masked = text
+    for pattern in _SECRET_PATTERNS:
+        masked = pattern.sub(MASK, masked)
+    masked = _EMAIL.sub(MASK, masked)
     masked = _AADHAAR_GROUPED.sub(MASK, masked)
     masked = _AADHAAR_PLAIN.sub(MASK, masked)
     masked = _PAN.sub(MASK, masked)
+    masked = _PHONE_GENERIC.sub(_mask_phone_match, masked)
+    return _DIGIT_RUN.sub(MASK, masked)
+
+
+def _preview_chars(value: str) -> str:
+    if len(value) <= 4:
+        return "XX"
+    if len(value) <= 8:
+        return f"{value[:1]}{'X' * max(2, len(value) - 2)}{value[-1:]}"
+    return f"{value[:2]}{'X' * (len(value) - 4)}{value[-2:]}"
+
+
+def _preview_email_match(match: re.Match[str]) -> str:
+    local, separator, domain = match.group(0).partition("@")
+    if separator and domain:
+        return f"{local[:1]}***@{domain}"
+    return MASK
+
+
+def _preview_aadhaar_match(match: re.Match[str]) -> str:
+    return _preview_chars(_NON_DIGITS.sub("", match.group(0)))
+
+
+def _preview_mobile_match(match: re.Match[str]) -> str:
+    return _preview_chars(_NON_DIGITS.sub("", match.group(0))[-10:])
+
+
+def _mask_overlong_phone_match(match: re.Match[str]) -> str:
+    digits = sum(character.isdigit() for character in match.group(0))
+    return MASK if digits > 12 else match.group(0)
+
+
+def mask_text_preview(text: str) -> str:
+    """Preview-grade masking for alert snippets.
+
+    Secrets are fully masked; emails, Aadhaar/PAN-format strings, and Indian
+    mobiles keep a partial preview (for example ``98XXXXXX21``); every other
+    phone-shaped or long digit run is fully masked.
+    """
+
+    masked = text
+    for pattern in _SECRET_PATTERNS:
+        masked = pattern.sub(MASK, masked)
+    masked = _EMAIL.sub(_preview_email_match, masked)
+    masked = _PHONE_GENERIC.sub(_mask_overlong_phone_match, masked)
+    masked = _AADHAAR_GROUPED.sub(_preview_aadhaar_match, masked)
+    masked = _AADHAAR_PLAIN.sub(_preview_aadhaar_match, masked)
+    masked = _PAN.sub(lambda match: _preview_chars(match.group(0)), masked)
+    masked = _INDIAN_MOBILE.sub(_preview_mobile_match, masked)
     masked = _PHONE_GENERIC.sub(_mask_phone_match, masked)
     return _DIGIT_RUN.sub(MASK, masked)
 

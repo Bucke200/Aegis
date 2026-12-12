@@ -47,6 +47,24 @@ def test_masked_snippet_is_none_for_leak() -> None:
     assert masked_snippet(None, None) is None
 
 
+def test_masked_snippet_uses_preview_grade_masking() -> None:
+    secret = "AKIA" + "TESTFAKE12345678"
+    snippet = masked_snippet(
+        ["violent_threat"],
+        f"call 9876543221 mail victim@example.test pan ABCPE1234F key {secret}",
+    )
+
+    assert snippet is not None
+    assert "98XXXXXX21" in snippet
+    assert "9876543221" not in snippet
+    assert "v***@example.test" in snippet
+    assert "victim@example.test" not in snippet
+    assert "ABXXXXXX4F" in snippet
+    assert "ABCPE1234F" not in snippet
+    assert secret not in snippet
+    assert "[masked]" in snippet
+
+
 def _cleanup(
     engine: Engine,
     vip_id: uuid.UUID | None,

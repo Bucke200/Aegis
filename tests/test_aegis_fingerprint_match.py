@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from typing import Any
 
+from aegis.common.encryption import EncryptionKeyService
 from aegis.common.fingerprints import Salt, hash_value, normalize_value
 from aegis.common.models.enums import FingerprintKind, InputVariant
 from aegis.common.models.reference import SensitiveFingerprint
@@ -89,9 +91,15 @@ def test_phone_match_spaced_finding_against_e164_registration() -> None:
     assert result.draft.label == "mobile"
     assert result.draft.input_variant is InputVariant.TEXT
     assert result.draft.spans == [{"start": 5, "end": 16, "category": "fingerprint_match"}]
-    assert result.draft.details["matched"] == [
-        {"vip_id": str(VIP_A), "kind": "phone", "salt_id": "t1", "masked": "+9" + "X" * 9 + "10"}
-    ]
+    matched = result.draft.details["matched"]
+    assert len(matched) == 1
+    assert {key: matched[0][key] for key in ("vip_id", "kind", "salt_id", "masked")} == {
+        "vip_id": str(VIP_A),
+        "kind": "phone",
+        "salt_id": "t1",
+        "masked": "+9" + "X" * 9 + "10",
+    }
+    assert set(matched[0]["enc"]) == {"v", "kid", "n", "c"}
     assert session.execute_calls == 1
 
 
@@ -227,7 +235,8 @@ def test_matched_details_carry_masked_previews_only() -> None:
     ):
         assert raw not in serialized
     for entry in result.draft.details["matched"]:
-        assert set(entry) == {"vip_id", "kind", "salt_id", "masked"}
+        assert set(entry) == {"vip_id", "kind", "salt_id", "masked", "enc"}
+        assert set(entry["enc"]) == {"v", "kid", "n", "c"}
 
 
 def test_label_score_and_spans_cover_matched_findings_only() -> None:
@@ -256,3 +265,30 @@ def test_one_batched_query_for_many_findings() -> None:
     assert session.execute_calls == 1
     assert "sensitive_fingerprints" in str(session.statements[0])
     assert len(result.draft.details["matched"]) == 3
+
+
+def test_matched_entries_encrypt_the_normalized_value() -> None:
+    service = EncryptionKeyService.from_setting(
+        json.dumps({"active": "k1", "keys": {"k1": base64.b64encode(bytes([4]) * 32).decode()}})
+    )
+    text = "call 98765 43210 mail Victim.Name@Example.CO.in now"
+    rows = [
+        _row(VIP_A, FingerprintKind.PHONE, "+919876543210"),
+        _row(VIP_A, FingerprintKind.EMAIL, "victim.name@example.co.in"),
+    ]
+    session = FakeSession(rows)
+    result = match_fingerprints(
+        session,  # type: ignore[arg-type]
+        extract_leak_findings(text),
+        input_variant=InputVariant.TEXT,
+        linked_vip_ids=[VIP_A],
+        salts=[CURRENT],
+        encryption=service,
+    )
+
+    assert result is not None
+    serialized = json.dumps(result.draft.details)
+    for raw in ("98765 43210", "9876543210", "+919876543210", "Victim.Name@Example.CO.in"):
+        assert raw not in serialized
+    decrypted = {service.decrypt(entry["enc"]) for entry in result.draft.details["matched"]}
+    assert decrypted == {"+919876543210", "victim.name@example.co.in"}

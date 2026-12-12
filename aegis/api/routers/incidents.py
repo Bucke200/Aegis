@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
@@ -123,6 +123,20 @@ def get_incident(
         evidence=[schemas.EvidenceArtifactRead.model_validate(row) for row in detail["evidence"]],
         attached_items=[schemas.AttachedItemRead.model_validate(row) for row in detail["attached_items"]],
     )
+
+
+@router.post("/{incident_id}/detections/{detection_id}/reveal", response_model=schemas.RevealResponse)
+def reveal_detection(
+    incident_id: uuid.UUID,
+    detection_id: uuid.UUID,
+    payload: schemas.RevealRequest,
+    response: Response,
+    user: User = Depends(get_current_user),
+    service: IncidentService = Depends(get_incident_service),
+) -> schemas.RevealResponse:
+    result = service.reveal(user, incident_id, detection_id, payload.finding_index)
+    response.headers["Cache-Control"] = "no-store"
+    return schemas.RevealResponse(value=result.value, masked=result.masked, category=result.category)
 
 
 @router.post("/{incident_id}/status", response_model=schemas.IncidentRead)

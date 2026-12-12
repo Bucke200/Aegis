@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aegis.common.masking import mask_text, redact_vip_names, scoped_vip_names
+from aegis.common.masking import mask_text_preview, redact_vip_names, scoped_vip_names
 from aegis.common.models.collected import Item
 from aegis.common.models.incidents import Incident, IncidentVip
 from aegis.common.models.ops import Alert
@@ -40,7 +40,7 @@ def masked_snippet(
 
     if not text or LEAK_THREAT_TYPE in (threat_types or []):
         return None
-    masked = redact_vip_names(mask_text(text), hidden_names, visible_names) or ""
+    masked = redact_vip_names(mask_text_preview(text), hidden_names, visible_names) or ""
     if not masked.strip():
         return None
     return masked[:SNIPPET_LIMIT]

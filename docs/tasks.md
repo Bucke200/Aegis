@@ -313,7 +313,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Normalize and hash detected values with active salts and compare them to VIP fingerprints; a match emits a `leak_fingerprint_match` detection that the scorer's override makes critical; non-matching PII near a VIP mention emits a `leak_pattern` detection scored normally
   - _Requirements: 8.2, 8.3_
 
-- [ ] 15.3 Implement masking and reveal
+- [x] 15.3 Implement masking and reveal
   - Build the application-level encryption key service here (versioned keys, rotation), encrypt detected values with it, return masked values from the API and UI, restrict reveal to permitted roles, audit every reveal, and scrub values from logs and alerts
   - Tests: no raw value appears in any API response, alert payload, or log line; a rotated key can still decrypt older values
   - _Requirements: 8.4, 14.3_

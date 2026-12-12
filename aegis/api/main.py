@@ -26,6 +26,9 @@ from aegis.api.services.incidents import (
     InvalidTransitionError,
     MergeReadOnlyError,
     OutcomeRequiredError,
+    RevealForbiddenError,
+    RevealIntegrityError,
+    RevealNotFoundError,
 )
 from aegis.api.services.reports import ReportIntegrityError, ReportNotReadyError
 from aegis.api.services.users import (
@@ -43,6 +46,7 @@ from aegis.api.websocket import (
     router as websocket_router,
 )
 from aegis.common.config import get_settings
+from aegis.common.encryption import validate_encryption_startup
 from aegis.common.fingerprints import InvalidFingerprintError
 from aegis.common.health import router as health_router
 from aegis.common.images import InvalidImageError
@@ -54,6 +58,7 @@ def create_app() -> FastAPI:
 
     settings = get_settings()
     configure_logging()
+    validate_encryption_startup(settings)
     manager = ConnectionManager()
 
     @asynccontextmanager
@@ -118,6 +123,18 @@ def create_app() -> FastAPI:
     @app.exception_handler(IncidentNotFoundError)
     async def _incident_not_found(request: Request, exc: IncidentNotFoundError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @app.exception_handler(RevealNotFoundError)
+    async def _reveal_not_found(request: Request, exc: RevealNotFoundError) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @app.exception_handler(RevealForbiddenError)
+    async def _reveal_forbidden(request: Request, exc: RevealForbiddenError) -> JSONResponse:
+        return JSONResponse(status_code=403, content={"detail": "insufficient reveal permission"})
+
+    @app.exception_handler(RevealIntegrityError)
+    async def _reveal_integrity(request: Request, exc: RevealIntegrityError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": "encrypted value cannot be decrypted"})
 
     @app.exception_handler(EvidenceNotFoundError)
     async def _evidence_not_found(request: Request, exc: EvidenceNotFoundError) -> JSONResponse:

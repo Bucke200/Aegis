@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 import uuid
 
 import pytest
 
+from aegis.common.encryption import EncryptionKeyService
 from aegis.common.fingerprints import Salt, hash_value, normalize_value
 from aegis.common.models.enums import FingerprintKind, InputVariant
 from aegis.detectors.leak import (
@@ -284,6 +286,24 @@ def test_draft_persists_no_raw_values() -> None:
     for finding in extract_leak_findings(text):
         if len(finding.normalized) > 6:
             assert finding.normalized[2:-2] not in serialized
+    for entry in draft.details["findings"]:
+        assert set(entry["enc"]) == {"v", "kid", "n", "c"}
+        assert entry["masked"]
+
+
+def test_draft_encrypts_normalized_values_only() -> None:
+    service = EncryptionKeyService.from_setting(
+        json.dumps({"active": "k1", "keys": {"k1": base64.b64encode(bytes([3]) * 32).decode()}})
+    )
+    text = f"call 98765 43210 mail Victim@Example.Test secret {_secret('aws_access_key_id')}"
+    draft = leak_draft(text, salts=[Salt("t1", "s3cret")], encryption=service)
+
+    assert draft is not None
+    serialized = json.dumps({"spans": draft.spans, "details": draft.details})
+    for raw in ("98765 43210", "9876543210", "Victim@Example.Test", _secret("aws_access_key_id")):
+        assert raw not in serialized
+    decrypted = {service.decrypt(entry["enc"]) for entry in draft.details["findings"]}
+    assert decrypted == {finding.normalized for finding in extract_leak_findings(text)}
 
 
 def test_draft_aggregation_counts_and_max_confidence() -> None:

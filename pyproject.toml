@@ -41,6 +41,7 @@ dependencies = [
     "reportlab>=4.2,<5",
     "confusable-homoglyphs>=3.3,<4",
     "filetype>=1.2,<2",
+    "cryptography>=44.0.3,<46",
 ]
 
 [project.scripts]
