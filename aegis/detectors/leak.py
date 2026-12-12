@@ -79,9 +79,10 @@ from __future__ import annotations
 import bisect
 import re
 import unicodedata
+import uuid
 from dataclasses import dataclass
 
-from aegis.common.encryption import EncryptionKeyService, encrypt_value
+from aegis.common.encryption import EncryptionKeyService, encrypt_value, entry_aad
 from aegis.common.fingerprints import (
     InvalidFingerprintError,
     Salt,
@@ -396,6 +397,7 @@ def leak_draft(
     input_variant: InputVariant = InputVariant.TEXT,
     salts: list[Salt] | None = None,
     encryption: EncryptionKeyService | None = None,
+    item_id: uuid.UUID | None = None,
 ) -> DetectionDraft | None:
     """Build the single per-item ``leak_pattern`` draft, masked values only.
 
@@ -408,6 +410,7 @@ def leak_draft(
         input_variant=input_variant,
         salts=salts,
         encryption=encryption,
+        item_id=item_id,
     )
 
 
@@ -417,6 +420,7 @@ def leak_draft_from_findings(
     input_variant: InputVariant = InputVariant.TEXT,
     salts: list[Salt] | None = None,
     encryption: EncryptionKeyService | None = None,
+    item_id: uuid.UUID | None = None,
 ) -> DetectionDraft | None:
     if not findings:
         return None
@@ -436,9 +440,9 @@ def leak_draft_from_findings(
             entry = {
                 "type": finding.type,
                 "masked": _masked_preview(finding),
-                "enc": encrypt_value(finding.normalized, encryption),
                 "count": 0,
                 "hashes": hashes,
+                "_normalized": finding.normalized,
             }
             if finding.type == "secret":
                 entry["rule_id"] = finding.rule_id
@@ -446,6 +450,10 @@ def leak_draft_from_findings(
                 entry["holder_type"] = finding.holder_type
             grouped[key] = entry
         entry["count"] = int(str(entry["count"])) + 1
+    for index, entry in enumerate(grouped.values()):
+        normalized = str(entry.pop("_normalized"))
+        aad = entry_aad(item_id, LEAK_DETECTOR, input_variant, index, entry["type"]) if item_id is not None else None
+        entry["enc"] = encrypt_value(normalized, encryption, aad=aad)
     present = {finding.type for finding in findings}
     label = max(_CONFIDENCE_PRIORITY, key=lambda kind: TYPE_CONFIDENCE[kind] if kind in present else -1.0)
     return DetectionDraft(

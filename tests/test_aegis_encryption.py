@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import threading
 
 import pytest
 
@@ -14,6 +15,7 @@ from aegis.common.encryption import (
     EncryptionKeyService,
     decrypt_value,
     encrypt_value,
+    entry_aad,
     get_encryption_service,
     parse_encryption_keys,
     reset_encryption_cache,
@@ -178,6 +180,51 @@ def test_dev_invalid_keys_still_refuse() -> None:
 
     with pytest.raises(ValueError, match="app encryption keys are missing or invalid"):
         validate_encryption_startup(settings)
+
+
+def test_aad_bound_envelope_requires_matching_aad() -> None:
+    service = _service()
+    aad = entry_aad("item-1", "leak_pattern", "text", 0, "mobile")
+    envelope = service.encrypt("9876543210", aad=aad)
+
+    assert envelope["aad"] == 1
+    assert service.decrypt(envelope, aad=aad) == "9876543210"
+    with pytest.raises(EncryptionError):
+        service.decrypt(envelope)
+    with pytest.raises(EncryptionError):
+        service.decrypt(envelope, aad=entry_aad("item-1", "leak_pattern", "text", 1, "mobile"))
+    with pytest.raises(EncryptionError):
+        service.decrypt(envelope, aad=entry_aad("item-2", "leak_pattern", "text", 0, "mobile"))
+
+
+def test_service_repr_hides_key_material() -> None:
+    service = _service()
+
+    rendered = repr(service)
+
+    assert _key(1) not in rendered
+    assert _key(2) not in rendered
+    assert str(bytes([2]) * 32) not in rendered
+
+
+def test_dev_ephemeral_concurrent_first_calls_return_same_service() -> None:
+    reset_encryption_cache()
+    settings = Settings(_env_file=None, environment="development", app_encryption_keys="")
+    barrier = threading.Barrier(8)
+    results: list[EncryptionKeyService] = []
+
+    def call() -> None:
+        barrier.wait()
+        results.append(get_encryption_service(settings))
+
+    threads = [threading.Thread(target=call) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(results) == 8
+    assert all(service is results[0] for service in results)
 
 
 def test_dev_ephemeral_warning_is_logged(capsys) -> None:

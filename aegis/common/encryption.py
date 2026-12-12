@@ -19,8 +19,9 @@ import base64
 import binascii
 import json
 import secrets
+import threading
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -37,6 +38,11 @@ _log = get_logger("aegis.encryption")
 
 class EncryptionError(ValueError):
     """Raised when encryption keys are invalid or a value cannot be decrypted."""
+
+
+def entry_aad(item_id: object, detector: str, variant: object, index: int, kind: object) -> bytes:
+    variant_value = getattr(variant, "value", variant)
+    return f"{item_id}:{detector}:{variant_value}:{index}:{kind}".encode()
 
 
 def parse_encryption_keys(raw: str) -> tuple[str, dict[str, bytes]]:
@@ -77,29 +83,32 @@ class EncryptionKeyService:
     """AES-GCM encryption under the versioned application keys."""
 
     active_kid: str
-    keys: dict[str, bytes]
+    keys: dict[str, bytes] = field(repr=False)
 
     @classmethod
     def from_setting(cls, raw: str) -> EncryptionKeyService:
         active, keys = parse_encryption_keys(raw)
         return cls(active_kid=active, keys=keys)
 
-    def encrypt(self, plaintext: str) -> dict[str, Any]:
+    def encrypt(self, plaintext: str, aad: bytes | None = None) -> dict[str, Any]:
         """Encrypt one value into its ``{"v", "kid", "n", "c"}`` envelope."""
 
         key = self.keys.get(self.active_kid)
         if key is None:
             raise EncryptionError("active app encryption key is not configured")
         nonce = secrets.token_bytes(_NONCE_BYTES)
-        ciphertext = AESGCM(key).encrypt(nonce, plaintext.encode(), None)
-        return {
+        ciphertext = AESGCM(key).encrypt(nonce, plaintext.encode(), aad)
+        envelope: dict[str, Any] = {
             "v": 1,
             "kid": self.active_kid,
             "n": base64.b64encode(nonce).decode(),
             "c": base64.b64encode(ciphertext).decode(),
         }
+        if aad is not None:
+            envelope["aad"] = 1
+        return envelope
 
-    def decrypt(self, envelope: Mapping[str, Any]) -> str:
+    def decrypt(self, envelope: Mapping[str, Any], aad: bytes | None = None) -> str:
         """Decrypt one envelope, raising ``EncryptionError`` on any failure."""
 
         version = envelope.get("v")
@@ -124,7 +133,7 @@ class EncryptionKeyService:
         if len(nonce) != _NONCE_BYTES or not ciphertext:
             raise EncryptionError("encrypted value is malformed")
         try:
-            plaintext = AESGCM(key).decrypt(nonce, ciphertext, None)
+            plaintext = AESGCM(key).decrypt(nonce, ciphertext, aad)
         except InvalidTag as error:
             raise EncryptionError("encrypted value cannot be decrypted") from error
         try:
@@ -135,6 +144,7 @@ class EncryptionKeyService:
 
 _services: dict[str, EncryptionKeyService] = {}
 _ephemeral: EncryptionKeyService | None = None
+_ephemeral_lock = threading.Lock()
 
 
 def get_encryption_service(settings: Settings | None = None) -> EncryptionKeyService:
@@ -147,11 +157,13 @@ def get_encryption_service(settings: Settings | None = None) -> EncryptionKeySer
         if resolved.is_production:
             raise EncryptionError("app encryption keys are required in production")
         if _ephemeral is None:
-            _ephemeral = EncryptionKeyService(
-                active_kid=_EPHEMERAL_KID,
-                keys={_EPHEMERAL_KID: secrets.token_bytes(_KEY_BYTES)},
-            )
-            _log.warning("app_encryption_keys_ephemeral", environment=resolved.environment)
+            with _ephemeral_lock:
+                if _ephemeral is None:
+                    _ephemeral = EncryptionKeyService(
+                        active_kid=_EPHEMERAL_KID,
+                        keys={_EPHEMERAL_KID: secrets.token_bytes(_KEY_BYTES)},
+                    )
+                    _log.warning("app_encryption_keys_ephemeral", environment=resolved.environment)
         return _ephemeral
     cached = _services.get(raw)
     if cached is None:
@@ -168,16 +180,20 @@ def reset_encryption_cache() -> None:
     _ephemeral = None
 
 
-def encrypt_value(plaintext: str, service: EncryptionKeyService | None = None) -> dict[str, Any]:
+def encrypt_value(
+    plaintext: str, service: EncryptionKeyService | None = None, aad: bytes | None = None
+) -> dict[str, Any]:
     """Encrypt one value with the given service or the configured default."""
 
-    return (service if service is not None else get_encryption_service()).encrypt(plaintext)
+    return (service if service is not None else get_encryption_service()).encrypt(plaintext, aad=aad)
 
 
-def decrypt_value(envelope: Mapping[str, Any], service: EncryptionKeyService | None = None) -> str:
+def decrypt_value(
+    envelope: Mapping[str, Any], service: EncryptionKeyService | None = None, aad: bytes | None = None
+) -> str:
     """Decrypt one envelope with the given service or the configured default."""
 
-    return (service if service is not None else get_encryption_service()).decrypt(envelope)
+    return (service if service is not None else get_encryption_service()).decrypt(envelope, aad=aad)
 
 
 def validate_encryption_startup(settings: Settings | None = None, logger: Any = None) -> None:

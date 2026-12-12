@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
-from aegis.common.encryption import EncryptionKeyService, encrypt_value
+from aegis.common.encryption import EncryptionKeyService, encrypt_value, entry_aad
 from aegis.common.fingerprints import (
     InvalidFingerprintError,
     Salt,
@@ -88,6 +88,7 @@ def _build_match(
     input_variant: InputVariant,
     linked_vip_ids: Iterable[uuid.UUID],
     encryption: EncryptionKeyService | None = None,
+    item_id: uuid.UUID | None = None,
 ) -> FingerprintMatch | None:
     by_pair: dict[tuple[FingerprintKind, str], list[_Candidate]] = {}
     for candidate in candidates:
@@ -124,6 +125,7 @@ def _build_match(
     label = max((finding.type for finding in matched_findings), key=lambda kind: TYPE_CONFIDENCE[kind])
 
     matched_entries: dict[tuple[str, str, str, str], dict[str, object]] = {}
+    normalized_by_key: dict[tuple[str, str, str, str], str] = {}
     for candidate, row in matched:
         masked = _masked_preview(candidate.finding)
         key = (str(row.vip_id), candidate.kind.value, row.salt_id, masked)
@@ -133,8 +135,18 @@ def _build_match(
                 "kind": candidate.kind.value,
                 "salt_id": row.salt_id,
                 "masked": masked,
-                "enc": encrypt_value(candidate.finding.normalized, encryption),
             }
+            normalized_by_key[key] = candidate.finding.normalized
+    ordered_entries: list[dict[str, object]] = []
+    for index, key in enumerate(sorted(matched_entries)):
+        entry = matched_entries[key]
+        aad = (
+            entry_aad(item_id, LEAK_FINGERPRINT_DETECTOR, input_variant, index, entry["kind"])
+            if item_id is not None
+            else None
+        )
+        entry["enc"] = encrypt_value(normalized_by_key[key], encryption, aad=aad)
+        ordered_entries.append(entry)
 
     draft = DetectionDraft(
         detector=LEAK_FINGERPRINT_DETECTOR,
@@ -142,7 +154,7 @@ def _build_match(
         score=1.0,
         label=label,
         spans=spans,
-        details={"matched": [matched_entries[key] for key in sorted(matched_entries)]},
+        details={"matched": ordered_entries},
         input_variant=input_variant,
     )
     return FingerprintMatch(draft=draft, vip_id=vip_id)
@@ -156,6 +168,7 @@ def match_fingerprints(
     linked_vip_ids: Iterable[uuid.UUID],
     salts: list[Salt] | None = None,
     encryption: EncryptionKeyService | None = None,
+    item_id: uuid.UUID | None = None,
 ) -> FingerprintMatch | None:
     """Match findings to registered fingerprints in one batched query.
 
@@ -186,4 +199,5 @@ def match_fingerprints(
         input_variant=input_variant,
         linked_vip_ids=linked_vip_ids,
         encryption=encryption,
+        item_id=item_id,
     )
