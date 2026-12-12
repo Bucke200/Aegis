@@ -8,6 +8,9 @@ caller publishes an ``account_profile`` media job after its transaction
 commits; other rows are ``screened_out``. An existing row for the same
 profile hash and VIP config version short-circuits with no work, which
 keeps the analysis hot path to one indexed lookup per linked VIP.
+Followers/following are excluded from ``profile_hash``, so the metadata
+component refreshes only on re-prescreen (a profile identity change) —
+accepted staleness.
 """
 
 from __future__ import annotations
@@ -77,7 +80,9 @@ def load_vip_context(session: Session, vip: VIP) -> VipPrescreenContext:
         vip_id=vip.id,
         vip_name=vip.name,
         aliases=aliases,
-        official_handles=tuple(official.handle for official in officials if official.handle),
+        official_handles=tuple(
+            official.handle for official in officials if official.handle and official.verified_at is not None
+        ),
         official_keys=frozenset(
             (official.source, official.platform_account_id)
             for official in officials
@@ -102,6 +107,26 @@ def alias_token_match(handle: str | None, display_name: str | None, aliases: Ite
         if token and (token in normalized_handle or token in normalized_display):
             return True
     return False
+
+
+def alias_token_candidate_vip_ids(session: Session, *, handle: str | None, display_name: str | None) -> list[uuid.UUID]:
+    """Active VIPs whose alias token matches a handle/display name.
+
+    Shares the pre-screen token rule (``alias_token_match``) so manual
+    profile submissions without a submitted VIP discover exactly the
+    VIPs the discovered-account path would candidate.
+    """
+
+    rows = session.execute(
+        select(VIP.id, VipAlias.alias)
+        .join(VipAlias, VipAlias.vip_id == VIP.id)
+        .where(VIP.monitoring_active.is_(True))
+        .order_by(VIP.id, VipAlias.alias)
+    ).all()
+    aliases_by_vip: dict[uuid.UUID, list[str]] = {}
+    for vip_id, alias in rows:
+        aliases_by_vip.setdefault(vip_id, []).append(alias)
+    return [vip_id for vip_id, aliases in aliases_by_vip.items() if alias_token_match(handle, display_name, aliases)]
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -169,11 +194,8 @@ def metadata_signals(
 ) -> dict[str, bool]:
     resolved_created = _as_utc(created_at_platform)
     resolved_now = _as_utc(now)
-    young = (
-        resolved_created is not None
-        and resolved_now is not None
-        and max((resolved_now - resolved_created).days, 0) < YOUNG_ACCOUNT_DAYS
-    )
+    age_days = (resolved_now - resolved_created).days if resolved_created is not None and resolved_now else None
+    young = age_days is not None and 0 <= age_days < YOUNG_ACCOUNT_DAYS
     follow_ratio = (
         following is not None
         and followers is not None
@@ -240,7 +262,7 @@ def prescreen_components(
 
 
 _SCREEN_CACHE_MAX_SIZE = 10000
-_SCREEN_CACHE: OrderedDict[tuple[uuid.UUID, uuid.UUID], tuple[str | None, int, float]] = OrderedDict()
+_SCREEN_CACHE: OrderedDict[tuple[uuid.UUID, uuid.UUID], tuple[str | None, int, float, bool]] = OrderedDict()
 _SCREEN_CACHE_LOCK = threading.Lock()
 
 
@@ -252,6 +274,7 @@ class PrescreenCacheEntry:
     vip_id: uuid.UUID
     profile_hash: str | None
     config_version: int
+    pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -281,18 +304,33 @@ def store_prescreen_cache_entries(entries: Iterable[PrescreenCacheEntry]) -> Non
     expires_at = time.monotonic() + ttl
     with _SCREEN_CACHE_LOCK:
         for entry in entries:
-            _SCREEN_CACHE[(entry.account_id, entry.vip_id)] = (entry.profile_hash, entry.config_version, expires_at)
+            _SCREEN_CACHE[(entry.account_id, entry.vip_id)] = (
+                entry.profile_hash,
+                entry.config_version,
+                expires_at,
+                entry.pending,
+            )
             while len(_SCREEN_CACHE) > _SCREEN_CACHE_MAX_SIZE:
                 _SCREEN_CACHE.popitem(last=False)
 
 
-def _screen_cache_hit(account_id: uuid.UUID, vip_id: uuid.UUID, profile_hash: str | None, config_version: int) -> bool:
+def _screen_cache_lookup(
+    account_id: uuid.UUID, vip_id: uuid.UUID, profile_hash: str | None, config_version: int
+) -> tuple[bool, bool]:
+    """Return ``(hit, pending)`` for a cache entry; pending is only meaningful on a hit."""
+
     with _SCREEN_CACHE_LOCK:
         entry = _SCREEN_CACHE.get((account_id, vip_id))
         if entry is None:
-            return False
-        cached_hash, cached_version, expires_at = entry
-        return cached_hash == profile_hash and cached_version == config_version and time.monotonic() < expires_at
+            return False, False
+        cached_hash, cached_version, expires_at, cached_pending = entry
+        hit = cached_hash == profile_hash and cached_version == config_version and time.monotonic() < expires_at
+        return hit, cached_pending and hit
+
+
+def _screen_cache_hit(account_id: uuid.UUID, vip_id: uuid.UUID, profile_hash: str | None, config_version: int) -> bool:
+    hit, _pending = _screen_cache_lookup(account_id, vip_id, profile_hash, config_version)
+    return hit
 
 
 def account_profile_job(account: Account) -> MediaJob:
@@ -321,8 +359,12 @@ def run_prescreen(
     the caller stores via ``store_prescreen_cache_entries`` only after
     that commit. VIPs with monitoring paused and rows already computed
     for the current profile hash and VIP config version are skipped
-    with no work; a cache hit is checked before any
-    ``account_vip_scores`` query so it costs zero such statements.
+    with no work, except that a short-circuited row still
+    ``pending_embeddings`` re-enqueues the account job (its earlier
+    publish may have failed after commit; the worker re-embeds
+    idempotently). A cache hit is checked before any
+    ``account_vip_scores`` query so it costs zero such statements, and
+    the cached entry carries the pending flag for that re-enqueue.
     """
 
     resolved_threshold = get_settings().impersonation_prescreen_threshold if threshold is None else threshold
@@ -333,12 +375,17 @@ def run_prescreen(
     if not vip_id_list:
         return PrescreenOutcome(jobs=jobs, cache_entries=())
     candidates: list[VIP] = []
+    job_needed = False
     for vip_id in vip_id_list:
         if vip_states is not None and vip_id in vip_states:
             state_config_version, state_monitoring = vip_states[vip_id]
             if not state_monitoring:
                 continue
-            if _screen_cache_hit(account.id, vip_id, account.profile_hash, state_config_version):
+            cache_hit, cache_pending = _screen_cache_lookup(
+                account.id, vip_id, account.profile_hash, state_config_version
+            )
+            if cache_hit:
+                job_needed = job_needed or cache_pending
                 continue
             vip = session.get(VIP, vip_id)
             if vip is None:
@@ -348,16 +395,21 @@ def run_prescreen(
         vip = session.get(VIP, vip_id)
         if vip is None or not vip.monitoring_active:
             continue
-        if _screen_cache_hit(account.id, vip.id, account.profile_hash, vip.config_version):
+        cache_hit, cache_pending = _screen_cache_lookup(account.id, vip.id, account.profile_hash, vip.config_version)
+        if cache_hit:
+            job_needed = job_needed or cache_pending
             continue
         candidates.append(vip)
     if not candidates:
+        if job_needed:
+            jobs.append(account_profile_job(account))
         return PrescreenOutcome(jobs=jobs, cache_entries=())
     existing_rows = session.execute(
         select(
             VIP.id,
             AccountVipScore.profile_hash,
             AccountVipScore.vip_config_version,
+            AccountVipScore.state,
         )
         .select_from(VIP)
         .outerjoin(
@@ -366,23 +418,28 @@ def run_prescreen(
         )
         .where(VIP.id.in_([vip.id for vip in candidates]))
     ).all()
-    row_by_vip = {row_id: (row_hash, row_version) for row_id, row_hash, row_version in existing_rows}
-    job_needed = False
+    row_by_vip = {
+        row_id: (row_hash, row_version, row_state) for row_id, row_hash, row_version, row_state in existing_rows
+    }
     for vip in candidates:
-        row_profile_hash, row_config_version = row_by_vip.get(vip.id, (None, None))
+        row_profile_hash, row_config_version, row_state = row_by_vip.get(vip.id, (None, None, None))
         if (
             row_config_version is not None
             and row_profile_hash == account.profile_hash
             and row_config_version == vip.config_version
         ):
+            pending_hit = row_state is ScoreState.PENDING_EMBEDDINGS
             cache_entries.append(
                 PrescreenCacheEntry(
                     account_id=account.id,
                     vip_id=vip.id,
                     profile_hash=account.profile_hash,
                     config_version=vip.config_version,
+                    pending=pending_hit,
                 )
             )
+            if pending_hit:
+                job_needed = True
             continue
         existing = session.get(AccountVipScore, (account.id, vip.id))
         context = load_vip_context(session, vip)
@@ -433,6 +490,7 @@ def run_prescreen(
                 vip_id=vip.id,
                 profile_hash=account.profile_hash,
                 config_version=vip.config_version,
+                pending=pending,
             )
         )
         if pending:

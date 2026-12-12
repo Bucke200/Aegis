@@ -130,12 +130,14 @@ def test_profile_hash_composition() -> None:
     )
 
 
-def test_prescreen_naive_and_future_created_at() -> None:
+def test_prescreen_naive_created_at_and_future_date_ignored() -> None:
     context = _context()
     naive = _components(context, created_at_platform=datetime(2026, 12, 11, 12, 0, 0))
     assert naive.metadata_signals["young_account"] is True
     future = _components(context, created_at_platform=NOW + timedelta(days=30))
-    assert future.metadata_signals["young_account"] is True
+    assert future.metadata_signals["young_account"] is False
+    assert future.prescreen_score >= 0.0
+    assert future.handle_similarity == 1.0
 
 
 def test_prescreen_components_1000_profiles_fast() -> None:
@@ -262,6 +264,48 @@ def test_unverified_official_does_not_suppress_prescreen(db_session: Session) ->
         assert row.prescreen_score is not None
         assert row.state is ScoreState.PENDING_EMBEDDINGS
         assert len(jobs) == 1
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_unverified_official_handle_excluded_from_reference_set(db_session: Session) -> None:
+    from aegis.detectors.impersonation.prescreen import load_vip_context
+
+    db = _Db(db_session)
+    try:
+        vip = db.vip()
+        db.alias(vip)
+        db.official(vip, handle="asha_example", verified=True)
+        db.official(vip, handle="unverified_only_handle", verified=False)
+        db_session.flush()
+        context = load_vip_context(db_session, vip)
+        assert context.official_handles == ("asha_example",)
+        result = _components(context, handle="unverified_only_handle", display_name="Unrelated Person")
+        assert result.handle_similarity < 1.0
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_prescreen_db_hit_pending_reenqueues_job(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        vip = db.vip()
+        db.alias(vip)
+        db.official(vip)
+        account = db.account()
+        db_session.flush()
+        first_jobs = run_prescreen(db_session, account, [vip.id], now=NOW).jobs
+        assert len(first_jobs) == 1
+        second_jobs = run_prescreen(db_session, account, [vip.id], now=NOW).jobs
+        assert len(second_jobs) == 1
+        assert second_jobs[0].account_id == account.id
+        rows = list(
+            db_session.execute(select(AccountVipScore).where(AccountVipScore.account_id == account.id)).scalars()
+        )
+        assert len(rows) == 1
+        assert rows[0].state is ScoreState.PENDING_EMBEDDINGS
     finally:
         db.cleanup()
 
@@ -869,6 +913,118 @@ def test_cache_hit_prepare_issues_no_account_vip_scores_statements(pg_engine) ->
             event.remove(pg_engine, "before_cursor_execute", count_score_statements)
         assert second is not None
         assert statements == []
+    finally:
+        clear_prescreen_cache()
+        with Session(pg_engine) as session:
+            session.rollback()
+            if item_id is not None:
+                session.execute(delete(Item).where(Item.id == item_id))
+            if account_id is not None:
+                session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_id))
+                session.execute(delete(Account).where(Account.id == account_id))
+            if vip_id is not None:
+                session.execute(delete(VIP).where(VIP.id == vip_id))
+            session.commit()
+
+
+@DB_REQUIRED
+def test_prepare_publish_failure_reenqueues_pending_job_on_retry(pg_engine) -> None:
+    import asyncio
+
+    from aegis.common.models.collected import ItemVip
+    from aegis.common.models.enums import ItemType, MatchSource
+    from aegis.detectors.impersonation.prescreen import clear_prescreen_cache
+    from aegis.pipeline.analysis import AnalysisWorker, VipConfigCache
+
+    clear_prescreen_cache()
+    suffix = uuid.uuid4().hex[:8]
+    vip_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    item_id: uuid.UUID | None = None
+    calls = 0
+    published: list = []
+
+    async def flaky_publish(job) -> None:  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("broker down")
+        published.append(job)
+
+    try:
+        with Session(pg_engine) as session:
+            vip = VIP(name="Asha Example")
+            session.add(vip)
+            session.flush()
+            vip_id = vip.id
+            session.add(VipAlias(vip_id=vip.id, alias="Asha Example", kind=AliasKind.NAME))
+            session.add(
+                OfficialAccount(
+                    vip_id=vip.id,
+                    source=Source.X,
+                    platform_account_id=f"official-{suffix}",
+                    handle="asha_example",
+                    verified_at=NOW,
+                )
+            )
+            account = Account(
+                source=Source.X,
+                platform_account_id=f"acct-{suffix}",
+                handle="asha_example",
+                display_name="Asha Example",
+                bio="hello",
+                followers=10,
+                following=500,
+                verified=False,
+                self_labels=[],
+                discovered_via=DiscoveredVia.AUTHORED_ITEM,
+                profile_hash=f"hash-{suffix}",
+                avatar_url="https://cdn.example.invalid/avatar.png",
+            )
+            session.add(account)
+            session.flush()
+            account_id = account.id
+            item = Item(
+                source=Source.X,
+                platform_item_id=f"retry-{suffix}",
+                dedup_key=uuid.uuid4().hex,
+                item_type=ItemType.POST,
+                account_id=account.id,
+                url="https://example.invalid/retry",
+                text="Asha Example spoke today",
+                collected_at=NOW,
+                raw={},
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            session.add(ItemVip(item_id=item.id, vip_id=vip.id, match_confidence=1.0, match_source=MatchSource.ALIAS))
+            session.commit()
+
+        worker = AnalysisWorker(vip_config_cache=VipConfigCache(ttl_seconds=3600.0), publish_media_job=flaky_publish)
+        first = worker._prepare({"item_id": str(item_id)})
+        assert first is not None
+        assert len(first.account_profile_jobs) == 1
+        with pytest.raises(RuntimeError, match="broker down"):
+            asyncio.run(worker._publish_account_profile_jobs(first.account_profile_jobs))
+
+        second = worker._prepare({"item_id": str(item_id)})
+        assert second is not None
+        assert len(second.account_profile_jobs) == 1
+        asyncio.run(worker._publish_account_profile_jobs(second.account_profile_jobs))
+        assert calls == 2
+        assert len(published) == 1
+        assert published[0].account_id == account_id
+        with Session(pg_engine) as session:
+            rows = list(
+                session.execute(
+                    select(AccountVipScore).where(
+                        AccountVipScore.account_id == account_id, AccountVipScore.vip_id == vip_id
+                    )
+                ).scalars()
+            )
+            assert len(rows) == 1
+            assert rows[0].state is ScoreState.PENDING_EMBEDDINGS
     finally:
         clear_prescreen_cache()
         with Session(pg_engine) as session:
