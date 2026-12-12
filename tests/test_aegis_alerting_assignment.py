@@ -230,7 +230,7 @@ async def test_assignment_notice_only_to_assignee_masked_to_assignee_scope(pg_en
             dumped = json.dumps(rendered)
             assert vip_b_name not in dumped
             assert "9876543210" not in dumped
-            assert "[masked]" in dumped
+            assert "98XXXXXX10" in dumped
             assert "[other VIP]" in dumped
             rule_alerts = int(
                 session.execute(
