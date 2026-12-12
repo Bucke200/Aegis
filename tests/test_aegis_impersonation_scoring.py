@@ -423,6 +423,82 @@ def test_recompute_row_readiness_matrix(db_session: Session) -> None:
 
 
 @DB_REQUIRED
+def test_recompute_row_stored_not_ready_stays_partial_not_pending(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        _vip, _official, account, row = db.setup()
+        account.avatar_embedding = None
+        account.avatar_phash = None
+        account.bio_embedding = None
+        assert account.avatar_url
+        assert account.bio
+        row.components = {
+            "handle": 1.0,
+            "display_name": 1.0,
+            "metadata": 1.0,
+            "avatar": 0.0,
+            "bio": 0.0,
+            "avatar_ready": False,
+            "bio_ready": False,
+        }
+        row.state = ScoreState.PARTIAL
+        db_session.flush()
+        job = recompute_row(db_session, row, now=NOW)
+        assert job is None
+        stored = db_session.get(AccountVipScore, (account.id, row.vip_id))
+        assert stored is not None
+        assert stored.state is ScoreState.PARTIAL
+        assert stored.components["avatar"] == 0.0
+        assert stored.components["bio"] == 0.0
+        assert stored.components["avatar_ready"] is False
+        assert stored.components["bio_ready"] is False
+
+        _vip2, _official2, account2, row2 = db.setup()
+        account2.avatar_embedding = None
+        account2.avatar_phash = None
+        account2.bio_embedding = None
+        assert "avatar_ready" not in (row2.components or {})
+        assert "bio_ready" not in (row2.components or {})
+        db_session.flush()
+        legacy_job = recompute_row(db_session, row2, now=NOW)
+        assert legacy_job is not None
+        assert legacy_job.account_id == account2.id
+        stored2 = db_session.get(AccountVipScore, (account2.id, row2.vip_id))
+        assert stored2 is not None
+        assert stored2.state is ScoreState.PENDING_EMBEDDINGS
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_finalize_row_official_clears_both_scores(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        vip, _official, account, row = db.setup()
+        row.score = 0.99
+        verified = OfficialAccount(
+            vip_id=vip.id,
+            source=account.source,
+            platform_account_id=account.platform_account_id,
+            handle=account.handle,
+            verified_at=NOW,
+        )
+        db_session.add(verified)
+        db_session.flush()
+        assert row.prescreen_score == 0.65
+        detection = finalize_row(db_session, row, now=NOW)
+        assert detection is None
+        db_session.refresh(row)
+        assert row.state is ScoreState.SCREENED_OUT
+        assert row.prescreen_score is None
+        assert row.score is None
+        assert row.components == {"official_exclusion": True}
+        assert _detections(db_session, account.id) == []
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
 def test_account_embedded_consumer_finalizes_committed_rows(pg_engine) -> None:
     with Session(pg_engine) as session:
         db = _Db(session)

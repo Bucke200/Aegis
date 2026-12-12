@@ -244,7 +244,13 @@ def finalize_row(
                 AccountVipScore.vip_id == row.vip_id,
                 AccountVipScore.state.in_([ScoreState.PENDING_EMBEDDINGS, ScoreState.PARTIAL]),
             )
-            .values(state=ScoreState.SCREENED_OUT, components={"official_exclusion": True}, pending_since=None)
+            .values(
+                state=ScoreState.SCREENED_OUT,
+                prescreen_score=None,
+                score=None,
+                components={"official_exclusion": True},
+                pending_since=None,
+            )
         )
         session.flush()
         return None
@@ -372,10 +378,12 @@ def reevaluate_threshold(session: Session, row: AccountVipScore) -> Detection | 
 def recompute_row(session: Session, row: AccountVipScore, *, now: datetime | None = None) -> MediaJob | None:
     """Recompute one row live from stored embeddings; enqueue when missing.
 
-    Returns an ``account_profile`` job when the suspect has no embeddings
-    yet and has an avatar URL or bio to embed. Readiness is per
-    component: the ``avatar_ready``/``bio_ready`` bools stored by
-    ``finalize_row`` govern when present; legacy rows without the flags
+    Returns an ``account_profile`` job only for never-finalized rows
+    (no readiness flags stored) that have no embeddings yet and have an
+    avatar URL or bio to embed. Readiness is per component: the
+    ``avatar_ready``/``bio_ready`` bools stored by ``finalize_row``
+    govern when present — even both False keeps the row ``partial``
+    (never flipped back to pending); legacy rows without the flags
     fall back to stored embeddings (avatar ready when an embedding or
     pHash is present, bio ready when an embedding is present), so a
     legacy bio-only row and a legacy row with both embeddings absent
@@ -423,12 +431,12 @@ def recompute_row(session: Session, row: AccountVipScore, *, now: datetime | Non
     else:
         bio_ready = account.bio_embedding is not None
     both_embeddings_missing = account.avatar_embedding is None and account.bio_embedding is None
-    stored_ready = bool(stored_components.get("avatar_ready")) and bool(stored_components.get("bio_ready"))
-    if both_embeddings_missing and (account.avatar_url or account.bio) and not stored_ready:
+    flags_present = "avatar_ready" in stored_components or "bio_ready" in stored_components
+    if both_embeddings_missing and (account.avatar_url or account.bio) and not flags_present:
         row.state = ScoreState.PENDING_EMBEDDINGS
         row.prescreen_score = result.prescreen_score
         row.score = None
-        row.components = {**dict(result.components), "avatar_ready": avatar_ready, "bio_ready": bio_ready}
+        row.components = dict(result.components)
         row.profile_hash = account.profile_hash
         row.vip_config_version = vip.config_version
         if row.pending_since is None:
