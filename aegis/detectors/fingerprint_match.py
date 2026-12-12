@@ -7,7 +7,8 @@ address findings are matched; aadhaar, PAN, and secret findings map to the
 OTHER kind and never match, and OTHER registrations stay out of matching.
 Candidate values are hashed under every active salt and looked up in one
 batched tuple-IN query; plaintext never reaches the database, the details,
-or logs -- matched entries carry masked previews only.
+or logs -- matched entries carry masked previews and AES-GCM envelopes of
+the normalized values only.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
+from aegis.common.encryption import EncryptionKeyService, encrypt_value
 from aegis.common.fingerprints import (
     InvalidFingerprintError,
     Salt,
@@ -85,6 +87,7 @@ def _build_match(
     *,
     input_variant: InputVariant,
     linked_vip_ids: Iterable[uuid.UUID],
+    encryption: EncryptionKeyService | None = None,
 ) -> FingerprintMatch | None:
     by_pair: dict[tuple[FingerprintKind, str], list[_Candidate]] = {}
     for candidate in candidates:
@@ -130,6 +133,7 @@ def _build_match(
                 "kind": candidate.kind.value,
                 "salt_id": row.salt_id,
                 "masked": masked,
+                "enc": encrypt_value(candidate.finding.normalized, encryption),
             }
 
     draft = DetectionDraft(
@@ -151,6 +155,7 @@ def match_fingerprints(
     input_variant: InputVariant,
     linked_vip_ids: Iterable[uuid.UUID],
     salts: list[Salt] | None = None,
+    encryption: EncryptionKeyService | None = None,
 ) -> FingerprintMatch | None:
     """Match findings to registered fingerprints in one batched query.
 
@@ -180,4 +185,5 @@ def match_fingerprints(
         rows,
         input_variant=input_variant,
         linked_vip_ids=linked_vip_ids,
+        encryption=encryption,
     )

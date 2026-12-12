@@ -16,8 +16,9 @@ Aadhaar candidates must pass the Verhoeff checksum or they produce no
 finding (a deliberate false-negative tradeoff against benign numerics); PAN
 holder type is recorded but not gated. ``extract_leak_findings`` returns raw
 and normalized values for in-memory use only -- WP-30 fingerprint matching
-reuses them -- while ``leak_draft`` persists masked previews and salted
-hashes only, never raw values. Secret findings' HMACs use the OTHER
+reuses them -- while ``leak_draft`` persists masked previews, salted
+hashes, and AES-GCM envelopes of the normalized values only, never raw
+values. Secret findings' HMACs use the OTHER
 fingerprint-kind normalization (NFKC, stripped, lowercased) and are
 informational only: WP-30 fingerprint matching applies to the
 phone/email/address kinds (registered VIP fingerprints), secrets are not
@@ -80,6 +81,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from aegis.common.encryption import EncryptionKeyService, encrypt_value
 from aegis.common.fingerprints import (
     InvalidFingerprintError,
     Salt,
@@ -393,6 +395,7 @@ def leak_draft(
     *,
     input_variant: InputVariant = InputVariant.TEXT,
     salts: list[Salt] | None = None,
+    encryption: EncryptionKeyService | None = None,
 ) -> DetectionDraft | None:
     """Build the single per-item ``leak_pattern`` draft, masked values only.
 
@@ -404,6 +407,7 @@ def leak_draft(
         extract_leak_findings(text),
         input_variant=input_variant,
         salts=salts,
+        encryption=encryption,
     )
 
 
@@ -412,6 +416,7 @@ def leak_draft_from_findings(
     *,
     input_variant: InputVariant = InputVariant.TEXT,
     salts: list[Salt] | None = None,
+    encryption: EncryptionKeyService | None = None,
 ) -> DetectionDraft | None:
     if not findings:
         return None
@@ -431,6 +436,7 @@ def leak_draft_from_findings(
             entry = {
                 "type": finding.type,
                 "masked": _masked_preview(finding),
+                "enc": encrypt_value(finding.normalized, encryption),
                 "count": 0,
                 "hashes": hashes,
             }
