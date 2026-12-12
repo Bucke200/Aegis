@@ -21,6 +21,7 @@ from aegis.pipeline.impersonation import (
     finalize_account,
     finalize_row,
     phash_similarity,
+    recompute_row,
     reevaluate_threshold,
     reevaluate_vip_threshold,
     refresh_vip_components,
@@ -202,16 +203,16 @@ def test_finalize_account_avatar_failure_partial_then_upgrade(db_session: Sessio
         account.avatar_phash = None
         db_session.flush()
         emitted = finalize_account(db_session, account.id, avatar_ready=False, bio_ready=True)
-        assert emitted == 1
+        assert emitted == 0
         stored = db_session.get(AccountVipScore, (account.id, vip.id))
         assert stored is not None
         assert stored.state is ScoreState.PARTIAL
-        assert stored.score == pytest.approx(0.75)
+        assert stored.score == pytest.approx(0.65)
         assert stored.components["avatar"] == 0.0
-        assert stored.components["bio"] == 1.0
-        detections = _detections(db_session, account.id)
-        assert len(detections) == 1
-        assert detections[0].details["state"] == "partial"
+        assert stored.components["bio"] == 0.0
+        assert stored.components["avatar_ready"] is False
+        assert stored.components["bio_ready"] is True
+        assert _detections(db_session, account.id) == []
 
         account.avatar_embedding = AVATAR
         account.avatar_phash = "f" * 16
@@ -221,10 +222,38 @@ def test_finalize_account_avatar_failure_partial_then_upgrade(db_session: Sessio
         db_session.refresh(stored)
         assert stored.state is ScoreState.SCORED
         assert stored.score == pytest.approx(1.0)
+        assert stored.components["avatar"] == 1.0
+        assert stored.components["bio"] == 1.0
+        assert stored.components["avatar_ready"] is True
+        assert stored.components["bio_ready"] is True
         detections = _detections(db_session, account.id)
         assert len(detections) == 1
         assert detections[0].score == pytest.approx(1.0)
         assert detections[0].details["state"] == "scored"
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_finalize_account_avatar_failure_partial_with_lowered_threshold(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+        vip, _official, account, _row = db.setup(threshold=0.60)
+        account.avatar_embedding = None
+        account.avatar_phash = None
+        db_session.flush()
+        emitted = finalize_account(db_session, account.id, avatar_ready=False, bio_ready=True)
+        assert emitted == 1
+        stored = db_session.get(AccountVipScore, (account.id, vip.id))
+        assert stored is not None
+        assert stored.state is ScoreState.PARTIAL
+        assert stored.score == pytest.approx(0.65)
+        assert stored.components["avatar"] == 0.0
+        assert stored.components["bio"] == 0.0
+        detections = _detections(db_session, account.id)
+        assert len(detections) == 1
+        assert detections[0].score == pytest.approx(0.65)
+        assert detections[0].details["state"] == "partial"
     finally:
         db.cleanup()
 
@@ -316,6 +345,79 @@ def test_refresh_vip_components_recomputes_from_stored_embeddings(db_session: Se
         db_session.refresh(stored)
         assert stored.score == pytest.approx(0.85)
         assert len(_detections(db_session, account.id)) == 1
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
+def test_recompute_row_readiness_matrix(db_session: Session) -> None:
+    db = _Db(db_session)
+    try:
+
+        def case(components: dict[str, object], **account_changes: object):
+            _vip, _official, account, row = db.setup()
+            for field, value in account_changes.items():
+                setattr(account, field, value)
+            row.components = dict(components)
+            row.state = ScoreState.SCORED
+            db_session.flush()
+            job = recompute_row(db_session, row, now=NOW)
+            stored = db_session.get(AccountVipScore, (account.id, row.vip_id))
+            assert stored is not None
+            return job, stored
+
+        base = {"handle": 1.0, "display_name": 1.0, "metadata": 1.0, "avatar": 1.0, "bio": 1.0}
+
+        job, stored = case({**base, "avatar_ready": False, "bio_ready": True}, avatar_embedding=None, avatar_phash=None)
+        assert job is None
+        assert stored.state is ScoreState.PARTIAL
+        assert stored.components["avatar"] == 0.0
+        assert stored.components["bio"] == 0.0
+
+        job, stored = case({**base, "avatar_ready": False, "bio_ready": True})
+        assert job is None
+        assert stored.state is ScoreState.PARTIAL
+        assert stored.components["avatar"] == 0.0
+        assert stored.components["bio"] == 0.0
+
+        job, stored = case(
+            {**base, "avatar_ready": True, "bio_ready": True},
+            avatar_embedding=None,
+            avatar_phash=None,
+            avatar_url=None,
+            bio_embedding=None,
+            bio=None,
+        )
+        assert job is None
+        assert stored.state is ScoreState.SCORED
+        assert stored.components["avatar"] == 0.0
+        assert stored.components["bio"] == 0.0
+        assert stored.components["avatar_ready"] is True
+        assert stored.components["bio_ready"] is True
+
+        job, stored = case(dict(base), avatar_embedding=None, avatar_phash=None, avatar_url=None)
+        assert job is None
+        assert stored.state is ScoreState.PARTIAL
+        assert stored.components["avatar"] == 0.0
+        assert stored.components["bio"] == 0.0
+        assert stored.components["avatar_ready"] is False
+        assert stored.components["bio_ready"] is True
+
+        job, stored = case(
+            dict(base), avatar_embedding=None, avatar_phash=None, avatar_url=None, bio_embedding=None, bio=None
+        )
+        assert job is None
+        assert stored.state is ScoreState.PARTIAL
+        assert stored.components["avatar"] == 0.0
+        assert stored.components["bio"] == 0.0
+        assert stored.components["avatar_ready"] is False
+        assert stored.components["bio_ready"] is False
+
+        job, stored = case(dict(base))
+        assert job is None
+        assert stored.state is ScoreState.SCORED
+        assert stored.components["avatar"] == 1.0
+        assert stored.components["bio"] == 1.0
     finally:
         db.cleanup()
 

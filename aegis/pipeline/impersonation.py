@@ -221,10 +221,13 @@ def finalize_row(
     """Finalize one pending or partial row; the conditional UPDATE claims it exactly once.
 
     ``partial=True`` is the timeout path and zeroes both embedding
-    components. The embedded-event path passes per-component readiness
-    instead: a component whose fetch/embed failed scores 0 while a ready
-    component is computed from stored embeddings, and any unreadiness
-    leaves the row ``partial`` so a later ready event upgrades it.
+    components. The embedded-event path passes per-component readiness:
+    any unreadiness (or the timeout path) zeroes BOTH embedding
+    components, so a partial score is the pre-screen score alone, and
+    flags the row ``partial`` so a later ready event upgrades it. The
+    effective readiness bools are persisted in ``components`` for
+    ``recompute_row``; legitimately absent components arrive ready and
+    score normally through the computed zero components.
     """
 
     account = session.get(Account, row.account_id)
@@ -246,8 +249,10 @@ def finalize_row(
         return None
     stored = dict(row.components or {})
     is_partial = partial or not avatar_ready or not bio_ready
-    avatar = 0.0 if partial or not avatar_ready else avatar_component(session, account, vip.id)
-    bio = 0.0 if partial or not bio_ready else bio_component(session, account, vip.id)
+    effective_avatar_ready = avatar_ready and not partial
+    effective_bio_ready = bio_ready and not partial
+    avatar = 0.0 if is_partial else avatar_component(session, account, vip.id)
+    bio = 0.0 if is_partial else bio_component(session, account, vip.id)
     components: dict[str, Any] = {
         "handle": float(stored.get("handle", 0.0) or 0.0),
         "display_name": float(stored.get("display_name", 0.0) or 0.0),
@@ -256,6 +261,8 @@ def finalize_row(
         "bio": bio,
         "alias_token": bool(stored.get("alias_token", False)),
         "metadata_signals": stored.get("metadata_signals", {}),
+        "avatar_ready": effective_avatar_ready,
+        "bio_ready": effective_bio_ready,
     }
     discount = _parody_discount(account)
     score = _combined_score(components, discount)
@@ -302,10 +309,11 @@ def finalize_account(
     """Finalize every pending or partial row for an account; returns detections emitted.
 
     The embedded event's readiness flags drive partial state: any
-    unreadiness leaves rows ``partial`` (failed components score 0), and
-    a later ready event claims the partial rows and upgrades them.
-    Legitimately absent components arrive ready from the media worker,
-    so they score normally rather than partial.
+    unreadiness leaves rows ``partial`` with BOTH embedding components
+    at zero (the pre-screen score alone), and a later ready event
+    claims the partial rows and upgrades them. Legitimately absent
+    components arrive ready from the media worker, so they score
+    normally rather than partial.
     """
 
     rows = list(
@@ -347,7 +355,16 @@ def recompute_row(session: Session, row: AccountVipScore, *, now: datetime | Non
     """Recompute one row live from stored embeddings; enqueue when missing.
 
     Returns an ``account_profile`` job when the suspect has no embeddings
-    yet and has an avatar URL or bio to embed.
+    yet and has an avatar URL or bio to embed. Readiness is per
+    component: the ``avatar_ready``/``bio_ready`` bools stored by
+    ``finalize_row`` govern when present; legacy rows without the flags
+    fall back to stored embeddings (avatar ready when an embedding or
+    pHash is present, bio ready when an embedding is present), so a
+    legacy bio-only row and a legacy row with both embeddings absent
+    are both ``partial`` (unknown readiness is safe). Any unreadiness
+    zeroes BOTH embedding components and leaves the row ``partial``;
+    stored ``ready=True`` for a legitimately absent component scores
+    normally with a zero component.
     """
 
     account = session.get(Account, row.account_id)
@@ -378,12 +395,22 @@ def recompute_row(session: Session, row: AccountVipScore, *, now: datetime | Non
         context=context,
         now=resolved_now,
     )
-    missing_embeddings = account.avatar_embedding is None and account.bio_embedding is None
-    if missing_embeddings and (account.avatar_url or account.bio):
+    stored_components = dict(row.components or {})
+    if "avatar_ready" in stored_components:
+        avatar_ready = bool(stored_components["avatar_ready"])
+    else:
+        avatar_ready = account.avatar_embedding is not None or account.avatar_phash is not None
+    if "bio_ready" in stored_components:
+        bio_ready = bool(stored_components["bio_ready"])
+    else:
+        bio_ready = account.bio_embedding is not None
+    both_embeddings_missing = account.avatar_embedding is None and account.bio_embedding is None
+    stored_ready = bool(stored_components.get("avatar_ready")) and bool(stored_components.get("bio_ready"))
+    if both_embeddings_missing and (account.avatar_url or account.bio) and not stored_ready:
         row.state = ScoreState.PENDING_EMBEDDINGS
         row.prescreen_score = result.prescreen_score
         row.score = None
-        row.components = dict(result.components)
+        row.components = {**dict(result.components), "avatar_ready": avatar_ready, "bio_ready": bio_ready}
         row.profile_hash = account.profile_hash
         row.vip_config_version = vip.config_version
         if row.pending_since is None:
@@ -391,8 +418,9 @@ def recompute_row(session: Session, row: AccountVipScore, *, now: datetime | Non
         row.scored_at = None
         session.flush()
         return account_profile_job(account)
-    avatar = avatar_component(session, account, vip.id)
-    bio = bio_component(session, account, vip.id)
+    is_partial = not (avatar_ready and bio_ready)
+    avatar = 0.0 if is_partial else avatar_component(session, account, vip.id)
+    bio = 0.0 if is_partial else bio_component(session, account, vip.id)
     components: dict[str, Any] = {
         "handle": result.handle_similarity,
         "display_name": result.display_name_similarity,
@@ -401,10 +429,12 @@ def recompute_row(session: Session, row: AccountVipScore, *, now: datetime | Non
         "bio": bio,
         "alias_token": result.alias_token,
         "metadata_signals": result.metadata_signals,
+        "avatar_ready": avatar_ready,
+        "bio_ready": bio_ready,
     }
     discount = _parody_discount(account)
     score = _combined_score(components, discount)
-    new_state = ScoreState.PARTIAL if missing_embeddings else ScoreState.SCORED
+    new_state = ScoreState.PARTIAL if is_partial else ScoreState.SCORED
     row.state = new_state
     row.prescreen_score = result.prescreen_score
     row.score = score
