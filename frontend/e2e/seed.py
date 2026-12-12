@@ -162,6 +162,7 @@ def seed_account_incident() -> None:
             session.flush()
         official = session.execute(
             select(OfficialAccount).where(
+                OfficialAccount.vip_id == vip.id,
                 OfficialAccount.source == Source.TELEGRAM,
                 OfficialAccount.platform_account_id == SEEDED_OFFICIAL_PLATFORM_ID,
             )
