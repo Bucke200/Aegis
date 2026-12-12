@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, Query, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
 from aegis.api import schemas
 from aegis.api.dependencies import get_current_user, require_role
 from aegis.api.services.incidents import IncidentFilters, IncidentService
+from aegis.api.services.reports import ReportService
 from aegis.common.db import get_session
 from aegis.common.models.enums import UserRole
 from aegis.common.models.ops import User
+from aegis.common.storage import ObjectStorage, get_object_storage
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
 
@@ -22,6 +27,28 @@ AnalystOrAbove = Depends(require_role(UserRole.ANALYST, UserRole.LEAD, UserRole.
 
 def get_incident_service(session: Session = Depends(get_session)) -> IncidentService:
     return IncidentService(session)
+
+
+def get_report_service(
+    session: Session = Depends(get_session),
+    storage: ObjectStorage = Depends(get_object_storage),
+) -> ReportService:
+    return ReportService(session, storage)
+
+
+def _remove_file(path: str) -> None:
+    Path(path).unlink(missing_ok=True)
+
+
+def _report_package_response(user: User, incident_id: uuid.UUID, service: ReportService) -> FileResponse:
+    result = service.generate(user, incident_id)
+    return FileResponse(
+        result.path,
+        media_type="application/zip",
+        filename=result.filename,
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+        background=BackgroundTask(_remove_file, str(result.path)),
+    )
 
 
 @router.get("", response_model=schemas.IncidentListResponse)
@@ -124,6 +151,34 @@ def assign_incident(
 ) -> schemas.IncidentRead:
     view = service.assign(user, incident_id, payload.assignee_id)
     return schemas.IncidentRead.model_validate(view)
+
+
+@router.post("/{incident_id}/confirm-impersonation", response_model=schemas.IncidentRead)
+def confirm_impersonation(
+    incident_id: uuid.UUID,
+    user: User = AnalystOrAbove,
+    service: IncidentService = Depends(get_incident_service),
+) -> schemas.IncidentRead:
+    view = service.confirm_impersonation(user, incident_id)
+    return schemas.IncidentRead.model_validate(view)
+
+
+@router.post("/{incident_id}/report-package")
+def create_report_package(
+    incident_id: uuid.UUID,
+    user: User = AnalystOrAbove,
+    service: ReportService = Depends(get_report_service),
+) -> FileResponse:
+    return _report_package_response(user, incident_id, service)
+
+
+@router.get("/{incident_id}/report-package")
+def download_report_package(
+    incident_id: uuid.UUID,
+    user: User = AnalystOrAbove,
+    service: ReportService = Depends(get_report_service),
+) -> FileResponse:
+    return _report_package_response(user, incident_id, service)
 
 
 @router.post(
