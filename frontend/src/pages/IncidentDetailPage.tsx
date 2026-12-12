@@ -18,7 +18,7 @@ import { HistoryTimeline } from '../components/incidents/HistoryTimeline'
 import { NotesPanel } from '../components/incidents/NotesPanel'
 import { ProfilesPanel } from '../components/incidents/ProfilesPanel'
 import { StatusControls } from '../components/incidents/StatusControls'
-import { canEditIncidents, formatDateTime, OUTCOME_LABELS } from '../lib/format'
+import { canEditIncidents, formatDateTime, OUTCOME_LABELS, safeExternalUrl } from '../lib/format'
 
 function Panel({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -77,6 +77,7 @@ export function IncidentDetailPage() {
   const detail = detailQuery.data as IncidentDetail
   const incident = detail.incident
   const itemText = incident.item?.text ?? null
+  const itemSourceUrl = safeExternalUrl(incident.item?.url)
 
   return (
     <div className="space-y-6">
@@ -131,8 +132,8 @@ export function IncidentDetailPage() {
         <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-500">
           <span>{incident.source}</span>
           {incident.language ? <span>{incident.language}</span> : null}
-          {incident.item?.url ? (
-            <a href={incident.item.url} target="_blank" rel="noreferrer noopener">
+          {itemSourceUrl ? (
+            <a href={itemSourceUrl} target="_blank" rel="noreferrer noopener">
               Open source
             </a>
           ) : null}

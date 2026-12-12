@@ -7,7 +7,9 @@ function numberDetail(value: unknown): number | null {
 }
 
 export function ComponentScores({ detections }: { detections: Detection[] }) {
-  const detection = detections.find((entry) => entry.detector === 'impersonation')
+  const detection = detections
+    .filter((entry) => entry.detector === 'impersonation')
+    .sort((left, right) => new Date(right.created_at).getTime() - new Date(left.created_at).getTime())[0]
   if (!detection) {
     return <p className="text-sm text-slate-500">No impersonation component scores recorded.</p>
   }

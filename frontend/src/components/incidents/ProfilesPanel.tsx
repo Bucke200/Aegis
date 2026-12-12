@@ -32,6 +32,10 @@ export function ProfilesPanel({ incident, suspect }: ProfilesPanelProps) {
         <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Official profiles</h3>
         {!vipId || officialsQuery.isLoading ? (
           <p className="text-sm text-slate-500">Loading official profiles…</p>
+        ) : officialsQuery.isError ? (
+          <p role="alert" className="text-sm text-red-600">
+            Official accounts unavailable.
+          </p>
         ) : officials.length === 0 ? (
           <p className="text-sm text-slate-500">No official accounts recorded for this VIP.</p>
         ) : (

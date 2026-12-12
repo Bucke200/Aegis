@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { AlertRule } from '../api/types'
-import { canManageAlertRule } from './format'
+import { canManageAlertRule, safeExternalUrl } from './format'
 
 const vipRule: AlertRule = {
   id: 'rule-vip-1',
@@ -57,5 +57,22 @@ describe('canManageAlertRule', () => {
     expect(canManageAlertRule(vipRule, 'analyst', 'user-1', ['vip-1'])).toBe(false)
     expect(canManageAlertRule(userRule, 'analyst', 'user-1', [])).toBe(true)
     expect(canManageAlertRule({ ...userRule, scope_id: 'other-user' }, 'analyst', 'user-1', [])).toBe(false)
+  })
+})
+
+describe('safeExternalUrl', () => {
+  it('allows http and https URLs and trims surrounding whitespace', () => {
+    expect(safeExternalUrl('https://example.test/post')).toBe('https://example.test/post')
+    expect(safeExternalUrl('  http://example.test/post  ')).toBe('http://example.test/post')
+  })
+
+  it('rejects non-http schemes and unparseable values', () => {
+    expect(safeExternalUrl('javascript:alert(1)')).toBeNull()
+    expect(safeExternalUrl('data:text/html;base64,PHNjcmlwdD4=')).toBeNull()
+    expect(safeExternalUrl('/relative/path')).toBeNull()
+    expect(safeExternalUrl('not a url')).toBeNull()
+    expect(safeExternalUrl(null)).toBeNull()
+    expect(safeExternalUrl(undefined)).toBeNull()
+    expect(safeExternalUrl('')).toBeNull()
   })
 })

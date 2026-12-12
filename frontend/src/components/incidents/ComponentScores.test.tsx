@@ -36,6 +36,27 @@ describe('ComponentScores', () => {
     expect(screen.getByText(/threshold 0.70/)).toBeInTheDocument()
   })
 
+  it('renders the newest impersonation detection when several exist', () => {
+    const older: Detection = {
+      ...impersonationDetection(1),
+      id: 'detection-old',
+      created_at: '2026-10-04T12:00:00Z',
+      details: {
+        components: { handle: 0.1, display_name: 0.1, metadata: 0.1, avatar: 0.1, bio: 0.1 },
+        discount: 1,
+      },
+    }
+    const newer: Detection = {
+      ...impersonationDetection(1),
+      id: 'detection-new',
+      created_at: '2026-10-06T12:00:00Z',
+    }
+    render(<ComponentScores detections={[newer, older]} />)
+
+    expect(screen.getByText('0.95')).toBeInTheDocument()
+    expect(screen.queryByText('0.10')).not.toBeInTheDocument()
+  })
+
   it('omits the discount note at full discount', () => {
     render(<ComponentScores detections={[impersonationDetection(1)]} />)
     expect(screen.queryByText(/discount/i)).not.toBeInTheDocument()

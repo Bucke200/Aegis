@@ -67,6 +67,14 @@ describe('ProfilesPanel', () => {
     expect(fetchOfficialAccounts).toHaveBeenCalledWith('vip-1')
   })
 
+  it('shows an unavailable state when the officials fetch fails', async () => {
+    vi.mocked(fetchOfficialAccounts).mockRejectedValue(new Error('unavailable'))
+    renderPanel()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Official accounts unavailable.')
+    expect(screen.queryByText('No official accounts recorded for this VIP.')).not.toBeInTheDocument()
+  })
+
   it('shows a fallback when the VIP has no official accounts', async () => {
     vi.mocked(fetchOfficialAccounts).mockResolvedValue([])
     renderPanel()

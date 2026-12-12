@@ -1,7 +1,7 @@
 import { Link } from 'react-router-dom'
 
 import type { AttachedItem } from '../../api/types'
-import { formatDateTime } from '../../lib/format'
+import { formatDateTime, safeExternalUrl } from '../../lib/format'
 import { Chip } from '../Badges'
 
 function byAttachedAt(left: AttachedItem, right: AttachedItem): number {
@@ -20,7 +20,9 @@ export function AttachedTimeline({ attached }: { attached: AttachedItem[] }) {
   const ordered = [...attached].sort(byAttachedAt)
   return (
     <ol data-testid="attached-timeline" className="space-y-2">
-      {ordered.map((entry, index) => (
+      {ordered.map((entry, index) => {
+        const sourceUrl = safeExternalUrl(entry.item?.url)
+        return (
         <li
           key={entry.item?.id ?? `attached-${index}`}
           data-testid="attached-item"
@@ -30,8 +32,8 @@ export function AttachedTimeline({ attached }: { attached: AttachedItem[] }) {
             <span>{formatDateTime(entry.attached_at)}</span>
             {entry.item_risk != null ? <Chip>risk {entry.item_risk.toFixed(2)}</Chip> : null}
             {entry.merged_into_id ? <Chip>merged</Chip> : null}
-            {entry.item?.url ? (
-              <a href={entry.item.url} target="_blank" rel="noreferrer noopener" className="ml-auto font-medium">
+            {sourceUrl ? (
+              <a href={sourceUrl} target="_blank" rel="noreferrer noopener" className="ml-auto font-medium">
                 Open source
               </a>
             ) : null}
@@ -50,7 +52,8 @@ export function AttachedTimeline({ attached }: { attached: AttachedItem[] }) {
             </Link>
           ) : null}
         </li>
-      ))}
+        )
+      })}
     </ol>
   )
 }

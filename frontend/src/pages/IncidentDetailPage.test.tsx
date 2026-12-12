@@ -218,6 +218,7 @@ describe('IncidentDetailPage source removed badge', () => {
 
     expect(await screen.findByText('threat text')).toBeInTheDocument()
     expect(screen.queryByTestId('source-removed-badge')).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Open source' })).toHaveAttribute('href', 'https://example.test/post')
   })
 
   it('shows the impersonation pending badge only while the author is being scored', async () => {
