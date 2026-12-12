@@ -454,10 +454,13 @@ def find_account_suppression(
     *,
     now: datetime | None = None,
 ) -> SuppressionRule | None:
-    """Return an active impersonation suppression rule for this exact profile."""
+    """Return an active impersonation suppression rule for this exact profile.
 
-    if profile_hash is None:
-        return None
+    A profile with no hash matches a rule stored with no hash: both are the
+    unchanged legacy profile, so ``None`` on both sides is a match, while a
+    hash on only one side is a changed profile and does not match.
+    """
+
     resolved_now = now if now is not None else datetime.now(UTC)
     rules = session.execute(
         select(SuppressionRule).where(

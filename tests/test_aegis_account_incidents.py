@@ -29,8 +29,16 @@ from aegis.common.models.enums import (
     SuppressionScope,
     UserRole,
 )
-from aegis.common.models.incidents import Campaign, Detection, Incident, IncidentEvent, IncidentItem, IncidentNote
-from aegis.common.models.ops import Outbox, SuppressionRule, User
+from aegis.common.models.incidents import (
+    Campaign,
+    Detection,
+    Incident,
+    IncidentEvent,
+    IncidentItem,
+    IncidentNote,
+    IncidentVip,
+)
+from aegis.common.models.ops import SUPPRESSION_EXPIRY_DAYS, Outbox, SuppressionRule, User
 from aegis.common.models.reference import VIP, OfficialAccount, VipAlias
 from aegis.pipeline import account_incidents
 from aegis.pipeline.account_incidents import attach_item, upsert_account_incident
@@ -460,6 +468,84 @@ def test_suppression_expiry_and_profile_change_restore(pg_engine) -> None:
                 session, tracker, expires_at=datetime.now(UTC) + timedelta(days=90)
             )
             account.profile_hash = "hash-changed"
+            session.commit()
+            created = upsert_account_incident(session, account, vip, row)
+            assert created is not None
+            tracker.incident_ids.append(created.id)
+            session.rollback()
+    finally:
+        _cleanup(pg_engine, tracker)
+
+
+@DB_REQUIRED
+def test_suppression_with_null_profile_hash_blocks_builder(pg_engine) -> None:
+    tracker = _Tracker()
+    try:
+        with Session(pg_engine) as session:
+            vip = _vip(session, tracker)
+            account = _account(session, tracker, profile_hash=None)
+            row = _score_row(session, account, vip, score=0.80)
+            prior = Incident(
+                subject_type=IncidentSubject.ACCOUNT,
+                account_id=account.id,
+                subject_vip_id=vip.id,
+                source=account.source,
+                risk_score=0.9,
+                severity=Severity.HIGH,
+                threat_types=["impersonation"],
+                scoring_config_version=1,
+                status=IncidentStatus.FALSE_POSITIVE,
+            )
+            session.add(prior)
+            session.flush()
+            session.add(IncidentVip(incident_id=prior.id, vip_id=vip.id))
+            tracker.incident_ids.append(prior.id)
+            session.add(
+                SuppressionRule(
+                    scope=SuppressionScope.ACCOUNT,
+                    match={"account_id": str(account.id), "vip_id": str(vip.id), "profile_hash": None},
+                    expires_at=datetime.now(UTC) + timedelta(days=SUPPRESSION_EXPIRY_DAYS),
+                    reason="false_positive account incident",
+                )
+            )
+            detection = Detection(
+                scope=DetectionScope.ACCOUNT,
+                account_id=account.id,
+                vip_id=vip.id,
+                detector="impersonation",
+                model_version="impersonation-v1",
+                input_variant=InputVariant.TEXT,
+                score=0.80,
+            )
+            session.add(detection)
+            session.flush()
+            session.commit()
+
+            assert upsert_account_incident(session, account, vip, row, detection=detection) is None
+            assert detection.details.get("suppressed") is True
+            assert _open_account_incidents(session, account.id, vip.id) == []
+            total = session.execute(
+                select(func.count()).select_from(Incident).where(Incident.account_id == account.id)
+            ).scalar_one()
+            assert total == 1
+            session.rollback()
+    finally:
+        _cleanup(pg_engine, tracker)
+
+    tracker = _Tracker()
+    try:
+        with Session(pg_engine) as session:
+            vip = _vip(session, tracker)
+            account = _account(session, tracker, profile_hash=None)
+            row = _score_row(session, account, vip, score=0.80)
+            session.add(
+                SuppressionRule(
+                    scope=SuppressionScope.ACCOUNT,
+                    match={"account_id": str(account.id), "vip_id": str(vip.id), "profile_hash": "hash-stored"},
+                    expires_at=datetime.now(UTC) + timedelta(days=SUPPRESSION_EXPIRY_DAYS),
+                    reason="false_positive account incident",
+                )
+            )
             session.commit()
             created = upsert_account_incident(session, account, vip, row)
             assert created is not None
