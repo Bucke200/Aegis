@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import Connection, select, text, update
+from sqlalchemy import Connection, and_, func, or_, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -482,7 +482,9 @@ def batch_recompute_vip(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
     """Stale-and-batch recompute for one VIP; caller holds the advisory lock.
 
     Official embedding jobs come first for officials still missing
-    embeddings. Every row behind the current config version is first
+    embeddings. Every row behind the current config version, and every
+    scored/partial row scored before an official's latest
+    ``profile_refreshed_at``, is first
     bulk-marked ``stale`` and that mark commits, so a crash mid-batch
     leaves the unrecomputed rows visibly stale (their config version
     still lags, so the hourly sweeper resumes them). Rows are then
@@ -506,7 +508,26 @@ def batch_recompute_vip(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
             if key not in seen_jobs:
                 seen_jobs.add(key)
                 jobs.append(official_job)
-    lagging = (AccountVipScore.vip_config_version.is_(None)) | (AccountVipScore.vip_config_version < vip.config_version)
+    version_lagging = (AccountVipScore.vip_config_version.is_(None)) | (
+        AccountVipScore.vip_config_version < vip.config_version
+    )
+    refreshed_at = session.execute(
+        select(func.max(OfficialAccount.profile_refreshed_at)).where(OfficialAccount.vip_id == vip_id)
+    ).scalar_one()
+    if refreshed_at is not None:
+        lagging = or_(
+            version_lagging,
+            and_(
+                AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL]),
+                AccountVipScore.scored_at.is_not(None),
+                AccountVipScore.scored_at < refreshed_at,
+            ),
+        )
+    else:
+        lagging = version_lagging
+    lagging_account_ids = list(
+        session.execute(select(AccountVipScore.account_id).where(AccountVipScore.vip_id == vip_id, lagging)).scalars()
+    )
     session.execute(
         update(AccountVipScore).where(AccountVipScore.vip_id == vip_id, lagging).values(state=ScoreState.STALE)
     )
@@ -515,11 +536,7 @@ def batch_recompute_vip(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
     rows = list(
         session.execute(
             select(AccountVipScore)
-            .where(
-                AccountVipScore.vip_id == vip_id,
-                (AccountVipScore.vip_config_version.is_(None))
-                | (AccountVipScore.vip_config_version < vip.config_version),
-            )
+            .where(AccountVipScore.vip_id == vip_id, AccountVipScore.account_id.in_(lagging_account_ids))
             .order_by(AccountVipScore.account_id)
         ).scalars()
     )
@@ -580,6 +597,8 @@ def refresh_vip_components(session: Session, vip_id: uuid.UUID) -> list[MediaJob
     suspects that still need embeddings. This path reads only the stored
     embedding columns (no downloads or storage reads repeat per row),
     and each account is recomputed and enqueued at most once per run.
+    Recomputed rows get ``scored_at`` bumped to now by ``recompute_row``,
+    which clears the official-fresher-than-rows sweep condition.
     """
 
     rows = list(session.execute(select(AccountVipScore).where(AccountVipScore.vip_id == vip_id)).scalars())

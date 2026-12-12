@@ -4,8 +4,10 @@
 ``pending_embeddings`` past the configured timeout as ``partial`` with the
 avatar/bio components at zero. ``impersonation.config_sweep`` (hourly)
 recovers lost ``config.recompute`` events: VIPs whose score rows lag the
-current ``vips.config_version`` are recomputed inline under the per-VIP
-advisory lock, publishing any embedding jobs that recompute enqueues.
+current ``vips.config_version``, or whose scored/partial rows predate an
+official account's ``profile_refreshed_at`` (the official-refresh DLQ
+recovery marker), are recomputed inline under the per-VIP advisory
+lock, publishing any embedding jobs that recompute enqueues.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from aegis.common.events import MediaJob
 from aegis.common.messaging import Producer, broker_channel
 from aegis.common.models.collected import AccountVipScore
 from aegis.common.models.enums import ScoreState
-from aegis.common.models.reference import VIP
+from aegis.common.models.reference import VIP, OfficialAccount
 from aegis.common.topology import MEDIA_ANALYZE
 from aegis.pipeline.impersonation import batch_recompute_vip, finalize_row, vip_advisory_lock
 
@@ -70,6 +72,17 @@ def finalize_timed_out_pending(
 
 
 def _lagging_vip_ids(session: Session) -> list[uuid.UUID]:
+    official_fresher = (
+        select(OfficialAccount.id)
+        .where(
+            OfficialAccount.vip_id == AccountVipScore.vip_id,
+            OfficialAccount.profile_refreshed_at.is_not(None),
+            AccountVipScore.state.in_([ScoreState.SCORED, ScoreState.PARTIAL]),
+            AccountVipScore.scored_at.is_not(None),
+            AccountVipScore.scored_at < OfficialAccount.profile_refreshed_at,
+        )
+        .exists()
+    )
     rows = session.execute(
         select(AccountVipScore.vip_id)
         .join(VIP, VIP.id == AccountVipScore.vip_id)
@@ -77,6 +90,7 @@ def _lagging_vip_ids(session: Session) -> list[uuid.UUID]:
             or_(
                 AccountVipScore.vip_config_version.is_(None),
                 AccountVipScore.vip_config_version < VIP.config_version,
+                official_fresher,
             )
         )
         .distinct()
@@ -109,7 +123,7 @@ async def sweep_lagging_vips(
     *,
     publish_job: PublishJob | None = None,
 ) -> int:
-    """Recompute rows lagging their VIP config version; returns VIPs swept."""
+    """Recompute version-lagging or official-fresher-than-rows VIPs; returns VIPs swept."""
 
     with session_scope() as session:
         vip_ids = _lagging_vip_ids(session)
