@@ -9,7 +9,8 @@ a GPU or model weights; a missing entry fails the run loudly.
 roster and the item text and the prediction is the pre-screen candidate
 decision (score at threshold or alias token) with bio/avatar components
 absent. Negatives are added mechanically to a private negative slice
-([PRIV] follow-up in Aegis-data).
+([PRIV] follow-up in Aegis-data). ``leak_pattern`` runs the real pattern
+detectors directly; the golden leak set is evaluated when present.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from aegis.common.models.enums import Source
 from aegis.detectors.impersonation.normalize import normalize_handle
 from aegis.detectors.impersonation.prescreen import VipPrescreenContext, prescreen_components
 from aegis.detectors.intent import PROMPT_VERSION, THREAT_LABELS
+from aegis.detectors.leak import extract_leak_findings
 from aegis.detectors.lexicons import score_lexicon
 from aegis.eval.caches import (
     DEFAULT_LLM_CACHE,
@@ -40,6 +42,7 @@ TEXT_INTENT_DETECTOR = "text_intent_llm"
 TEXT_LEXICON_DETECTOR = "text_lexicon"
 TEXT_TOXICITY_DETECTOR = "text_toxicity"
 IMPERSONATION_DETECTOR = "impersonation"
+LEAK_PATTERN_DETECTOR = "leak_pattern"
 THREAT_PROBABILITY_THRESHOLD = 0.5
 TOXICITY_THRESHOLD = 0.5
 
@@ -101,6 +104,10 @@ def lexicon_detector(item: GoldenItem) -> Prediction:
     return Prediction(fired=result.threat_class)
 
 
+def leak_detector(item: GoldenItem) -> Prediction:
+    return Prediction(fired=bool(extract_leak_findings(item.text)))
+
+
 def make_llm_detector(
     cache_path: Path = DEFAULT_LLM_CACHE,
     *,
@@ -151,6 +158,7 @@ def build_detectors(
     detectors = get_detectors()
     detectors[TEXT_LEXICON_DETECTOR] = lexicon_detector
     detectors[IMPERSONATION_DETECTOR] = impersonation_detector
+    detectors[LEAK_PATTERN_DETECTOR] = leak_detector
     if Path(llm_cache).exists():
         detectors[TEXT_INTENT_DETECTOR] = make_llm_detector(llm_cache)
     if Path(toxicity_cache).exists():
