@@ -309,7 +309,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Detect Indian mobile numbers, emails, Aadhaar (with Verhoeff checksum), PAN, address heuristics, and secrets (gitleaks rule set)
   - _Requirements: 8.1_
 
-- [ ] 15.2 Implement fingerprint matching and leak incidents
+- [x] 15.2 Implement fingerprint matching and leak incidents
   - Normalize and hash detected values with active salts and compare them to VIP fingerprints; a match emits a `leak_fingerprint_match` detection that the scorer's override makes critical; non-matching PII near a VIP mention emits a `leak_pattern` detection scored normally
   - _Requirements: 8.2, 8.3_
 
