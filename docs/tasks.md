@@ -305,7 +305,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - _Requirements: 7.5_
 
 - [ ] 15. Leak and PII detection
-- [ ] 15.1 Build pattern detectors with validators
+- [x] 15.1 Build pattern detectors with validators
   - Detect Indian mobile numbers, emails, Aadhaar (with Verhoeff checksum), PAN, address heuristics, and secrets (gitleaks rule set)
   - _Requirements: 8.1_
 
