@@ -13,6 +13,7 @@ from sqlalchemy import case, literal, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from aegis.api.dependencies import scoped_vip_ids
+from aegis.common.audit import record
 from aegis.common.events import IncidentChange, build_incident_event
 from aegis.common.logging import get_logger
 from aegis.common.masking import redact_vip_names, scoped_vip_names
@@ -421,6 +422,38 @@ class IncidentService:
             "evidence": evidence,
             "attached_items": attached_views,
         }
+
+    def confirm_impersonation(self, user: User, incident_id: uuid.UUID) -> IncidentView:
+        """Record an analyst's confirmation that an account incident is impersonation.
+
+        Confirmation is recorded once: a repeat confirm keeps the first
+        confirmer and timestamp and writes neither a second audit row nor a
+        second update event.
+        """
+
+        incident = self.get_incident(user, incident_id)
+        if user.role not in EDIT_ROLES:
+            raise InvalidTransitionError("viewers cannot confirm impersonation")
+        if incident.subject_type is not IncidentSubject.ACCOUNT:
+            raise InvalidTransitionError("impersonation confirmation requires an account incident")
+        if incident.impersonation_confirmed_at is None:
+            confirmed_at = datetime.now(UTC)
+            incident.impersonation_confirmed_by = user.id
+            incident.impersonation_confirmed_at = confirmed_at
+            record(
+                self.session,
+                action="incident.impersonation_confirmed",
+                target=str(incident.id),
+                details={
+                    "incident_id": str(incident.id),
+                    "account_id": str(incident.account_id) if incident.account_id is not None else None,
+                    "subject_vip_id": str(incident.subject_vip_id) if incident.subject_vip_id is not None else None,
+                    "confirmed_at": confirmed_at.isoformat(),
+                },
+                actor_id=user.id,
+            )
+            self._publish_update(incident, IncidentChange.STATUS, actor_id=user.id)
+        return self.view_for(user, incident)
 
     def transition_status(
         self,
