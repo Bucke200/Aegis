@@ -390,6 +390,62 @@ def test_cache_updated_after_refresh_recompute_to_pending(pg_engine) -> None:
 
 
 @DB_REQUIRED
+def test_cache_enqueued_at_syncs_from_db_marker(pg_engine) -> None:
+    from aegis.detectors.impersonation.prescreen import (
+        PROFILE_JOB_ENQUEUED_MARKER,
+        _screen_cache_lookup,
+        clear_prescreen_cache,
+        marker_epoch,
+        note_profile_job_published,
+        note_screen_recomputed,
+        store_prescreen_cache_entries,
+    )
+
+    clear_prescreen_cache()
+    account_id, vip_id, profile_hash = _committed_cache_setup(pg_engine, with_embeddings=True, matching=True)
+    try:
+        with Session(pg_engine) as session:
+            account = session.get(Account, account_id)
+            assert account is not None
+            outcome = run_prescreen(session, account, [vip_id])
+            session.commit()
+            store_prescreen_cache_entries(outcome.cache_entries)
+            assert len(outcome.jobs) == 1
+        old_marker_at = datetime.now(UTC) - timedelta(hours=1)
+        with Session(pg_engine) as session:
+            note_profile_job_published(session, account_id, now=old_marker_at)
+            session.commit()
+        _hit, pending, enqueued_at = _screen_cache_lookup(account_id, vip_id, profile_hash, 1)
+        assert pending is True
+        assert enqueued_at is not None
+        assert enqueued_at < datetime.now(UTC).timestamp() - 60
+
+        fresh_marker = datetime.now(UTC).isoformat()
+        with Session(pg_engine) as session:
+            row = session.get(AccountVipScore, (account_id, vip_id))
+            assert row is not None
+            row.components = {**row.components, PROFILE_JOB_ENQUEUED_MARKER: fresh_marker}
+            session.commit()
+        fresh_epoch = marker_epoch(fresh_marker)
+        assert fresh_epoch is not None
+        note_screen_recomputed(account_id, vip_id, pending=True, enqueued_at=fresh_epoch)
+        _hit, _pending, synced = _screen_cache_lookup(account_id, vip_id, profile_hash, 1)
+        assert synced == fresh_epoch
+
+        note_screen_recomputed(account_id, vip_id, pending=True, enqueued_at=old_marker_at.timestamp())
+        _hit, _pending, still = _screen_cache_lookup(account_id, vip_id, profile_hash, 1)
+        assert still == fresh_epoch
+
+        with Session(pg_engine) as session:
+            account = session.get(Account, account_id)
+            assert account is not None
+            assert run_prescreen(session, account, [vip_id]).jobs == []
+    finally:
+        clear_prescreen_cache()
+        _committed_cleanup(pg_engine, account_id, vip_id)
+
+
+@DB_REQUIRED
 def test_official_account_is_excluded(db_session: Session) -> None:
     db = _Db(db_session)
     try:

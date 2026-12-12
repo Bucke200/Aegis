@@ -371,6 +371,24 @@ def _enqueue_marker_fresh(enqueued_at: float | None, now: datetime) -> bool:
     return resolved_now.timestamp() - enqueued_at < PROFILE_JOB_ENQUEUE_TTL_SECONDS
 
 
+def marker_epoch(value: object) -> float | None:
+    """Public parse for a durable enqueue marker (shared by prescreen and recompute paths)."""
+
+    return _marker_epoch(value)
+
+
+def enqueue_marker_is_fresh(enqueued_at: float | None, now: datetime) -> bool:
+    """Public freshness check sharing the one marker TTL with prescreen gating."""
+
+    return _enqueue_marker_fresh(enqueued_at, now)
+
+
+def as_utc(value: datetime | None) -> datetime | None:
+    """Public naive-as-UTC normaliser shared with pipeline timestamp comparisons."""
+
+    return _as_utc(value)
+
+
 def note_screen_finalized(account_id: uuid.UUID, vip_id: uuid.UUID) -> None:
     """Clear the cached pending flag for a row finalize just claimed in this process.
 
@@ -393,7 +411,9 @@ def note_screen_finalized(account_id: uuid.UUID, vip_id: uuid.UUID) -> None:
         )
 
 
-def note_screen_recomputed(account_id: uuid.UUID, vip_id: uuid.UUID, *, pending: bool) -> None:
+def note_screen_recomputed(
+    account_id: uuid.UUID, vip_id: uuid.UUID, *, pending: bool, enqueued_at: float | None = None
+) -> None:
     """Update-if-present the cached pending flag after a recompute in this process.
 
     Batch/refresh recomputation runs in the analysis process and can
@@ -402,7 +422,11 @@ def note_screen_recomputed(account_id: uuid.UUID, vip_id: uuid.UUID, *, pending:
     (re-enqueueing scored rows, or missing enqueue for newly pending
     rows until expiry). Never creates an entry — the DB-hit path
     stays authoritative cross-process — and preserves the entry's
-    hash, version, expiry, and enqueue marker.
+    hash, version, and expiry. When ``enqueued_at`` is provided (the
+    row's durable marker parsed after recompute, possibly written by
+    another process), the cached marker only ever moves forward to
+    ``max(existing, provided)`` so a fresher DB marker also gates
+    this process's cache hits.
     """
 
     with _SCREEN_CACHE_LOCK:
@@ -410,6 +434,8 @@ def note_screen_recomputed(account_id: uuid.UUID, vip_id: uuid.UUID, *, pending:
         if entry is None:
             return
         cached_hash, cached_version, expires_at, _pending, cached_enqueued_at = entry
+        if enqueued_at is not None:
+            cached_enqueued_at = enqueued_at if cached_enqueued_at is None else max(cached_enqueued_at, enqueued_at)
         _SCREEN_CACHE[(account_id, vip_id)] = (
             cached_hash,
             cached_version,

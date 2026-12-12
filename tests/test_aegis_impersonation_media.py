@@ -353,7 +353,7 @@ def test_official_embedding_failure_cap_stops_sweep_enqueues(pg_engine) -> None:
 
     from aegis.common.models.collected import AccountVipScore
     from aegis.common.models.enums import ScoreState
-    from aegis.pipeline.impersonation_jobs import sweep_lagging_vips
+    from aegis.pipeline.impersonation_jobs import _lagging_vip_ids, sweep_lagging_vips
 
     account_ids: list[uuid.UUID] = []
     vip_ids: list[uuid.UUID] = []
@@ -402,6 +402,7 @@ def test_official_embedding_failure_cap_stops_sweep_enqueues(pg_engine) -> None:
         session.commit()
         official_id = official.id
         account_id = account.id
+        vip_id = vip.id
     published_jobs: list = []
     published_events: list[AccountEmbeddedEvent] = []
 
@@ -423,8 +424,13 @@ def test_official_embedding_failure_cap_stops_sweep_enqueues(pg_engine) -> None:
                 assert row.embedding_failures == attempt
                 assert row.embedding_last_attempt_at is not None
                 assert row.profile_refreshed_at is None
+        with Session(pg_engine) as session:
+            scored_before = session.get(AccountVipScore, (account_id, vip_id))
+            assert scored_before is not None
+            scored_at_before = scored_before.scored_at
+            assert scored_at_before is not None
         before = len(published_jobs)
-        assert asyncio.run(sweep_lagging_vips(publish_job=publish)) >= 1
+        asyncio.run(sweep_lagging_vips(publish_job=publish))
         assert len(published_jobs) == before
         with Session(pg_engine) as session:
             row = session.get(OfficialAccount, official_id)
@@ -434,6 +440,8 @@ def test_official_embedding_failure_cap_stops_sweep_enqueues(pg_engine) -> None:
             scored = session.get(AccountVipScore, (account_id, row.vip_id))
             assert scored is not None
             assert scored.state is ScoreState.SCORED
+            assert scored.scored_at == scored_at_before
+            assert vip_id not in _lagging_vip_ids(session)
     finally:
         with Session(pg_engine) as session:
             session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_id))

@@ -313,6 +313,75 @@ def test_config_sweep_nothing_to_embed_official_stamps_without_job(pg_engine) ->
 
 
 @DB_REQUIRED
+def test_config_sweep_capped_official_cooldown_controls_eligibility(pg_engine) -> None:
+    from aegis.pipeline.impersonation_jobs import _lagging_vip_ids
+
+    now = datetime.now(UTC)
+    with Session(pg_engine) as session:
+        db = _Db(session)
+        fresh_vip, fresh_account, fresh_row = db.pending_row(
+            pending_since=None, state=ScoreState.SCORED, row_version=5, vip_version=5
+        )
+        fresh_row.scored_at = datetime(2026, 1, 1, tzinfo=UTC)
+        fresh_official = session.execute(
+            select(OfficialAccount).where(OfficialAccount.vip_id == fresh_vip.id)
+        ).scalar_one()
+        fresh_official.bio = "official bio text"
+        fresh_official.bio_embedding = None
+        fresh_official.avatar_embedding = None
+        fresh_official.embedding_failures = 3
+        fresh_official.embedding_last_attempt_at = now - timedelta(hours=1)
+        fresh_official.profile_refreshed_at = None
+
+        stale_vip, _stale_account, stale_row = db.pending_row(
+            pending_since=None, state=ScoreState.SCORED, row_version=5, vip_version=5
+        )
+        stale_row.scored_at = datetime(2026, 1, 1, tzinfo=UTC)
+        stale_official = session.execute(
+            select(OfficialAccount).where(OfficialAccount.vip_id == stale_vip.id)
+        ).scalar_one()
+        stale_official.bio = "official bio text"
+        stale_official.bio_embedding = None
+        stale_official.avatar_embedding = None
+        stale_official.embedding_failures = 3
+        stale_official.embedding_last_attempt_at = now - timedelta(hours=25)
+        stale_official.profile_refreshed_at = None
+        fresh_vip_id = fresh_vip.id
+        stale_vip_id = stale_vip.id
+        fresh_scored_at = fresh_row.scored_at
+        fresh_account_id = fresh_account.id
+        stale_official_id = stale_official.id
+        fresh_official_id = fresh_official.id
+        session.commit()
+    published: list = []
+
+    async def publish(job) -> None:
+        published.append(job)
+
+    try:
+        with Session(pg_engine) as session:
+            lagging = _lagging_vip_ids(session)
+            assert fresh_vip_id not in lagging
+            assert stale_vip_id in lagging
+        asyncio.run(sweep_lagging_vips(publish_job=publish))
+        assert [job.official_account_id for job in published] == [stale_official_id]
+        with Session(pg_engine) as session:
+            stale = session.get(OfficialAccount, stale_official_id)
+            assert stale is not None
+            assert stale.embedding_failures == 0
+            assert stale.profile_refreshed_at is None
+            fresh = session.get(OfficialAccount, fresh_official_id)
+            assert fresh is not None
+            assert fresh.embedding_failures == 3
+            fresh_row_after = session.get(AccountVipScore, (fresh_account_id, fresh_vip_id))
+            assert fresh_row_after is not None
+            assert fresh_row_after.scored_at == fresh_scored_at
+    finally:
+        with Session(pg_engine) as session:
+            db.cleanup()
+
+
+@DB_REQUIRED
 def test_config_sweeper_picks_up_lagging_vip(pg_engine) -> None:
     with Session(pg_engine) as session:
         db = _Db(session)

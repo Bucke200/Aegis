@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import delete, func, select
@@ -486,7 +486,7 @@ def test_recompute_row_preserves_enqueue_marker_across_pending(db_session: Sessi
         row.components = {**row.components, PROFILE_JOB_ENQUEUED_MARKER: marker}
         db_session.flush()
         job = recompute_row(db_session, row, now=NOW)
-        assert job is not None
+        assert job is None
         db_session.refresh(row)
         assert row.state is ScoreState.PENDING_EMBEDDINGS
         assert row.components[PROFILE_JOB_ENQUEUED_MARKER] == marker
@@ -494,6 +494,16 @@ def test_recompute_row_preserves_enqueue_marker_across_pending(db_session: Sessi
         assert "bio_ready" not in row.components
         outcome = run_prescreen(db_session, account, [vip.id], now=NOW)
         assert outcome.jobs == []
+
+        stale_marker = (NOW - timedelta(seconds=120)).isoformat()
+        row.components = {**row.components, PROFILE_JOB_ENQUEUED_MARKER: stale_marker}
+        db_session.flush()
+        stale_job = recompute_row(db_session, row, now=NOW)
+        assert stale_job is not None
+        assert stale_job.account_id == account.id
+        db_session.refresh(row)
+        assert row.state is ScoreState.PENDING_EMBEDDINGS
+        assert row.components[PROFILE_JOB_ENQUEUED_MARKER] == stale_marker
     finally:
         db.cleanup()
 
