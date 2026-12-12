@@ -6,6 +6,7 @@ import io
 import os
 import subprocess
 import sys
+import threading
 import uuid
 import zipfile
 from collections.abc import Iterator
@@ -24,8 +25,10 @@ from test_aegis_evidence_api import DB_REQUIRED, FakeStorage, Seed
 from test_aegis_evidence_export import _pdf_text
 
 from aegis.api.main import app
+from aegis.api.services.incidents import IncidentService
 from aegis.common.config import Settings
 from aegis.common.db import get_session
+from aegis.common.events import IncidentChange, parse_incident_event
 from aegis.common.models.collected import Account, Item
 from aegis.common.models.enums import (
     CustodyAction,
@@ -40,7 +43,8 @@ from aegis.common.models.enums import (
     Source,
 )
 from aegis.common.models.incidents import Detection, Incident, IncidentItem, IncidentVip
-from aegis.common.models.ops import AuditLog
+from aegis.common.models.incidents import IncidentEvent as IncidentEventRow
+from aegis.common.models.ops import AuditLog, Outbox, User
 from aegis.common.models.ops import EvidenceArtifact as ArtifactRow
 from aegis.common.models.ops import EvidenceManifest as ManifestRow
 from aegis.common.models.reference import VIP, OfficialAccount
@@ -501,6 +505,78 @@ def test_confirm_impersonation_account_only_scoped_noop_and_audited(
         assert missing.json()["detail"].replace(str(missing_id), "") == out_of_scope.json()["detail"].replace(
             str(incident_id), ""
         )
+
+
+@DB_REQUIRED
+def test_concurrent_confirm_impersonation_writes_one_audit_and_confirmed_outbox(
+    pg_engine, storage: FakeStorage
+) -> None:
+    with _report_seed(pg_engine, storage) as (seed, account_ids):
+        data = _make_account_incident(
+            seed, pg_engine, storage, account_ids, status=IncidentStatus.NEW, confirmed=False, add_evidence=False
+        )
+        incident_id = data.incident_id
+        barrier = threading.Barrier(2)
+        results: list[tuple[uuid.UUID | None, datetime | None]] = []
+        errors: list[Exception] = []
+
+        def confirm(role: str) -> None:
+            session = Session(pg_engine, expire_on_commit=False)
+            try:
+                barrier.wait(timeout=30)
+                user = session.get(User, seed.user_ids_by_role[role])
+                assert user is not None
+                view = IncidentService(session).confirm_impersonation(user, incident_id)
+                results.append((view.impersonation_confirmed_by, view.impersonation_confirmed_at))
+                session.commit()
+            except Exception as exc:
+                errors.append(exc)
+                session.rollback()
+            finally:
+                session.close()
+
+        threads = [threading.Thread(target=confirm, args=(role,)) for role in ("analyst", "lead")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+            assert not thread.is_alive()
+
+        assert errors == []
+        assert len(results) == 2
+        assert results[0] == results[1]
+        confirmer_id, confirmed_at = results[0]
+        assert confirmer_id in (seed.user_ids_by_role["analyst"], seed.user_ids_by_role["lead"])
+        assert confirmed_at is not None
+
+        with Session(pg_engine) as session:
+            audit_rows = list(
+                session.execute(
+                    select(AuditLog).where(
+                        AuditLog.action == "incident.impersonation_confirmed",
+                        AuditLog.target == str(incident_id),
+                    )
+                ).scalars()
+            )
+            payloads = list(
+                session.execute(
+                    select(Outbox.payload)
+                    .where(Outbox.event_type == "incident.updated")
+                    .where(Outbox.payload["incident_id"].astext == str(incident_id))
+                ).scalars()
+            )
+            incident_events = list(
+                session.execute(select(IncidentEventRow).where(IncidentEventRow.incident_id == incident_id)).scalars()
+            )
+            stored = session.get(Incident, incident_id)
+            assert stored is not None
+            stored_confirmed_at = stored.impersonation_confirmed_at
+            stored_confirmed_by = stored.impersonation_confirmed_by
+        assert len(audit_rows) == 1
+        assert audit_rows[0].actor_id == confirmer_id == stored_confirmed_by
+        assert [parse_incident_event(payload).change for payload in payloads] == [IncidentChange.CONFIRMED]
+        assert incident_events == []
+        assert stored_confirmed_at == confirmed_at
 
 
 @DB_REQUIRED

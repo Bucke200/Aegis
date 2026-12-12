@@ -38,6 +38,7 @@ class IncidentChange(StrEnum):
     CREATED = "created"
     RESCORED = "rescored"
     STATUS = "status"
+    CONFIRMED = "confirmed"
     ASSIGNED = "assigned"
     NOTE = "note"
     MERGED = "merged"

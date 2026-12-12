@@ -23,12 +23,19 @@ def test_change_values_match_the_contract() -> None:
         "created",
         "rescored",
         "status",
+        "confirmed",
         "assigned",
         "note",
         "merged",
         "capture",
         "source_removed",
     }
+
+
+def test_parse_incident_event_accepts_confirmed() -> None:
+    event = parse_incident_event({"schema": 2, "incident_id": str(uuid.uuid4()), "change": "confirmed", "vip_ids": []})
+
+    assert event.change is IncidentChange.CONFIRMED
 
 
 def test_trigger_values_match_the_contract() -> None:

@@ -285,7 +285,9 @@ class IncidentService:
 
         return self._enrich([incident], scoped_vip_ids(self.session, user))[0]
 
-    def _scoped_incident(self, incident_id: uuid.UUID, scopes: set[uuid.UUID] | None) -> Incident:
+    def _scoped_incident(
+        self, incident_id: uuid.UUID, scopes: set[uuid.UUID] | None, *, for_update: bool = False
+    ) -> Incident:
         """Return the incident if the caller may see it.
 
         A missing incident and an incident outside the caller's scope raise
@@ -293,7 +295,15 @@ class IncidentService:
         incident ids exist. The real reason is logged server-side.
         """
 
-        incident = self.session.get(Incident, incident_id)
+        if for_update:
+            incident = self.session.execute(
+                select(Incident)
+                .where(Incident.id == incident_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+        else:
+            incident = self.session.get(Incident, incident_id)
         if incident is None:
             _log.warning("incident_not_found", incident_id=str(incident_id), reason="missing")
             raise IncidentNotFoundError(f"incident {incident_id} not found")
@@ -428,10 +438,13 @@ class IncidentService:
 
         Confirmation is recorded once: a repeat confirm keeps the first
         confirmer and timestamp and writes neither a second audit row nor a
-        second update event.
+        second update event. Concurrent confirms are serialized by locking
+        the incident row, so the loser re-reads the confirmed state and is a
+        no-op. The ``confirmed`` change is payload-only (an outbox event);
+        confirmation writes no ``incident_events`` row.
         """
 
-        incident = self.get_incident(user, incident_id)
+        incident = self._scoped_incident(incident_id, scoped_vip_ids(self.session, user), for_update=True)
         if user.role not in EDIT_ROLES:
             raise InvalidTransitionError("viewers cannot confirm impersonation")
         if incident.subject_type is not IncidentSubject.ACCOUNT:
@@ -452,7 +465,7 @@ class IncidentService:
                 },
                 actor_id=user.id,
             )
-            self._publish_update(incident, IncidentChange.STATUS, actor_id=user.id)
+            self._publish_update(incident, IncidentChange.CONFIRMED, actor_id=user.id)
         return self.view_for(user, incident)
 
     def transition_status(
