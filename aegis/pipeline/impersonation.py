@@ -489,6 +489,7 @@ def official_profile_job(official: OfficialAccount) -> MediaJob:
 
 
 RECOMPUTE_CHUNK_SIZE = 100
+OFFICIAL_EMBEDDING_FAILURE_CAP = 3
 
 
 def _job_subject_key(job: MediaJob) -> tuple[uuid.UUID | None, uuid.UUID | None]:
@@ -570,8 +571,17 @@ def batch_recompute_vip(session: Session, vip_id: uuid.UUID) -> list[MediaJob]:
         if _official_stampable(official):
             if official.profile_refreshed_at is None:
                 official.profile_refreshed_at = batch_now
+                official.embedding_failures = 0
             continue
         if official.avatar_embedding is None or official.bio_embedding is None:
+            if official.embedding_failures >= OFFICIAL_EMBEDDING_FAILURE_CAP:
+                log.warning(
+                    "official_embedding_attempts_exhausted",
+                    official_account_id=str(official.id),
+                    vip_id=str(vip_id),
+                    failures=official.embedding_failures,
+                )
+                continue
             official_job = official_profile_job(official)
             key = _job_subject_key(official_job)
             if key not in seen_jobs:

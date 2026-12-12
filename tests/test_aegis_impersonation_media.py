@@ -317,12 +317,127 @@ async def test_official_failed_bio_does_not_stamp_refreshed_at(pg_engine) -> Non
             assert row.avatar_embedding is not None
             assert row.bio_embedding is None
             assert row.profile_refreshed_at == prior
+            assert row.embedding_failures == 1
+            assert row.embedding_last_attempt_at is not None
         assert len(published) == 1
         assert published[0].avatar_ready is True
         assert published[0].bio_ready is False
+
+        recovered: list[AccountEmbeddedEvent] = []
+        recovery_service = _service(pg_engine, FakeFetcher(), storage, recovered)
+        await recovery_service.handle(
+            {
+                "schema": 1,
+                "kind": "account_profile",
+                "official_account_id": str(official_id),
+                "url": "",
+                "media_type": "image",
+            }
+        )
+        with Session(pg_engine) as session:
+            row = session.get(OfficialAccount, official_id)
+            assert row is not None
+            assert row.bio_embedding is not None
+            assert row.embedding_failures == 0
+            assert row.profile_refreshed_at is not None
+            assert row.profile_refreshed_at > prior
     finally:
         with Session(pg_engine) as session:
             _cleanup(session, [], vip_ids)
+
+
+@DB_REQUIRED
+def test_official_embedding_failure_cap_stops_sweep_enqueues(pg_engine) -> None:
+    import asyncio
+    from datetime import UTC, datetime
+
+    from aegis.common.models.collected import AccountVipScore
+    from aegis.common.models.enums import ScoreState
+    from aegis.pipeline.impersonation_jobs import sweep_lagging_vips
+
+    account_ids: list[uuid.UUID] = []
+    vip_ids: list[uuid.UUID] = []
+    with Session(pg_engine) as session:
+        vip = VIP(name="Asha Example")
+        session.add(vip)
+        session.flush()
+        vip_ids.append(vip.id)
+        official = OfficialAccount(
+            vip_id=vip.id,
+            source=Source.X,
+            platform_account_id=f"official-{uuid.uuid4().hex[:8]}",
+            handle="asha_example",
+            bio=None,
+            avatar_object_key="reference/missing.png",
+        )
+        session.add(official)
+        account = Account(
+            source=Source.X,
+            platform_account_id=f"suspect-{uuid.uuid4().hex[:8]}",
+            handle="asha_example",
+            display_name="Asha Example",
+            bio="official bio",
+            avatar_url="https://cdn.example.invalid/a.png",
+            avatar_embedding=[1.0] + [0.0] * 511,
+            bio_embedding=[1.0] + [0.0] * 383,
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+            profile_hash="hash-cap",
+        )
+        session.add(account)
+        session.flush()
+        account_ids.append(account.id)
+        session.add(
+            AccountVipScore(
+                account_id=account.id,
+                vip_id=vip.id,
+                state=ScoreState.SCORED,
+                prescreen_score=0.65,
+                score=0.65,
+                components={"handle": 1.0, "display_name": 1.0, "metadata": 1.0, "avatar": 0.0, "bio": 0.0},
+                profile_hash="hash-cap",
+                vip_config_version=vip.config_version,
+                scored_at=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        )
+        session.commit()
+        official_id = official.id
+        account_id = account.id
+    published_jobs: list = []
+    published_events: list[AccountEmbeddedEvent] = []
+
+    async def publish(job) -> None:
+        published_jobs.append(job)
+
+    service = _service(pg_engine, FakeFetcher(), FakeStorage(), published_events)
+    try:
+        for attempt in (1, 2, 3):
+            before = len(published_jobs)
+            assert asyncio.run(sweep_lagging_vips(publish_job=publish)) >= 1
+            assert len(published_jobs) == before + 1
+            job = published_jobs[-1]
+            assert job.official_account_id == official_id
+            asyncio.run(service.handle(job.model_dump(mode="json", by_alias=True)))
+            with Session(pg_engine) as session:
+                row = session.get(OfficialAccount, official_id)
+                assert row is not None
+                assert row.embedding_failures == attempt
+                assert row.embedding_last_attempt_at is not None
+                assert row.profile_refreshed_at is None
+        before = len(published_jobs)
+        assert asyncio.run(sweep_lagging_vips(publish_job=publish)) >= 1
+        assert len(published_jobs) == before
+        with Session(pg_engine) as session:
+            row = session.get(OfficialAccount, official_id)
+            assert row is not None
+            assert row.embedding_failures == 3
+            assert row.profile_refreshed_at is None
+            scored = session.get(AccountVipScore, (account_id, row.vip_id))
+            assert scored is not None
+            assert scored.state is ScoreState.SCORED
+    finally:
+        with Session(pg_engine) as session:
+            session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_id))
+            _cleanup(session, account_ids, vip_ids)
 
 
 @DB_REQUIRED

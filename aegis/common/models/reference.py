@@ -96,6 +96,8 @@ class OfficialAccount(Base, UUIDPrimaryKeyMixin):
     verified_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     profile_refreshed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    embedding_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    embedding_last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 

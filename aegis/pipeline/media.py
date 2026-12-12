@@ -314,16 +314,21 @@ class MediaService:
                     subject_id=str(subject.subject_id),
                     error_type=type(error).__name__,
                 )
+        avatar_present = bool(subject.avatar_object_key or subject.avatar_url)
+        bio_present = bool(subject.bio)
+        avatar_ready = not avatar_present or (
+            not avatar_failed and avatar_phash is not None and avatar_embedding is not None
+        )
+        bio_ready = not bio_present or bio_embedding is not None
         await asyncio.to_thread(self._store_profile_embeddings, subject, avatar_phash, avatar_embedding, bio_embedding)
+        if subject.official and not (avatar_ready and bio_ready):
+            await asyncio.to_thread(self._record_official_embedding_failure, subject.subject_id)
         if self._publish_account_embedded is not None:
-            avatar_present = bool(subject.avatar_object_key or subject.avatar_url)
-            bio_present = bool(subject.bio)
             event = AccountEmbeddedEvent(
                 account_id=None if subject.official else subject.subject_id,
                 official_account_id=subject.subject_id if subject.official else None,
-                avatar_ready=not avatar_present
-                or (not avatar_failed and avatar_phash is not None and avatar_embedding is not None),
-                bio_ready=not bio_present or bio_embedding is not None,
+                avatar_ready=avatar_ready,
+                bio_ready=bio_ready,
             )
             await self._publish_account_embedded(event)
 
@@ -412,10 +417,12 @@ class MediaService:
         A present component that failed to embed keeps its stored value
         (the ``account.embedded`` event reports it unready, so finalize
         treats the row partial). An official write stamps
-        ``profile_refreshed_at`` only when every present component
-        succeeded (legitimately absent components count as success), so
-        the config sweep can recover rows scored before a *successful*
-        refresh; a partial failure leaves any prior stamp untouched.
+        ``profile_refreshed_at`` and resets ``embedding_failures`` only
+        when every present component succeeded (legitimately absent
+        components count as success), so the config sweep can recover
+        rows scored before a *successful* refresh; a partial failure
+        leaves any prior stamp untouched (the caller records the
+        failure separately).
         """
 
         with self._transaction() as session:
@@ -443,6 +450,24 @@ class MediaService:
             bio_ok = not subject.bio or bio_embedding is not None
             if subject.official and official_row is not None and avatar_ok and bio_ok:
                 official_row.profile_refreshed_at = datetime.now(UTC)
+                official_row.embedding_failures = 0
+            session.flush()
+
+    def _record_official_embedding_failure(self, official_account_id: uuid.UUID) -> None:
+        """Increment the official failure counter in its own committed transaction.
+
+        Runs after the embedding-write transaction and before the
+        embedded event publishes, so the count survives independently
+        of the write outcome; the sweep cap reads it to stop
+        re-enqueueing permanently failing officials.
+        """
+
+        with self._transaction() as session:
+            official_row = session.get(OfficialAccount, official_account_id)
+            if official_row is None:
+                return
+            official_row.embedding_failures = (official_row.embedding_failures or 0) + 1
+            official_row.embedding_last_attempt_at = datetime.now(UTC)
             session.flush()
 
     async def _analyze_after_persist(
