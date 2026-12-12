@@ -319,6 +319,356 @@ def test_leak_pattern_runs_on_ocr_text(pg_engine) -> None:
             session.commit()
 
 
+def _register_phone(session, vip_id: uuid.UUID, value: str):
+    from aegis.api import schemas
+    from aegis.api.services.fingerprints import FingerprintService
+    from aegis.common.models.enums import FingerprintKind
+
+    return FingerprintService(session).register(
+        vip_id, schemas.FingerprintCreate(kind=FingerprintKind.PHONE, value=value)
+    )
+
+
+def _fingerprint_rows(db_session, item_id: uuid.UUID) -> list[Detection]:
+    return list(
+        db_session.execute(
+            select(Detection).where(Detection.item_id == item_id, Detection.detector == "leak_fingerprint_match")
+        ).scalars()
+    )
+
+
+def _assert_no_raw_phone(serialized: str) -> None:
+    for raw in ("98765 43210", "9876543210", "+919876543210", "87654321"):
+        assert raw not in serialized
+
+
+@DB_REQUIRED
+def test_fingerprint_match_linked_item_creates_critical_incident(db_session) -> None:
+    vip, item = _setup(db_session, "asha example call 98765 43210 please")
+    _register_phone(db_session, vip.id, "+91 9876543210")
+
+    context = prepare_analysis(db_session, {"item_id": str(item.id)})
+    assert context is not None
+    assert context.stage1_passes is False
+
+    rows = _fingerprint_rows(db_session, item.id)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.scope is DetectionScope.ITEM
+    assert row.vip_id == vip.id
+    assert row.score == 1.0
+    assert row.label == "mobile"
+    assert row.input_variant is InputVariant.TEXT
+    assert row.details["matched"][0]["vip_id"] == str(vip.id)
+    assert row.details["matched"][0]["kind"] == "phone"
+    _assert_no_raw_phone(json.dumps({"spans": row.spans, "details": row.details}))
+
+    outcome = finalize_analysis(db_session, context)
+    assert outcome.severity == "critical"
+    assert outcome.risk_score == 1.0
+    assert outcome.incident_id is not None
+    incident = db_session.get(Incident, outcome.incident_id)
+    assert incident is not None
+    assert "leak" in incident.threat_types
+    _assert_no_raw_phone(incident.explanation or "")
+    linked = set(
+        db_session.execute(select(IncidentVip.vip_id).where(IncidentVip.incident_id == outcome.incident_id)).scalars()
+    )
+    assert linked == {vip.id}
+
+
+@DB_REQUIRED
+def test_fingerprint_match_nonlinked_victim_gets_incident(db_session) -> None:
+    vip, item = _setup(db_session, "asha example call 9876543210 please")
+    victim = VIP(name="Vip Fingerprint Victim", monitoring_active=False)
+    db_session.add(victim)
+    db_session.flush()
+    _register_phone(db_session, victim.id, "+91 98765-43210")
+
+    context = prepare_analysis(db_session, {"item_id": str(item.id)})
+    assert context is not None
+    assert {link.vip_id for link in context.links} == {vip.id}
+
+    rows = _fingerprint_rows(db_session, item.id)
+    assert len(rows) == 1
+    assert rows[0].vip_id == victim.id
+    _assert_no_raw_phone(json.dumps({"spans": rows[0].spans, "details": rows[0].details}))
+
+    outcome = finalize_analysis(db_session, context)
+    assert outcome.severity == "critical"
+    assert outcome.risk_score == 1.0
+    assert outcome.incident_id is not None
+    incident = db_session.get(Incident, outcome.incident_id)
+    assert incident is not None
+    _assert_no_raw_phone(incident.explanation or "")
+    linked = set(
+        db_session.execute(select(IncidentVip.vip_id).where(IncidentVip.incident_id == outcome.incident_id)).scalars()
+    )
+    assert victim.id in linked
+
+
+@DB_REQUIRED
+def test_fingerprint_match_redelivery_is_idempotent(db_session) -> None:
+    vip, item = _setup(db_session, "asha example call 9876543210 please")
+    _register_phone(db_session, vip.id, "+919876543210")
+
+    first_context = prepare_analysis(db_session, {"item_id": str(item.id)})
+    assert first_context is not None
+    first = finalize_analysis(db_session, first_context)
+    assert first.incident_id is not None
+
+    second_context = prepare_analysis(db_session, {"item_id": str(item.id)})
+    assert second_context is not None
+    second = finalize_analysis(db_session, second_context)
+
+    assert second.incident_id == first.incident_id
+    assert len(_fingerprint_rows(db_session, item.id)) == 1
+    incidents = list(db_session.execute(select(Incident).where(Incident.item_id == item.id)).scalars())
+    assert len(incidents) == 1
+    created = db_session.execute(
+        select(func.count())
+        .select_from(Outbox)
+        .where(Outbox.event_type == "incident.created")
+        .where(Outbox.payload["item_id"].astext == str(item.id))
+    ).scalar_one()
+    assert created == 1
+    linked = list(
+        db_session.execute(select(IncidentVip.vip_id).where(IncidentVip.incident_id == first.incident_id)).scalars()
+    )
+    assert linked == [vip.id]
+
+
+@DB_REQUIRED
+def test_fingerprint_match_detection_deleted_after_fingerprint_removal(db_session) -> None:
+    from aegis.api.services.fingerprints import FingerprintService
+
+    vip, item = _setup(db_session, "asha example call 9876543210 please")
+    fingerprint = _register_phone(db_session, vip.id, "+919876543210")
+    fingerprint_id = fingerprint.id
+
+    first_context = prepare_analysis(db_session, {"item_id": str(item.id)})
+    assert first_context is not None
+    first = finalize_analysis(db_session, first_context)
+    assert first.severity == "critical"
+    assert first.risk_score == 1.0
+    assert first.incident_id is not None
+    rows = _fingerprint_rows(db_session, item.id)
+    assert len(rows) == 1
+    assert rows[0].vip_id == vip.id
+    assert rows[0].spans[0]["category"] == "fingerprint_match"
+
+    FingerprintService(db_session).remove(vip.id, fingerprint_id)
+    db_session.flush()
+
+    second_context = prepare_analysis(db_session, {"item_id": str(item.id)})
+    assert second_context is not None
+    assert _fingerprint_rows(db_session, item.id) == []
+
+    second = finalize_analysis(db_session, second_context)
+    assert second.incident_id == first.incident_id
+    assert second.severity != "critical"
+    assert second.risk_score < 1.0
+    assert _fingerprint_rows(db_session, item.id) == []
+    incident = db_session.get(Incident, first.incident_id)
+    assert incident is not None
+
+
+def _cleanup_fingerprint_rows(pg_engine, vip_id, item_id, account_id, user_id=None) -> None:
+    from sqlalchemy import delete
+
+    from aegis.common.models.collected import AccountVipScore
+
+    with Session(pg_engine) as session:
+        session.rollback()
+        if item_id is not None:
+            session.execute(
+                text("DELETE FROM outbox WHERE payload->>'item_id' = :item_id"),
+                {"item_id": str(item_id)},
+            )
+            session.execute(delete(Detection).where(Detection.item_id == item_id))
+            session.execute(
+                delete(IncidentVip).where(
+                    IncidentVip.incident_id.in_(select(Incident.id).where(Incident.item_id == item_id))
+                )
+            )
+            session.execute(delete(Incident).where(Incident.item_id == item_id))
+            session.execute(delete(ItemVip).where(ItemVip.item_id == item_id))
+            session.execute(delete(Item).where(Item.id == item_id))
+        if account_id is not None:
+            session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_id))
+            session.execute(delete(Account).where(Account.id == account_id))
+        if vip_id is not None:
+            session.execute(
+                text("DELETE FROM outbox WHERE payload->>'vip_id' = :vip_id"),
+                {"vip_id": str(vip_id)},
+            )
+            session.execute(text("DELETE FROM audit_log WHERE target = :vip_id"), {"vip_id": str(vip_id)})
+            session.execute(delete(VIP).where(VIP.id == vip_id))
+        if user_id is not None:
+            session.execute(text("DELETE FROM users WHERE id = :user_id"), {"user_id": str(user_id)})
+        session.commit()
+
+
+@DB_REQUIRED
+def test_fingerprint_match_ocr_variant_coexists_with_text(pg_engine) -> None:
+    from datetime import UTC, datetime
+
+    from aegis.common.models.enums import DiscoveredVia, ItemType, MatchSource
+
+    suffix = uuid.uuid4().hex[:8]
+    vip_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    item_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            vip = VIP(name="OCR Fingerprint VIP")
+            session.add(vip)
+            session.flush()
+            vip_id = vip.id
+            _register_phone(session, vip.id, "+91 98765-43210")
+            account = Account(
+                source=Source.X,
+                platform_account_id=f"ocr-fp-{suffix}",
+                handle="ocr_fp_user",
+                discovered_via=DiscoveredVia.AUTHORED_ITEM,
+            )
+            session.add(account)
+            session.flush()
+            account_id = account.id
+            item = Item(
+                source=Source.X,
+                platform_item_id=f"ocr-fp-{suffix}",
+                dedup_key=uuid.uuid4().hex,
+                item_type=ItemType.POST,
+                account_id=account.id,
+                url="https://example.invalid/ocr-fp",
+                text="call 98765 43210 in text",
+                ocr_text="call 98765 43210 in ocr",
+                collected_at=datetime(2026, 12, 12, tzinfo=UTC),
+                raw={},
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            session.add(ItemVip(item_id=item.id, vip_id=vip.id, match_confidence=1.0, match_source=MatchSource.ALIAS))
+            session.commit()
+
+        worker = AnalysisWorker()
+        text_outcome = asyncio.run(worker.handle({"item_id": str(item_id)}))
+        assert not text_outcome.skipped
+        asyncio.run(worker.handle_media_analyzed({"schema": 1, "item_id": str(item_id), "ocr_text": None}))
+
+        with Session(pg_engine) as session:
+            rows = _fingerprint_rows(session, item_id)
+            assert len(rows) == 2
+            assert {row.input_variant for row in rows} == {InputVariant.TEXT, InputVariant.OCR_TEXT}
+            assert all(row.vip_id == vip_id for row in rows)
+            for row in rows:
+                _assert_no_raw_phone(json.dumps({"spans": row.spans, "details": row.details}))
+            incidents = list(session.execute(select(Incident).where(Incident.item_id == item_id)).scalars())
+            assert len(incidents) == 1
+            assert incidents[0].severity.value == "critical"
+            _assert_no_raw_phone(incidents[0].explanation or "")
+            linked = set(
+                session.execute(select(IncidentVip.vip_id).where(IncidentVip.incident_id == incidents[0].id)).scalars()
+            )
+            assert linked == {vip_id}
+    finally:
+        _cleanup_fingerprint_rows(pg_engine, vip_id, item_id, account_id)
+
+
+@DB_REQUIRED
+def test_fingerprint_register_via_api_then_analyze(pg_engine) -> None:
+    from collections.abc import Iterator
+
+    from fastapi.testclient import TestClient
+
+    from aegis.api.main import app
+    from aegis.api.security import create_access_token
+    from aegis.api.services.users import UserService
+    from aegis.common.db import get_session
+    from aegis.common.models.enums import UserRole
+
+    suffix = uuid.uuid4().hex[:8]
+    alias = f"victim{suffix} person"
+    vip_id: uuid.UUID | None = None
+    user_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    item_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            admin = UserService(session).create_user(
+                email=f"fp-admin-{suffix}@example.test",
+                password="admin-pass",
+                role=UserRole.ADMIN,
+            )
+            user_id = admin.id
+            token = create_access_token(admin.id, admin.role.value)
+            vip = VIP(name=f"Fingerprint API VIP {suffix}")
+            session.add(vip)
+            session.flush()
+            vip_id = vip.id
+            session.add(VipAlias(vip_id=vip.id, alias=alias, kind=AliasKind.NAME, is_ambiguous=False))
+            session.commit()
+
+        def override_session() -> Iterator[Session]:
+            override = Session(bind=pg_engine, expire_on_commit=False)
+            try:
+                yield override
+                override.commit()
+            except Exception:
+                override.rollback()
+                raise
+            finally:
+                override.close()
+
+        app.dependency_overrides[get_session] = override_session
+        try:
+            with TestClient(app) as client:
+                client.headers["Authorization"] = f"Bearer {token}"
+                response = client.post(
+                    f"/vips/{vip_id}/sensitive-fingerprints",
+                    json={"kind": "phone", "value": "+91 98765-43210"},
+                )
+                assert response.status_code == 201
+                _assert_no_raw_phone(response.text)
+        finally:
+            app.dependency_overrides.clear()
+
+        with Session(pg_engine) as session:
+            payload = _payload(f"{alias} call 98765 43210 please")
+            platform_item_id = f"fp-api-{suffix}"
+            payload["platform_item_id"] = platform_item_id
+            payload["dedup_key"] = compute_dedup_key(Source.REPLAY, platform_item_id)
+            normalized = Normalizer().normalize(session, payload)
+            item = session.get(Item, uuid.UUID(normalized.item_id))
+            assert item is not None
+            item_id = item.id
+            account_id = item.account_id
+            resolve_for_item(session, item)
+            session.commit()
+
+        outcome = asyncio.run(AnalysisWorker().handle({"item_id": str(item_id)}))
+        assert not outcome.skipped
+        assert outcome.severity == "critical"
+        assert outcome.risk_score == 1.0
+
+        with Session(pg_engine) as session:
+            rows = _fingerprint_rows(session, item_id)
+            assert len(rows) == 1
+            assert rows[0].vip_id == vip_id
+            _assert_no_raw_phone(json.dumps({"spans": rows[0].spans, "details": rows[0].details}))
+            incident = session.get(Incident, outcome.incident_id) if outcome.incident_id is not None else None
+            assert incident is not None
+            _assert_no_raw_phone(incident.explanation or "")
+            linked = set(
+                session.execute(select(IncidentVip.vip_id).where(IncidentVip.incident_id == incident.id)).scalars()
+            )
+            assert linked == {vip_id}
+    finally:
+        _cleanup_fingerprint_rows(pg_engine, vip_id, item_id, account_id, user_id=user_id)
+
+
 def _make_item(db_session: Session, text: str, run_id: str, index: int) -> Item:
     payload = _payload(text)
     platform_item_id = f"analysis-cache-{run_id}-{index}"

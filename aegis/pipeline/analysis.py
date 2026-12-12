@@ -63,6 +63,11 @@ from aegis.common.topology import (
     MEDIA_ANALYZED,
     declare_topology,
 )
+from aegis.detectors.fingerprint_match import (
+    LEAK_FINGERPRINT_DETECTOR,
+    LEAK_FINGERPRINT_MODEL_VERSION,
+    match_fingerprints,
+)
 from aegis.detectors.impersonation.prescreen import (
     PrescreenCacheEntry,
     clear_prescreen_cache,
@@ -71,7 +76,7 @@ from aegis.detectors.impersonation.prescreen import (
     store_prescreen_cache_entries,
 )
 from aegis.detectors.intent import INTENT_DETECTOR, IntentClassifier, OpenAICompatibleClient, run_stage2
-from aegis.detectors.leak import leak_draft
+from aegis.detectors.leak import extract_leak_findings, leak_draft_from_findings
 from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
 from aegis.detectors.persistence import upsert_detection
 from aegis.detectors.solicitation import SOLICITATION_MODEL_VERSION, solicitation_draft
@@ -91,7 +96,14 @@ from aegis.pipeline.incidents import (
     load_scoring_config,
     upsert_item_incident,
 )
-from aegis.pipeline.scoring import INCIDENT_THRESHOLD, VipLink, score_item, severity_for, severity_rank
+from aegis.pipeline.scoring import (
+    INCIDENT_THRESHOLD,
+    DetectorScore,
+    VipLink,
+    score_item,
+    severity_for,
+    severity_rank,
+)
 
 _MEDIA_OCR_LOCK = text("SELECT pg_advisory_lock(hashtext(:lock_key))")
 _MEDIA_OCR_UNLOCK = text("SELECT pg_advisory_unlock(hashtext(:lock_key))")
@@ -218,6 +230,57 @@ def _vip_links(session: Session, item_id: uuid.UUID) -> list[VipLink]:
     return links
 
 
+def _extended_links(
+    session: Session,
+    links: list[VipLink],
+    scores: list[DetectorScore],
+) -> list[VipLink]:
+    existing = {link.vip_id for link in links}
+    extended = list(links)
+    fingerprint_vip_ids = sorted(
+        {
+            score.vip_id
+            for score in scores
+            if score.detector == LEAK_FINGERPRINT_DETECTOR and score.vip_id is not None and score.vip_id not in existing
+        },
+        key=str,
+    )
+    for vip_id in fingerprint_vip_ids:
+        vip = session.get(VIP, vip_id)
+        if vip is None:
+            continue
+        extended.append(
+            VipLink(
+                vip_id=vip.id,
+                sensitivity=vip.sensitivity.value,
+                match_confidence=1.0,
+                name=vip.name,
+                config_version=vip.config_version,
+                monitoring_active=True,
+            )
+        )
+    return extended
+
+
+def _delete_stale_fingerprint_detection(
+    session: Session,
+    item_id: uuid.UUID,
+    *,
+    input_variant: InputVariant,
+) -> None:
+    row = session.execute(
+        select(Detection).where(
+            Detection.item_id == item_id,
+            Detection.detector == LEAK_FINGERPRINT_DETECTOR,
+            Detection.model_version == LEAK_FINGERPRINT_MODEL_VERSION,
+            Detection.input_variant == input_variant,
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        session.delete(row)
+        session.flush()
+
+
 def prepare_analysis(
     session: Session,
     payload: dict[str, Any],
@@ -265,9 +328,26 @@ def prepare_analysis(
     pattern_draft = solicitation_draft(item.text or "", vip_domains)
     if pattern_draft is not None:
         upsert_detection(session, pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
-    leak_pattern_draft = leak_draft(item.text or "")
+    leak_findings = extract_leak_findings(item.text or "")
+    leak_pattern_draft = leak_draft_from_findings(leak_findings)
     if leak_pattern_draft is not None:
         upsert_detection(session, leak_pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
+    fingerprint_match = match_fingerprints(
+        session,
+        leak_findings,
+        input_variant=InputVariant.TEXT,
+        linked_vip_ids=[link.vip_id for link in links],
+    )
+    if fingerprint_match is not None:
+        upsert_detection(
+            session,
+            fingerprint_match.draft,
+            scope=DetectionScope.ITEM,
+            item_id=item.id,
+            vip_id=fingerprint_match.vip_id,
+        )
+    else:
+        _delete_stale_fingerprint_detection(session, item.id, input_variant=InputVariant.TEXT)
     return AnalysisContext(
         item_id=item.id,
         text=item.text or "",
@@ -348,16 +428,17 @@ def finalize_analysis(
 
     scores = detector_scores(session, item.id)
     config = load_scoring_config(session)
+    links = _extended_links(session, context.links, scores)
     result = score_item(
         config,
         scores,
-        context.links,
+        links,
         followers=context.followers,
         engagement_total=context.engagement_total,
     )
     if item.account_id is not None:
         covered: list[tuple[VipLink, Incident]] = []
-        for link in context.links:
+        for link in links:
             account_incident = find_open_account_incident(session, item.account_id, link.vip_id)
             if account_incident is not None:
                 covered.append((link, account_incident))
@@ -374,7 +455,7 @@ def finalize_analysis(
                         trigger=trigger or "item_attached",
                     )
             covered_ids = {link.vip_id for link, _incident in covered}
-            uncovered_ids = {link.vip_id for link in context.links if link.vip_id not in covered_ids}
+            uncovered_ids = {link.vip_id for link in links if link.vip_id not in covered_ids}
             if uncovered_ids:
                 item_incident = session.execute(
                     select(Incident).where(Incident.subject_type == IncidentSubject.ITEM, Incident.item_id == item.id)
@@ -886,9 +967,26 @@ class AnalysisWorker:
         pattern_draft = solicitation_draft(ocr_text, vip_domains, input_variant=InputVariant.OCR_TEXT)
         if pattern_draft is not None:
             upsert_detection(session, pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
-        leak_pattern_draft = leak_draft(ocr_text, input_variant=InputVariant.OCR_TEXT)
+        leak_findings = extract_leak_findings(ocr_text)
+        leak_pattern_draft = leak_draft_from_findings(leak_findings, input_variant=InputVariant.OCR_TEXT)
         if leak_pattern_draft is not None:
             upsert_detection(session, leak_pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
+        fingerprint_match = match_fingerprints(
+            session,
+            leak_findings,
+            input_variant=InputVariant.OCR_TEXT,
+            linked_vip_ids=[link.vip_id for link in links],
+        )
+        if fingerprint_match is not None:
+            upsert_detection(
+                session,
+                fingerprint_match.draft,
+                scope=DetectionScope.ITEM,
+                item_id=item.id,
+                vip_id=fingerprint_match.vip_id,
+            )
+        else:
+            _delete_stale_fingerprint_detection(session, item.id, input_variant=InputVariant.OCR_TEXT)
         aggregate_sha256 = sha256_hex(ocr_text.encode("utf-8"))
         stage2_rows = session.execute(
             select(Detection).where(
