@@ -506,6 +506,83 @@ def test_two_vip_detail_revealable_is_per_entry_and_matched_vip_stripped(
 
 
 @DB_REQUIRED
+def test_legacy_matched_entry_without_vip_uses_detection_rule(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    with Session(pg_engine) as session:
+        item_id = _create_item(session, f"legacy call {PHONE}", 9151, context["created"])
+        incident = _create_incident(session, item_id, context["vip_a"], context["created"])
+        details = {
+            "matched": [
+                {
+                    "kind": "phone",
+                    "salt_id": "t1",
+                    "masked": PHONE_MASKED,
+                    "enc": SERVICE.encrypt(PHONE),
+                }
+            ]
+        }
+        detection = _create_detection(
+            session,
+            context["created"],
+            item_id=item_id,
+            vip_id=context["vip_a"],
+            detector="leak_fingerprint_match",
+            model_version="leak-fingerprint-v1",
+            details=details,
+        )
+        session.commit()
+        incident_id, detection_id = incident.id, detection.id
+
+    granted = _reveal(client, context, "analyst_grant", incident_id, detection_id)
+    assert granted.status_code == 200
+    assert granted.json()["value"] == PHONE
+    denied = _reveal(client, context, "analyst", incident_id, detection_id)
+    assert denied.status_code == 403
+
+
+@DB_REQUIRED
+def test_invalid_matched_entry_vip_fails_closed_with_denial_audit(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    with Session(pg_engine) as session:
+        item_id = _create_item(session, f"invalid vip call {PHONE}", 9152, context["created"])
+        incident = _create_incident(session, item_id, context["vip_a"], context["created"])
+        details = {
+            "matched": [
+                {
+                    "vip_id": "not-a-uuid",
+                    "kind": "phone",
+                    "salt_id": "t1",
+                    "masked": PHONE_MASKED,
+                    "enc": SERVICE.encrypt(PHONE),
+                }
+            ]
+        }
+        detection = _create_detection(
+            session,
+            context["created"],
+            item_id=item_id,
+            vip_id=context["vip_a"],
+            detector="leak_fingerprint_match",
+            model_version="leak-fingerprint-v1",
+            details=details,
+        )
+        session.commit()
+        incident_id, detection_id = incident.id, detection.id
+
+    for role in ("admin", "analyst_grant"):
+        response = _reveal(client, context, role, incident_id, detection_id)
+        assert response.status_code == 403
+        assert PHONE not in response.text
+
+    denials = _denial_audits(pg_engine, context["user_ids"]["admin"])
+    assert len(denials) == 1
+    assert denials[0].details["entry_vip_id"] == "not-a-uuid"
+    assert denials[0].details["reason"] == "invalid_entry_vip_id"
+
+
+@DB_REQUIRED
 def test_no_grant_and_viewer_get_403_before_index(client: TestClient, context: dict[str, Any], pg_engine) -> None:
     incident_id, detection_id, _item_id = _setup_leak(context, pg_engine, seed=9103)
 
