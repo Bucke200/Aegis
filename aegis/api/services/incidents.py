@@ -308,19 +308,36 @@ class IncidentService:
         return incident
 
     def detail(self, user: User, incident_id: uuid.UUID) -> dict[str, Any]:
+        """Return one scoped incident with its detections, history, and notes.
+
+        An account incident shows only the detections recorded for its
+        subject VIP: impersonation detections always carry that VIP, and a
+        detection without one belongs to no subject VIP, so matching the
+        subject VIP strictly keeps another VIP's impersonation evidence for
+        the same suspect account out of this incident for every reader.
+        Item incidents keep their item detections.
+        """
+
         scopes = scoped_vip_ids(self.session, user)
         incident = self._scoped_incident(incident_id, scopes)
         view = self._enrich([incident], scopes)[0]
-        detections = list(
-            self.session.execute(
-                select(Detection).where(
-                    or_(
-                        Detection.item_id == incident.item_id,
-                        Detection.account_id == incident.account_id,
+        if incident.subject_type is IncidentSubject.ACCOUNT:
+            subject_vip_detections = select(Detection).where(
+                Detection.account_id == incident.account_id,
+                Detection.vip_id == incident.subject_vip_id,
+            )
+            detections = list(self.session.execute(subject_vip_detections).scalars())
+        else:
+            detections = list(
+                self.session.execute(
+                    select(Detection).where(
+                        or_(
+                            Detection.item_id == incident.item_id,
+                            Detection.account_id == incident.account_id,
+                        )
                     )
-                )
-            ).scalars()
-        )
+                ).scalars()
+            )
         account_id = incident.account_id
         if account_id is None and incident.item_id is not None:
             item = self.session.get(Item, incident.item_id)

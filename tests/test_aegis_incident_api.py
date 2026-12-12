@@ -22,15 +22,17 @@ from aegis.common.db import get_session
 from aegis.common.events import IncidentChange, parse_incident_event
 from aegis.common.models.collected import Item, ItemVip
 from aegis.common.models.enums import (
+    DetectionScope,
     IncidentEventType,
     IncidentStatus,
     IncidentSubject,
+    InputVariant,
     MatchSource,
     Severity,
     Source,
     UserRole,
 )
-from aegis.common.models.incidents import Incident, IncidentEvent, IncidentItem, IncidentNote, IncidentVip
+from aegis.common.models.incidents import Detection, Incident, IncidentEvent, IncidentItem, IncidentNote, IncidentVip
 from aegis.common.models.ops import Label, Outbox, SuppressionRule, User
 from aegis.common.models.reference import VIP
 from aegis.pipeline.normalizer import Normalizer
@@ -1010,3 +1012,66 @@ def test_account_false_positive_creates_suppression_rule(
     assert rule.scope.value == "account"
     assert rule.expires_at is not None
     assert rule.expires_at > datetime.now(UTC) + timedelta(days=89)
+
+
+@DB_REQUIRED
+def test_account_incident_detail_shows_only_subject_vip_detections(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    with Session(pg_engine) as session:
+        item = _create_item(session, "two vip impersonation item", seed=190)
+        source_item = session.get(Item, item)
+        assert source_item is not None
+        assert source_item.account_id is not None
+        account_id = source_item.account_id
+        incident_a = _create_account_incident(session, account_id, context["vip_a_uuid"])
+        incident_b = _create_account_incident(session, account_id, context["vip_b_uuid"])
+        for vip_uuid_key, name_key, threshold in (
+            ("vip_a_uuid", "vip_a_name", 0.70),
+            ("vip_b_uuid", "vip_b_name", 0.55),
+        ):
+            session.add(
+                Detection(
+                    scope=DetectionScope.ACCOUNT,
+                    account_id=account_id,
+                    vip_id=context[vip_uuid_key],
+                    detector="impersonation",
+                    model_version="impersonation-v1",
+                    input_variant=InputVariant.TEXT,
+                    score=0.90,
+                    label="impersonation",
+                    spans=[{"text": context[name_key]}],
+                    details={"threshold": threshold, "vip_name": context[name_key]},
+                )
+            )
+        session.commit()
+        incident_a_id = str(incident_a.id)
+        incident_b_id = str(incident_b.id)
+
+    lead_detail = client.get(f"/incidents/{incident_a_id}", headers=_auth(context, "lead"))
+    assert lead_detail.status_code == 200, lead_detail.text
+    lead_detections = lead_detail.json()["detections"]
+    assert len(lead_detections) == 1
+    assert lead_detections[0]["detector"] == "impersonation"
+    assert lead_detections[0]["details"]["threshold"] == pytest.approx(0.70)
+    lead_blob = json.dumps(lead_detections)
+    assert context["vip_a_name"] in lead_blob
+    assert context["vip_b_name"] not in lead_blob
+
+    admin_detail = client.get(f"/incidents/{incident_a_id}", headers=_auth(context, "admin"))
+    assert admin_detail.status_code == 200, admin_detail.text
+    admin_detections = admin_detail.json()["detections"]
+    assert len(admin_detections) == 1
+    assert admin_detections[0]["details"]["threshold"] == pytest.approx(0.70)
+    admin_blob = json.dumps(admin_detections)
+    assert context["vip_a_name"] in admin_blob
+    assert context["vip_b_name"] not in admin_blob
+
+    admin_b_detail = client.get(f"/incidents/{incident_b_id}", headers=_auth(context, "admin"))
+    assert admin_b_detail.status_code == 200, admin_b_detail.text
+    admin_b_detections = admin_b_detail.json()["detections"]
+    assert len(admin_b_detections) == 1
+    assert admin_b_detections[0]["details"]["threshold"] == pytest.approx(0.55)
+    admin_b_blob = json.dumps(admin_b_detections)
+    assert context["vip_b_name"] in admin_b_blob
+    assert context["vip_a_name"] not in admin_b_blob
