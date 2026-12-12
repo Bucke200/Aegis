@@ -130,6 +130,7 @@ def test_rescored_fires_only_on_upward_crossing(previous: str | None, severity: 
     "change",
     [
         IncidentChange.STATUS,
+        IncidentChange.CONFIRMED,
         IncidentChange.ASSIGNED,
         IncidentChange.NOTE,
         IncidentChange.MERGED,

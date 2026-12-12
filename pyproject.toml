@@ -40,6 +40,7 @@ dependencies = [
     "python-multipart>=0.0.20,<1",
     "reportlab>=4.2,<5",
     "confusable-homoglyphs>=3.3,<4",
+    "filetype>=1.2,<2",
 ]
 
 [project.scripts]
@@ -68,7 +69,6 @@ analysis = [
     "scikit-learn>=1.6,<2",
 ]
 media = [
-    "filetype>=1.2,<2",
     "imagehash>=4.3,<5",
     "open-clip-torch>=2.29,<3",
     "paddleocr>=2.9,<3",
@@ -89,7 +89,6 @@ dev = [
     "respx>=0.22,<1",
     "pytest-timeout>=2.4.0",
     "aiosmtpd>=1.4.6",
-    "filetype>=1.2,<2",
 ]
 
 [tool.hatch.build.targets.wheel]

@@ -153,6 +153,10 @@ class Incident(Base, UUIDPrimaryKeyMixin):
         ForeignKey("incidents.id", ondelete="SET NULL"), nullable=True
     )
     below_threshold: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    impersonation_confirmed_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    impersonation_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False

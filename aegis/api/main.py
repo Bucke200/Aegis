@@ -27,6 +27,7 @@ from aegis.api.services.incidents import (
     MergeReadOnlyError,
     OutcomeRequiredError,
 )
+from aegis.api.services.reports import ReportIntegrityError, ReportNotReadyError
 from aegis.api.services.users import (
     DuplicateSlackUserIdError,
     DuplicateUserError,
@@ -129,6 +130,14 @@ def create_app() -> FastAPI:
     @app.exception_handler(EvidenceEmptyError)
     async def _evidence_empty(request: Request, exc: EvidenceEmptyError) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": "incident has no evidence to export"})
+
+    @app.exception_handler(ReportNotReadyError)
+    async def _report_not_ready(request: Request, exc: ReportNotReadyError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": "report package is not available"})
+
+    @app.exception_handler(ReportIntegrityError)
+    async def _report_integrity(request: Request, exc: ReportIntegrityError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": "stored evidence does not match its recorded SHA-256"})
 
     @app.exception_handler(InvalidTransitionError)
     async def _invalid_transition(request: Request, exc: InvalidTransitionError) -> JSONResponse:

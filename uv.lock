@@ -14,6 +14,7 @@ dependencies = [
     { name = "confusable-homoglyphs" },
     { name = "datasketch" },
     { name = "fastapi" },
+    { name = "filetype" },
     { name = "httpcore" },
     { name = "httpx" },
     { name = "idna" },
@@ -55,7 +56,6 @@ collectors = [
 dev = [
     { name = "aiosmtpd" },
     { name = "coverage" },
-    { name = "filetype" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -66,7 +66,6 @@ dev = [
     { name = "tornado" },
 ]
 media = [
-    { name = "filetype" },
     { name = "imagehash" },
     { name = "open-clip-torch" },
     { name = "paddleocr" },
@@ -83,6 +82,7 @@ requires-dist = [
     { name = "confusable-homoglyphs", specifier = ">=3.3,<4" },
     { name = "datasketch", specifier = ">=1.6,<2" },
     { name = "fastapi", specifier = ">=0.115,<1" },
+    { name = "filetype", specifier = ">=1.2,<2" },
     { name = "httpcore", specifier = ">=1.0.9,<2" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "idna", specifier = ">=3.7,<4" },
@@ -122,7 +122,6 @@ collectors = [
 dev = [
     { name = "aiosmtpd", specifier = ">=1.4.6" },
     { name = "coverage", specifier = ">=7.6,<8" },
-    { name = "filetype", specifier = ">=1.2,<2" },
     { name = "mypy", specifier = ">=1.14,<2" },
     { name = "pytest", specifier = ">=8.3,<10" },
     { name = "pytest-asyncio", specifier = ">=0.25,<2" },
@@ -133,7 +132,6 @@ dev = [
     { name = "tornado", specifier = ">=6.4,<7" },
 ]
 media = [
-    { name = "filetype", specifier = ">=1.2,<2" },
     { name = "imagehash", specifier = ">=4.3,<5" },
     { name = "open-clip-torch", specifier = ">=2.29,<3" },
     { name = "paddleocr", specifier = ">=2.9,<3" },

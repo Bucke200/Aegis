@@ -238,6 +238,8 @@ class IncidentRead(BaseModel):
     below_threshold: bool
     merged_into_id: uuid.UUID | None
     predecessor_id: uuid.UUID | None = None
+    impersonation_confirmed_by: uuid.UUID | None = None
+    impersonation_confirmed_at: datetime | None = None
     author_impersonation_pending: bool = False
     created_at: datetime
     updated_at: datetime

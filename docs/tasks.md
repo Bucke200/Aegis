@@ -265,7 +265,7 @@ Ordering principle: build a thin end-to-end slice first. The slice is replay dat
   - Done when: impersonation precision and recall on the synthetic and golden sets meet targets, and the analysis worker's throughput is unchanged with impersonation enabled
   - _Requirements: 6.1, 6.3, 6.4, 6.5, 6.7, 1.2_
 
-- [ ] 13.3 Generate the report package
+- [x] 13.3 Generate the report package
   - Produce a PDF plus artifacts showing the official and suspect profiles side by side, available after an analyst confirms
   - _Requirements: 6.6_
 
