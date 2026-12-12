@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -12,8 +13,9 @@ from typing import Any
 from sqlalchemy import case, literal, or_, select, tuple_
 from sqlalchemy.orm import Session
 
-from aegis.api.dependencies import scoped_vip_ids
+from aegis.api.dependencies import can_reveal_sensitive, scoped_vip_ids
 from aegis.common.audit import record
+from aegis.common.encryption import EncryptionError, EncryptionKeyService, get_encryption_service
 from aegis.common.events import IncidentChange, build_incident_event
 from aegis.common.logging import get_logger
 from aegis.common.masking import redact_vip_names, scoped_vip_names
@@ -23,6 +25,7 @@ from aegis.common.models.enums import (
     IncidentOutcome,
     IncidentStatus,
     IncidentSubject,
+    InputVariant,
     LabelKind,
     ScoreState,
     SuppressionScope,
@@ -75,6 +78,18 @@ class MergeReadOnlyError(ValueError):
     """Raised when changing a merged (read-only) incident."""
 
 
+class RevealNotFoundError(LookupError):
+    """Raised when a detection or finding is missing or not attached."""
+
+
+class RevealForbiddenError(PermissionError):
+    """Raised when the caller holds no reveal grant for the detection."""
+
+
+class RevealIntegrityError(ValueError):
+    """Raised when an encrypted finding cannot be decrypted."""
+
+
 @dataclass
 class IncidentFilters:
     severity: list[str] = field(default_factory=list)
@@ -120,11 +135,69 @@ class AttachedItemView:
     item_incident_id: uuid.UUID | None
 
 
+@dataclass(frozen=True)
+class DetectionView:
+    """A detection as one caller may see it, encrypted values stripped."""
+
+    id: uuid.UUID
+    detector: str
+    model_version: str
+    input_variant: InputVariant
+    score: float
+    label: str | None
+    spans: list[Any]
+    details: dict[str, Any]
+    revealable: bool
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class RevealResult:
+    """One revealed sensitive value with its masked preview."""
+
+    value: str
+    masked: str
+    category: str
+
+
+def _sanitize_details(details: Any) -> dict[str, Any]:
+    """Deep-copy detection details with encrypted envelopes removed."""
+
+    if not isinstance(details, dict):
+        return {}
+    copied = copy.deepcopy(details)
+
+    def strip(value: Any) -> None:
+        if isinstance(value, dict):
+            value.pop("enc", None)
+            for nested in value.values():
+                strip(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                strip(nested)
+
+    strip(copied)
+    return copied
+
+
+def _reveal_entries(details: Any) -> list[Any]:
+    if not isinstance(details, dict):
+        return []
+    findings = details.get("findings")
+    if isinstance(findings, list):
+        return findings
+    matched = details.get("matched")
+    if isinstance(matched, list):
+        return matched
+    return []
+
+
 class IncidentService:
     """Read and workflow operations over incidents, scoped to the caller."""
 
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, encryption: EncryptionKeyService | None = None) -> None:
         self.session = session
+        self.encryption = encryption
 
     def _scope_condition(self, scopes: set[uuid.UUID] | None) -> Any:
         if scopes is None:
@@ -319,6 +392,109 @@ class IncidentService:
             raise IncidentNotFoundError(f"incident {incident_id} not found")
         return incident
 
+    def _reveal_allowed(self, user: User, detection: Detection, incident_vip_ids: list[uuid.UUID]) -> bool:
+        if user.role is UserRole.VIEWER:
+            return False
+        if user.role is UserRole.ADMIN:
+            return True
+        if detection.vip_id is not None:
+            return can_reveal_sensitive(self.session, user, detection.vip_id)
+        return any(can_reveal_sensitive(self.session, user, vip_id) for vip_id in incident_vip_ids)
+
+    def _detection_view(self, user: User, detection: Detection, incident_vip_ids: list[uuid.UUID]) -> DetectionView:
+        entries = _reveal_entries(detection.details)
+        has_encrypted = any(isinstance(entry, dict) and isinstance(entry.get("enc"), dict) for entry in entries)
+        revealable = bool(has_encrypted and self._reveal_allowed(user, detection, incident_vip_ids))
+        return DetectionView(
+            id=detection.id,
+            detector=detection.detector,
+            model_version=detection.model_version,
+            input_variant=detection.input_variant,
+            score=detection.score,
+            label=detection.label,
+            spans=list(detection.spans or []),
+            details=_sanitize_details(detection.details),
+            revealable=revealable,
+            created_at=detection.created_at,
+        )
+
+    @staticmethod
+    def _detection_attached(incident: Incident, detection: Detection) -> bool:
+        if incident.subject_type is IncidentSubject.ACCOUNT:
+            return detection.account_id == incident.account_id and detection.vip_id == incident.subject_vip_id
+        return (incident.item_id is not None and detection.item_id == incident.item_id) or (
+            incident.account_id is not None and detection.account_id == incident.account_id
+        )
+
+    def reveal(self, user: User, incident_id: uuid.UUID, detection_id: uuid.UUID, finding_index: int) -> RevealResult:
+        """Reveal one encrypted finding after scope, grant, and index checks.
+
+        Existence, attachment, and scope are answered first with the detail
+        route's generic 404, then the per-VIP reveal grant with 403, then the
+        finding index with 404, and only then decryption failures with a
+        generic 409, so probing cannot distinguish the cases. Every
+        successful reveal writes an audit row carrying the masked preview
+        only.
+        """
+
+        scopes = scoped_vip_ids(self.session, user)
+        incident = self._scoped_incident(incident_id, scopes)
+        detection = self.session.get(Detection, detection_id)
+        if detection is None or not self._detection_attached(incident, detection):
+            _log.warning("detection_not_found", incident_id=str(incident_id), detection_id=str(detection_id))
+            raise RevealNotFoundError("detection not found")
+        incident_vip_ids = list(
+            self.session.execute(select(IncidentVip.vip_id).where(IncidentVip.incident_id == incident.id)).scalars()
+        )
+        if not self._reveal_allowed(user, detection, incident_vip_ids):
+            _log.warning("detection_reveal_forbidden", incident_id=str(incident_id), detection_id=str(detection_id))
+            raise RevealForbiddenError("insufficient reveal permission")
+        entries = _reveal_entries(detection.details)
+        if finding_index < 0 or finding_index >= len(entries):
+            raise RevealNotFoundError("finding not found")
+        entry = entries[finding_index]
+        if not isinstance(entry, dict) or not isinstance(entry.get("enc"), dict):
+            raise RevealNotFoundError("finding not found")
+        masked_raw = entry.get("masked")
+        masked = masked_raw if isinstance(masked_raw, str) else ""
+        category_raw = entry.get("type") or entry.get("kind") or detection.label or detection.detector
+        category = str(category_raw)
+        service = self.encryption if self.encryption is not None else get_encryption_service()
+        try:
+            value = service.decrypt(entry["enc"])
+        except EncryptionError as error:
+            _log.warning(
+                "detection_reveal_decrypt_failed",
+                incident_id=str(incident_id),
+                detection_id=str(detection_id),
+                finding_index=finding_index,
+            )
+            raise RevealIntegrityError("encrypted value cannot be decrypted") from error
+        record(
+            self.session,
+            action="detection.revealed",
+            target=str(detection.id),
+            details={
+                "incident_id": str(incident.id),
+                "detection_id": str(detection.id),
+                "finding_index": finding_index,
+                "category": category,
+                "masked": masked,
+                "detector": detection.detector,
+            },
+            actor_id=user.id,
+        )
+        self.session.flush()
+        _log.info(
+            "detection_revealed",
+            incident_id=str(incident.id),
+            detection_id=str(detection.id),
+            finding_index=finding_index,
+            category=category,
+            masked=masked,
+        )
+        return RevealResult(value=value, masked=masked, category=category)
+
     def detail(self, user: User, incident_id: uuid.UUID) -> dict[str, Any]:
         """Return one scoped incident with its detections, history, and notes.
 
@@ -422,9 +598,13 @@ class IncidentService:
                 is not None
             )
         setattr(incident, "author_impersonation_pending", author_pending)  # noqa: B010
+        incident_vip_ids = list(
+            self.session.execute(select(IncidentVip.vip_id).where(IncidentVip.incident_id == incident.id)).scalars()
+        )
+        detection_views = [self._detection_view(user, row, incident_vip_ids) for row in detections]
         return {
             "incident": view,
-            "detections": detections,
+            "detections": detection_views,
             "account": account,
             "campaign": campaign,
             "history": history,
