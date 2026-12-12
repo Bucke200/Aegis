@@ -45,6 +45,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import filetype
@@ -406,18 +407,36 @@ class MediaService:
         avatar_embedding: list[float] | None,
         bio_embedding: list[float] | None,
     ) -> None:
+        """Write fresh embeddings; legitimately absent components clear stale values to NULL.
+
+        A present component that failed to embed keeps its stored value
+        (the ``account.embedded`` event reports it unready, so finalize
+        treats the row partial). An official write stamps
+        ``profile_refreshed_at`` so the config sweep can recover rows
+        scored before the refresh.
+        """
+
         with self._transaction() as session:
             account_row = None if subject.official else session.get(Account, subject.subject_id)
             official_row = session.get(OfficialAccount, subject.subject_id) if subject.official else None
             row = official_row if subject.official else account_row
             if row is None:
                 return
-            if avatar_phash is not None:
-                row.avatar_phash = avatar_phash
-            if avatar_embedding is not None:
-                row.avatar_embedding = list(avatar_embedding)
-            if bio_embedding is not None:
-                row.bio_embedding = list(bio_embedding)
+            if subject.avatar_url or subject.avatar_object_key:
+                if avatar_phash is not None:
+                    row.avatar_phash = avatar_phash
+                if avatar_embedding is not None:
+                    row.avatar_embedding = list(avatar_embedding)
+            else:
+                row.avatar_phash = None
+                row.avatar_embedding = None
+            if subject.bio:
+                if bio_embedding is not None:
+                    row.bio_embedding = list(bio_embedding)
+            else:
+                row.bio_embedding = None
+            if subject.official and official_row is not None:
+                official_row.profile_refreshed_at = datetime.now(UTC)
             session.flush()
 
     async def _analyze_after_persist(

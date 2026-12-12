@@ -259,6 +259,7 @@ async def test_official_avatar_from_object_key(pg_engine) -> None:
             assert row.avatar_phash is not None
             assert row.avatar_embedding is not None
             assert row.bio_embedding is not None
+            assert row.profile_refreshed_at is not None
         assert len(published) == 1
         assert published[0].official_account_id == official_id
         assert published[0].account_id is None
@@ -372,6 +373,132 @@ def test_sentence_embedder_lazy_loader_passes_cache_folder(tmp_path: Path, monke
     assert recorded["cache_folder"] == str(tmp_path / "sentence-embedding")
     assert recorded["kwargs"] == {}
     assert vector[:2] == pytest.approx([0.6, 0.8])
+
+
+@DB_REQUIRED
+async def test_profile_job_clears_stale_embeddings_when_both_removed(pg_engine) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from aegis.common.models.collected import AccountVipScore
+    from aegis.common.models.enums import ScoreState
+    from aegis.pipeline.impersonation import recompute_row
+
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    account_ids: list[uuid.UUID] = []
+    vip_ids: list[uuid.UUID] = []
+    avatar_embedding = [1.0] + [0.0] * 511
+    bio_embedding = [0.5, 0.5] + [0.0] * 382
+    with Session(pg_engine) as session:
+        vip = VIP(name="Asha Example")
+        session.add(vip)
+        session.flush()
+        vip_ids.append(vip.id)
+        session.add(
+            OfficialAccount(
+                vip_id=vip.id,
+                source=Source.X,
+                platform_account_id=f"official-{uuid.uuid4().hex[:8]}",
+                handle="asha_example",
+                display_name="Asha Example",
+                bio_embedding=bio_embedding,
+                avatar_phash="f" * 16,
+                avatar_embedding=avatar_embedding,
+                verified_at=now,
+            )
+        )
+        account = Account(
+            source=Source.X,
+            platform_account_id=f"stale-{uuid.uuid4().hex[:8]}",
+            handle="asha_example",
+            display_name="Asha Example",
+            bio="official bio",
+            avatar_url="https://cdn.example.invalid/avatar.png",
+            created_at_platform=now - timedelta(days=10),
+            followers=10,
+            following=500,
+            verified=False,
+            discovered_via=DiscoveredVia.AUTHORED_ITEM,
+        )
+        session.add(account)
+        session.flush()
+        account_ids.append(account.id)
+        account_id = account.id
+        vip_id = vip.id
+        session.add(
+            AccountVipScore(
+                account_id=account.id,
+                vip_id=vip.id,
+                state=ScoreState.SCORED,
+                prescreen_score=0.65,
+                score=0.65,
+                components={
+                    "handle": 1.0,
+                    "display_name": 1.0,
+                    "metadata": 1.0,
+                    "avatar": 0.0,
+                    "bio": 0.0,
+                    "avatar_ready": True,
+                    "bio_ready": True,
+                },
+                profile_hash="hash-stale",
+                vip_config_version=vip.config_version,
+                scored_at=now,
+            )
+        )
+        session.commit()
+    published: list[AccountEmbeddedEvent] = []
+    fetcher = FakeFetcher(result=_fetch_result(_png(), "https://cdn.example.invalid/avatar.png"))
+    service = _service(pg_engine, fetcher, FakeStorage(), published)
+    payload = {
+        "schema": 1,
+        "kind": "account_profile",
+        "account_id": str(account_id),
+        "url": "https://cdn.example.invalid/avatar.png",
+        "media_type": "image",
+    }
+    try:
+        await service.handle(payload)
+        with Session(pg_engine) as session:
+            stored_account = session.get(Account, account_id)
+            assert stored_account is not None
+            assert stored_account.avatar_phash is not None
+            assert stored_account.avatar_embedding is not None
+            assert stored_account.bio_embedding is not None
+            score_row = session.get(AccountVipScore, (account_id, vip_id))
+            assert score_row is not None
+            recompute_row(session, score_row, now=now)
+            session.flush()
+            assert score_row.state is ScoreState.SCORED
+            assert score_row.score == pytest.approx(1.0)
+
+        with Session(pg_engine) as session:
+            stored_account = session.get(Account, account_id)
+            assert stored_account is not None
+            stored_account.avatar_url = None
+            stored_account.bio = None
+            session.commit()
+
+        await service.handle(payload)
+        with Session(pg_engine) as session:
+            stored_account = session.get(Account, account_id)
+            assert stored_account is not None
+            assert stored_account.avatar_phash is None
+            assert stored_account.avatar_embedding is None
+            assert stored_account.bio_embedding is None
+            score_row = session.get(AccountVipScore, (account_id, vip_id))
+            assert score_row is not None
+            recompute_row(session, score_row, now=now)
+            session.flush()
+            assert score_row.state is ScoreState.SCORED
+            assert score_row.score == pytest.approx(0.65)
+            assert score_row.components["avatar"] == 0.0
+            assert score_row.components["bio"] == 0.0
+        assert published[-1].avatar_ready is True
+        assert published[-1].bio_ready is True
+    finally:
+        with Session(pg_engine) as session:
+            session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_id))
+            _cleanup(session, account_ids, vip_ids)
 
 
 @DB_REQUIRED
