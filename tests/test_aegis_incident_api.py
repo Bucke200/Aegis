@@ -6,6 +6,7 @@ import json
 import os
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -29,8 +30,8 @@ from aegis.common.models.enums import (
     Source,
     UserRole,
 )
-from aegis.common.models.incidents import Incident, IncidentEvent, IncidentNote, IncidentVip
-from aegis.common.models.ops import Label, Outbox, User
+from aegis.common.models.incidents import Incident, IncidentEvent, IncidentItem, IncidentNote, IncidentVip
+from aegis.common.models.ops import Label, Outbox, SuppressionRule, User
 from aegis.common.models.reference import VIP
 from aegis.pipeline.normalizer import Normalizer
 from aegis.pipeline.scoring import DetectorScore, VipLink, build_explanation
@@ -836,3 +837,176 @@ def test_source_removed_serializes_on_list_detail_and_mutation_views(
     )
     assert transition.status_code == 200, transition.text
     assert transition.json()["source_removed"] is True
+
+
+@DB_REQUIRED
+def test_account_incident_list_detail_summary_scope_and_language_none(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    with Session(pg_engine) as session:
+        from aegis.common.models.collected import Account
+
+        item_a = _create_item(session, "account incident in scope item", seed=180)
+        source_item = session.get(Item, item_a)
+        assert source_item is not None
+        assert source_item.account_id is not None
+        account = session.get(Account, source_item.account_id)
+        assert account is not None
+        account.bio = "suspect bio"
+        account.followers = 1234
+        account.verified = False
+        account.avatar_object_key = "avatars/suspect.png"
+        account.created_at_platform = datetime(2026, 11, 1, tzinfo=UTC)
+        account.self_labels = ["parody"]
+        account.profile_hash = "hash-api-account"
+        account_incident = _create_account_incident(session, account.id, context["vip_a_uuid"])
+        item_b = _create_item(session, "account incident out of scope item", seed=181)
+        source_b = session.get(Item, item_b)
+        assert source_b is not None
+        assert source_b.account_id is not None
+        out_of_scope = _create_account_incident(session, source_b.account_id, context["vip_b_uuid"])
+        session.commit()
+        account_incident_id = str(account_incident.id)
+        out_of_scope_id = str(out_of_scope.id)
+
+    listed = client.get("/incidents", params={"vip_id": [context["vip_a"]]}, headers=_auth(context, "lead"))
+    assert listed.status_code == 200, listed.text
+    assert account_incident_id in [row["id"] for row in listed.json()["items"]]
+    assert out_of_scope_id not in [row["id"] for row in listed.json()["items"]]
+
+    denied = client.get(f"/incidents/{out_of_scope_id}", headers=_auth(context, "analyst"))
+    assert denied.status_code == 404
+
+    detail = client.get(f"/incidents/{account_incident_id}", headers=_auth(context, "lead"))
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    assert body["incident"]["subject_type"] == "account"
+    assert body["incident"]["language"] is None
+    assert body["incident"]["predecessor_id"] is None
+    assert body["account"]["bio"] == "suspect bio"
+    assert body["account"]["followers"] == 1234
+    assert body["account"]["verified"] is False
+    assert body["account"]["avatar_object_key"] == "avatars/suspect.png"
+    assert body["account"]["self_labels"] == ["parody"]
+    assert body["account"]["created_at_platform"] is not None
+
+    none_listed = client.get(
+        "/incidents",
+        params={"vip_id": [context["vip_a"]], "language": ["none"]},
+        headers=_auth(context, "lead"),
+    )
+    assert none_listed.status_code == 200, none_listed.text
+    assert account_incident_id in [row["id"] for row in none_listed.json()["items"]]
+
+
+@DB_REQUIRED
+def test_merged_hidden_by_default_and_attached_items_present(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    with Session(pg_engine) as session:
+        item_a = _create_item(session, "merged visibility attached item", seed=182)
+        source_item = session.get(Item, item_a)
+        assert source_item is not None
+        assert source_item.account_id is not None
+        account_incident = _create_account_incident(session, source_item.account_id, context["vip_a_uuid"])
+        session.add(IncidentItem(incident_id=account_incident.id, item_id=item_a, item_risk=0.42))
+        item_b = _create_item(session, "merged visibility merged item", seed=183)
+        merged = _create_incident(session, item_b, context["vip_a_uuid"], merged_into_id=account_incident.id)
+        session.add(IncidentItem(incident_id=account_incident.id, item_id=item_b, item_risk=0.6))
+        session.commit()
+        account_id = str(account_incident.id)
+        merged_id = str(merged.id)
+        item_a_id = str(item_a)
+
+    default = client.get("/incidents", params={"vip_id": [context["vip_a"]]}, headers=_auth(context, "lead"))
+    assert default.status_code == 200, default.text
+    assert merged_id not in [row["id"] for row in default.json()["items"]]
+
+    included = client.get(
+        "/incidents",
+        params={"vip_id": [context["vip_a"]], "include_merged": ["true"]},
+        headers=_auth(context, "lead"),
+    )
+    assert included.status_code == 200, included.text
+    assert merged_id in [row["id"] for row in included.json()["items"]]
+
+    detail = client.get(f"/incidents/{account_id}", headers=_auth(context, "lead"))
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    attached = body["attached_items"]
+    assert {row["item"]["id"] for row in attached} == {item_a_id, str(item_b)}
+    by_item = {row["item"]["id"]: row for row in attached}
+    assert by_item[item_a_id]["item_risk"] == pytest.approx(0.42)
+    assert by_item[str(item_b)]["merged_into_id"] == account_id
+    assert by_item[str(item_b)]["item_incident_id"] == merged_id
+    assert body["incident"]["attached_items"] == attached
+
+
+@DB_REQUIRED
+def test_assign_on_merged_rejected(client: TestClient, context: dict[str, Any], pg_engine) -> None:
+    with Session(pg_engine) as session:
+        item_a = _create_item(session, "assign merged placeholder", seed=184)
+        source_item = session.get(Item, item_a)
+        assert source_item is not None
+        assert source_item.account_id is not None
+        account_incident = _create_account_incident(session, source_item.account_id, context["vip_a_uuid"])
+        item_b = _create_item(session, "assign merged item", seed=185)
+        merged = _create_incident(session, item_b, context["vip_a_uuid"], merged_into_id=account_incident.id)
+        session.commit()
+        merged_id = str(merged.id)
+
+    response = client.post(
+        f"/incidents/{merged_id}/assign",
+        json={"assignee_id": context["user_ids"]["analyst"]},
+        headers=_auth(context, "lead"),
+    )
+    assert response.status_code == 409
+
+
+@DB_REQUIRED
+def test_account_false_positive_creates_suppression_rule(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    with Session(pg_engine) as session:
+        item = _create_item(session, "account fp suppression item", seed=186)
+        source_item = session.get(Item, item)
+        assert source_item is not None
+        assert source_item.account_id is not None
+        account_id = source_item.account_id
+        from aegis.common.models.collected import Account
+
+        account = session.get(Account, account_id)
+        assert account is not None
+        account.profile_hash = "hash-fp-api"
+        incident = _create_account_incident(session, account_id, context["vip_a_uuid"])
+        session.commit()
+        incident_id = str(incident.id)
+
+    review = client.post(
+        f"/incidents/{incident_id}/status",
+        json={"status": "under_review"},
+        headers=_auth(context, "analyst"),
+    )
+    assert review.status_code == 200, review.text
+    response = client.post(
+        f"/incidents/{incident_id}/status",
+        json={"status": "false_positive"},
+        headers=_auth(context, "analyst"),
+    )
+    assert response.status_code == 200, response.text
+
+    with Session(pg_engine) as session:
+        rules = list(
+            session.execute(
+                select(SuppressionRule).where(
+                    SuppressionRule.match["account_id"].astext == str(account_id),
+                    SuppressionRule.match["vip_id"].astext == context["vip_a"],
+                )
+            ).scalars()
+        )
+    matching = [rule for rule in rules if rule.match.get("profile_hash") == "hash-fp-api"]
+    assert len(matching) >= 1
+    rule = matching[-1]
+    assert rule.scope.value == "account"
+    assert rule.expires_at is not None
+    assert rule.expires_at > datetime.now(UTC) + timedelta(days=89)
