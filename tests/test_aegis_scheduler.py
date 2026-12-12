@@ -186,6 +186,8 @@ def test_registry_starts_with_the_heartbeat_job() -> None:
         "alerting.digest_hourly",
         "alerting.digest_daily",
         "evidence.source_removed",
+        "impersonation.pending_timeout",
+        "impersonation.config_sweep",
     ]
     assert JOBS[0].schedule == Every(60.0)
     assert JOBS[0].timeout_seconds > 0

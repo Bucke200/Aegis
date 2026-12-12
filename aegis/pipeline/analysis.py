@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -38,21 +38,49 @@ from sqlalchemy.orm import Session
 
 from aegis.common.config import get_settings
 from aegis.common.db import get_engine, session_scope
-from aegis.common.events import MediaJob, MediaJobKind, parse_config_changed, parse_media_analyzed
+from aegis.common.events import (
+    MediaJob,
+    MediaJobKind,
+    parse_account_embedded,
+    parse_config_changed,
+    parse_media_analyzed,
+)
 from aegis.common.llm_budget import BudgetExhaustedError, charge_tokens
 from aegis.common.logging import configure_logging, get_logger
 from aegis.common.messaging import PermanentMessageError, Producer, QueueConsumer, broker_channel, decode_message
 from aegis.common.models.collected import Account, Item, ItemVip
 from aegis.common.models.enums import DetectionScope, InputVariant, MediaType, Source
 from aegis.common.models.incidents import Detection
-from aegis.common.models.reference import VIP
+from aegis.common.models.reference import VIP, OfficialAccount, VipDomain
 from aegis.common.storage import sha256_hex
-from aegis.common.topology import CONFIG_RECOMPUTE, ITEMS_NORMALIZED, MEDIA_ANALYZE, MEDIA_ANALYZED, declare_topology
+from aegis.common.topology import (
+    ACCOUNT_EMBEDDED,
+    CONFIG_RECOMPUTE,
+    ITEMS_NORMALIZED,
+    MEDIA_ANALYZE,
+    MEDIA_ANALYZED,
+    declare_topology,
+)
+from aegis.detectors.impersonation.prescreen import (
+    PrescreenCacheEntry,
+    clear_prescreen_cache,
+    note_profile_job_published,
+    run_prescreen,
+    store_prescreen_cache_entries,
+)
 from aegis.detectors.intent import INTENT_DETECTOR, IntentClassifier, OpenAICompatibleClient, run_stage2
 from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
 from aegis.detectors.persistence import upsert_detection
+from aegis.detectors.solicitation import SOLICITATION_MODEL_VERSION, solicitation_draft
 from aegis.detectors.text import DetectionDraft, run_stage1
 from aegis.detectors.toxicity import ToxicityScorer, get_toxicity_scorer
+from aegis.pipeline.impersonation import (
+    batch_recompute_vip,
+    finalize_account,
+    reevaluate_vip_threshold,
+    refresh_vip_components,
+    vip_advisory_lock,
+)
 from aegis.pipeline.incidents import (
     IncidentBuild,
     detector_scores,
@@ -126,6 +154,8 @@ class AnalysisContext:
     engagement_total: int
     rescore: bool
     stage1_passes: bool
+    account_profile_jobs: list[MediaJob] = field(default_factory=list)
+    prescreen_cache_entries: tuple[PrescreenCacheEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -177,6 +207,8 @@ def _vip_links(session: Session, item_id: uuid.UUID) -> list[VipLink]:
                 sensitivity=vip.sensitivity.value,
                 match_confidence=row.match_confidence,
                 name=vip.name,
+                config_version=vip.config_version,
+                monitoring_active=vip.monitoring_active,
             )
         )
     return links
@@ -206,6 +238,29 @@ def prepare_analysis(
         upsert_detection(session, draft, scope=DetectionScope.ITEM, item_id=item.id)
 
     account = session.get(Account, item.account_id) if item.account_id else None
+    account_profile_jobs: list[MediaJob] = []
+    prescreen_cache_entries: tuple[PrescreenCacheEntry, ...] = ()
+    if account is not None:
+        vip_states = {
+            link.vip_id: (link.config_version, link.monitoring_active)
+            for link in links
+            if link.config_version is not None
+        }
+        outcome = run_prescreen(session, account, [link.vip_id for link in links], vip_states=vip_states or None)
+        account_profile_jobs = outcome.jobs
+        prescreen_cache_entries = outcome.cache_entries
+    vip_domains: dict[uuid.UUID, frozenset[str]] = {}
+    if links:
+        domain_rows = session.execute(
+            select(VipDomain).where(VipDomain.vip_id.in_([link.vip_id for link in links]))
+        ).scalars()
+        grouped: dict[uuid.UUID, set[str]] = {link.vip_id: set() for link in links}
+        for row in domain_rows:
+            grouped.setdefault(row.vip_id, set()).add(row.domain)
+        vip_domains = {vip_id: frozenset(domains) for vip_id, domains in grouped.items()}
+    pattern_draft = solicitation_draft(item.text or "", vip_domains)
+    if pattern_draft is not None:
+        upsert_detection(session, pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
     return AnalysisContext(
         item_id=item.id,
         text=item.text or "",
@@ -215,6 +270,8 @@ def prepare_analysis(
         engagement_total=_engagement_total(item.engagement),
         rescore=bool(payload.get("rescore")),
         stage1_passes=stage1.passes,
+        account_profile_jobs=account_profile_jobs,
+        prescreen_cache_entries=prescreen_cache_entries,
     )
 
 
@@ -226,6 +283,42 @@ def _mark_degraded(session: Session, item_id: uuid.UUID, *, input_variant: Input
     for row in rows:
         row.details = {**(row.details or {}), "degraded": True}
     session.flush()
+
+
+def _merge_stage2_solicitation(session: Session, item_id: uuid.UUID, stage2_detection: DetectionDraft) -> None:
+    solicitation = stage2_detection.details.get("solicitation")
+    if solicitation in (None, "none"):
+        return
+    existing = session.execute(
+        select(Detection).where(
+            Detection.item_id == item_id,
+            Detection.detector == "solicitation",
+            Detection.model_version == SOLICITATION_MODEL_VERSION,
+            Detection.input_variant == stage2_detection.input_variant,
+        )
+    ).scalar_one_or_none()
+    spans: list[dict[str, object]] = []
+    details: dict[str, object] = {}
+    if existing is not None:
+        spans.extend(existing.spans or [])
+        details.update(existing.details or {})
+    spans.extend(stage2_detection.spans or [])
+    details["solicitation"] = solicitation
+    details["source"] = "stage2"
+    upsert_detection(
+        session,
+        DetectionDraft(
+            detector="solicitation",
+            model_version=SOLICITATION_MODEL_VERSION,
+            score=1.0,
+            label=str(solicitation),
+            spans=spans,
+            details=details,
+            input_variant=stage2_detection.input_variant,
+        ),
+        scope=DetectionScope.ITEM,
+        item_id=item_id,
+    )
 
 
 def finalize_analysis(
@@ -242,6 +335,7 @@ def finalize_analysis(
     item = _load_item(session, context.item_id)
     if stage2_detection is not None:
         upsert_detection(session, stage2_detection, scope=DetectionScope.ITEM, item_id=item.id)
+        _merge_stage2_solicitation(session, item.id, stage2_detection)
     if degraded:
         _mark_degraded(session, item.id, input_variant=degraded_variant)
 
@@ -356,9 +450,37 @@ class AnalysisWorker:
         for job in jobs:
             await self.publish_media_job(job)
 
+    async def _publish_account_profile_jobs(self, jobs: list[MediaJob]) -> None:
+        """Publish jobs, then durably mark each suspect enqueue so prescreen gates re-enqueue.
+
+        The marker is written only after the publish confirm returns;
+        a publish failure propagates with no marker, so the next
+        prescreen re-enqueues immediately. Official jobs carry no
+        account and write no marker.
+        """
+
+        if self.publish_media_job is None:
+            return
+        seen: set[tuple[uuid.UUID | None, uuid.UUID | None]] = set()
+        for job in jobs:
+            key = (job.account_id, job.official_account_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            await self.publish_media_job(job)
+            if job.account_id is not None:
+                await asyncio.to_thread(self._note_profile_job_published_sync, job.account_id)
+
+    @staticmethod
+    def _note_profile_job_published_sync(account_id: uuid.UUID) -> None:
+        with session_scope() as session:
+            note_profile_job_published(session, account_id)
+
     async def handle(self, payload: dict[str, Any]) -> AnalysisOutcome:
         await self._fork_media(payload)
         context = await asyncio.to_thread(self._prepare, payload)
+        if context is not None:
+            await self._publish_account_profile_jobs(context.account_profile_jobs)
         if context is None:
             return AnalysisOutcome(
                 item_id=uuid.UUID(str(payload["item_id"])),
@@ -453,6 +575,7 @@ class AnalysisWorker:
                 raise
             try:
                 snapshot = await asyncio.to_thread(self._prepare_media_ocr, event.item_id)
+                await self._publish_account_profile_jobs(snapshot.context.account_profile_jobs)
                 stage2_detection: DetectionDraft | None = None
                 degraded = False
                 degraded_variant: InputVariant | None = None
@@ -489,6 +612,103 @@ class AnalysisWorker:
                     asyncio.to_thread(self._release_media_ocr_lock, connection, event.item_id)
                 )
                 await self._await_task_to_completion(release_task)
+
+    async def handle_account_embedded(self, payload: dict[str, Any]) -> None:
+        """Finalize suspect rows, or refresh a VIP from an official embedding."""
+
+        try:
+            event = parse_account_embedded(payload)
+        except (ValidationError, ValueError) as error:
+            raise PermanentMessageError(f"invalid account embedded payload: {error}") from error
+        if event.account_id is not None:
+            await asyncio.to_thread(
+                self._finalize_account_rows,
+                event.account_id,
+                avatar_ready=event.avatar_ready,
+                bio_ready=event.bio_ready,
+            )
+            return
+        assert event.official_account_id is not None
+        jobs = await asyncio.to_thread(self._refresh_official_vip, event.official_account_id)
+        await self._publish_account_profile_jobs(jobs)
+
+    @staticmethod
+    def _finalize_account_rows(account_id: uuid.UUID, *, avatar_ready: bool = True, bio_ready: bool = True) -> int:
+        with session_scope() as session:
+            return finalize_account(session, account_id, avatar_ready=avatar_ready, bio_ready=bio_ready)
+
+    @staticmethod
+    def _refresh_official_vip(official_account_id: uuid.UUID) -> list[MediaJob]:
+        """Refresh one VIP after an official embedding lands.
+
+        Raises ``RuntimeError`` when the per-VIP advisory lock is held so
+        the queue consumer retries with backoff (a lock holder runs one
+        batch, which the backoff outlasts) and the event lands in the DLQ
+        visibly if retries exhaust, instead of being silently acked.
+        """
+
+        with session_scope() as session:
+            official = session.get(OfficialAccount, official_account_id)
+            if official is None:
+                return []
+            vip_id = official.vip_id
+        with vip_advisory_lock(vip_id) as acquired:
+            if not acquired:
+                raise RuntimeError("vip lock held")
+            with session_scope() as session:
+                return refresh_vip_components(session, vip_id)
+
+    async def handle_config_recompute(self, payload: dict[str, Any]) -> None:
+        """Recompute impersonation scores for a VIP config change; never raises.
+
+        The hourly sweeper recovers any event this handler skips or fails.
+        """
+
+        log = get_logger("analysis-worker")
+        try:
+            event = parse_config_changed(payload)
+        except Exception as error:
+            log.warning("config_recompute_ignored_unparsed", error=str(error))
+            return
+        strategy = recompute_strategy(event.change, event.changed_fields)
+        if strategy == "none":
+            log.info(
+                "config_recompute_noop",
+                vip_id=str(event.vip_id),
+                config_version=event.config_version,
+                change=event.change,
+            )
+            return
+        try:
+            if strategy == "batch":
+                jobs = await asyncio.to_thread(self._batch_recompute_vip, event.vip_id)
+                await self._publish_account_profile_jobs(jobs)
+            else:
+                await asyncio.to_thread(self._threshold_reevaluate_vip, event.vip_id)
+        except Exception as error:
+            log.warning(
+                "config_recompute_failed",
+                vip_id=str(event.vip_id),
+                config_version=event.config_version,
+                change=event.change,
+                error_type=type(error).__name__,
+            )
+
+    @staticmethod
+    def _batch_recompute_vip(vip_id: uuid.UUID) -> list[MediaJob]:
+        with vip_advisory_lock(vip_id) as acquired:
+            if not acquired:
+                return []
+            with session_scope() as session:
+                return batch_recompute_vip(session, vip_id)
+
+    @staticmethod
+    def _threshold_reevaluate_vip(vip_id: uuid.UUID) -> int:
+        with vip_advisory_lock(vip_id) as acquired:
+            if not acquired:
+                return 0
+            with session_scope() as session:
+                return reevaluate_vip_threshold(session, vip_id)
 
     @staticmethod
     async def _await_task_to_completion(task: asyncio.Task[Any]) -> None:
@@ -545,57 +765,89 @@ class AnalysisWorker:
 
     def _prepare_media_ocr(self, item_id: uuid.UUID) -> _MediaOcrSnapshot:
         with session_scope() as session:
-            item = _load_item(session, item_id)
-            links = _vip_links(session, item.id)
-            account = session.get(Account, item.account_id) if item.account_id else None
-            context = AnalysisContext(
-                item_id=item.id,
-                text=item.text or "",
-                vip_names=[link.name or str(link.vip_id) for link in links],
-                links=links,
-                followers=account.followers if account and account.followers else 0,
-                engagement_total=_engagement_total(item.engagement),
-                rescore=True,
-                stage1_passes=False,
-            )
-            ocr_text = item.ocr_text or ""
-            if not ocr_text.strip() or not links:
-                return _MediaOcrSnapshot(
-                    context=context,
-                    ocr_text=ocr_text,
-                    stage1_passes=False,
-                    aggregate_sha256=None,
-                    stage2_already_run=False,
-                )
-            result = run_stage1(
-                ocr_text,
-                None,
-                toxicity_scorer=self.toxicity_scorer,
-                input_variant=InputVariant.OCR_TEXT,
-            )
-            for draft in result.detections:
-                upsert_detection(session, draft, scope=DetectionScope.ITEM, item_id=item.id)
-            aggregate_sha256 = sha256_hex(ocr_text.encode("utf-8"))
-            stage2_rows = session.execute(
-                select(Detection).where(
-                    Detection.item_id == item.id,
-                    Detection.detector == INTENT_DETECTOR,
-                    Detection.input_variant == InputVariant.OCR_TEXT,
-                )
-            ).scalars()
-            stage2_already_run = any((row.details or {}).get("ocr_sha256") == aggregate_sha256 for row in stage2_rows)
+            snapshot = self._prepare_media_ocr_in(session, item_id)
+        store_prescreen_cache_entries(snapshot.context.prescreen_cache_entries)
+        return snapshot
+
+    def _prepare_media_ocr_in(self, session: Session, item_id: uuid.UUID) -> _MediaOcrSnapshot:
+        item = _load_item(session, item_id)
+        links = _vip_links(session, item.id)
+        account = session.get(Account, item.account_id) if item.account_id else None
+        account_profile_jobs: list[MediaJob] = []
+        prescreen_cache_entries: tuple[PrescreenCacheEntry, ...] = ()
+        if account is not None and links:
+            vip_states = {
+                link.vip_id: (link.config_version, link.monitoring_active)
+                for link in links
+                if link.config_version is not None
+            }
+            outcome = run_prescreen(session, account, [link.vip_id for link in links], vip_states=vip_states or None)
+            account_profile_jobs = outcome.jobs
+            prescreen_cache_entries = outcome.cache_entries
+        context = AnalysisContext(
+            item_id=item.id,
+            text=item.text or "",
+            vip_names=[link.name or str(link.vip_id) for link in links],
+            links=links,
+            followers=account.followers if account and account.followers else 0,
+            engagement_total=_engagement_total(item.engagement),
+            rescore=True,
+            stage1_passes=False,
+            account_profile_jobs=account_profile_jobs,
+            prescreen_cache_entries=prescreen_cache_entries,
+        )
+        ocr_text = item.ocr_text or ""
+        if not ocr_text.strip() or not links:
             return _MediaOcrSnapshot(
                 context=context,
                 ocr_text=ocr_text,
-                stage1_passes=result.passes,
-                aggregate_sha256=aggregate_sha256,
-                stage2_already_run=stage2_already_run,
+                stage1_passes=False,
+                aggregate_sha256=None,
+                stage2_already_run=False,
             )
+        result = run_stage1(
+            ocr_text,
+            None,
+            toxicity_scorer=self.toxicity_scorer,
+            input_variant=InputVariant.OCR_TEXT,
+        )
+        for draft in result.detections:
+            upsert_detection(session, draft, scope=DetectionScope.ITEM, item_id=item.id)
+        vip_domains: dict[uuid.UUID, frozenset[str]] = {}
+        domain_rows = session.execute(
+            select(VipDomain).where(VipDomain.vip_id.in_([link.vip_id for link in links]))
+        ).scalars()
+        grouped_domains: dict[uuid.UUID, set[str]] = {link.vip_id: set() for link in links}
+        for row in domain_rows:
+            grouped_domains.setdefault(row.vip_id, set()).add(row.domain)
+        vip_domains = {vip_id: frozenset(domains) for vip_id, domains in grouped_domains.items()}
+        pattern_draft = solicitation_draft(ocr_text, vip_domains, input_variant=InputVariant.OCR_TEXT)
+        if pattern_draft is not None:
+            upsert_detection(session, pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
+        aggregate_sha256 = sha256_hex(ocr_text.encode("utf-8"))
+        stage2_rows = session.execute(
+            select(Detection).where(
+                Detection.item_id == item.id,
+                Detection.detector == INTENT_DETECTOR,
+                Detection.input_variant == InputVariant.OCR_TEXT,
+            )
+        ).scalars()
+        stage2_already_run = any((row.details or {}).get("ocr_sha256") == aggregate_sha256 for row in stage2_rows)
+        return _MediaOcrSnapshot(
+            context=context,
+            ocr_text=ocr_text,
+            stage1_passes=result.passes,
+            aggregate_sha256=aggregate_sha256,
+            stage2_already_run=stage2_already_run,
+        )
 
     def _prepare(self, payload: dict[str, Any]) -> AnalysisContext | None:
         resolver = self.vip_config_cache.get_resolver()
         with session_scope() as session:
-            return prepare_analysis(session, payload, toxicity_scorer=self.toxicity_scorer, resolver=resolver)
+            context = prepare_analysis(session, payload, toxicity_scorer=self.toxicity_scorer, resolver=resolver)
+        if context is not None:
+            store_prescreen_cache_entries(context.prescreen_cache_entries)
+        return context
 
     def _finalize(
         self,
@@ -646,23 +898,61 @@ def invalidate_cache_from_payload(cache: VipConfigCache, payload: dict[str, Any]
         log.warning("config_changed_unparsed", error=str(error))
     finally:
         cache.invalidate()
+        clear_prescreen_cache()
+
+
+STALE_BATCH_FIELDS = frozenset({"aliases", "official_accounts", "reference_media", "name"})
+THRESHOLD_FIELDS = frozenset({"impersonation_threshold"})
+_CHANGE_FIELD_BY_ACTION: dict[str, str] = {
+    "vip.alias_added": "aliases",
+    "vip.alias_removed": "aliases",
+    "vip.official_account_added": "official_accounts",
+    "vip.official_account_removed": "official_accounts",
+    "vip.reference_media_added": "reference_media",
+    "vip.reference_media_removed": "reference_media",
+    "vip.domain_added": "domains",
+    "vip.domain_removed": "domains",
+    "vip.fingerprint_added": "fingerprints",
+    "vip.fingerprint_removed": "fingerprints",
+    "vip.context_keyword_added": "context_keywords",
+    "vip.context_keyword_removed": "context_keywords",
+}
+
+
+def recompute_strategy(change: str, changed_fields: list[str] | None) -> str:
+    """Map a config change to its impersonation recompute strategy from changed fields.
+
+    Precedence is stale-batch over threshold over none. Fields that move
+    pre-screen or final components (aliases, official accounts,
+    reference media, and the VIP name used as a display-name
+    candidate) take the stale batch path; a threshold change alone only
+    re-evaluates stored scores; domains (solicitation applies domain
+    changes at item time, they never move impersonation components),
+    fingerprint, context-keyword, sensitivity, and monitoring changes do
+    not affect impersonation scores. The action string is only a fallback for legacy events that
+    carry no ``changed_fields`` (child-row actions map to their field),
+    so a combined patch actioned ``vip.monitoring_paused`` with a
+    threshold field still takes the threshold path. A bare
+    ``vip.updated`` with no field list conservatively batches.
+    """
+
+    fields = set(changed_fields or [])
+    mapped = _CHANGE_FIELD_BY_ACTION.get(change)
+    if mapped is not None:
+        fields.add(mapped)
+    if fields & STALE_BATCH_FIELDS:
+        return "batch"
+    if fields & THRESHOLD_FIELDS:
+        return "threshold"
+    if changed_fields is None and change == "vip.updated":
+        return "batch"
+    return "none"
 
 
 async def handle_config_recompute(payload: dict[str, Any]) -> None:
-    """Temporary no-op for ``config.recompute`` until WP-25 replaces it; never raises."""
+    """Module-level ``config.recompute`` handler without a media publisher."""
 
-    log = get_logger("analysis-worker")
-    try:
-        event = parse_config_changed(payload)
-    except Exception as error:
-        log.warning("config_recompute_ignored_unparsed", error=str(error))
-        return
-    log.info(
-        "config_recompute_ignored",
-        vip_id=str(event.vip_id),
-        config_version=event.config_version,
-        change=event.change,
-    )
+    await AnalysisWorker().handle_config_recompute(payload)
 
 
 async def start_config_invalidation_consumer(
@@ -753,10 +1043,12 @@ async def run_worker() -> None:
         await start_config_invalidation_consumer(channel, topology.config, worker.vip_config_cache)
         consumer = QueueConsumer(channel, ITEMS_NORMALIZED, handle)
         media_analyzed_consumer = QueueConsumer(channel, MEDIA_ANALYZED, handle_media_analyzed)
-        recompute_consumer = QueueConsumer(channel, CONFIG_RECOMPUTE, handle_config_recompute)
+        recompute_consumer = QueueConsumer(channel, CONFIG_RECOMPUTE, worker.handle_config_recompute)
+        embedded_consumer = QueueConsumer(channel, ACCOUNT_EMBEDDED, worker.handle_account_embedded)
         await consumer.start()
         await media_analyzed_consumer.start()
         await recompute_consumer.start()
+        await embedded_consumer.start()
         log.info("analysis_worker_started")
         await asyncio.Event().wait()
 

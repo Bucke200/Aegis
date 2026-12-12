@@ -39,11 +39,13 @@ class DuplicateVipConfigError(ValueError):
     """Raised when a change would create a duplicate configuration row."""
 
 
-def bump_config_version(session: Session, vip: VIP, change: str) -> None:
+def bump_config_version(session: Session, vip: VIP, change: str, changed_fields: list[str] | None = None) -> None:
     """Increment the VIP config version and enqueue a ``config.changed`` event."""
 
     vip.config_version += 1
-    event = ConfigChangedEvent(vip_id=vip.id, config_version=vip.config_version, change=change)
+    event = ConfigChangedEvent(
+        vip_id=vip.id, config_version=vip.config_version, change=change, changed_fields=changed_fields
+    )
     enqueue(session, CONFIG_CHANGED, event.model_dump(mode="json", by_alias=True))
 
 
@@ -58,6 +60,7 @@ class VipService:
             name=payload.name,
             sensitivity=payload.sensitivity,
             monitoring_active=payload.monitoring_active,
+            impersonation_threshold=payload.impersonation_threshold,
         )
         self.session.add(vip)
         self.session.flush()
@@ -92,6 +95,15 @@ class VipService:
         if payload.sensitivity is not None and payload.sensitivity != vip.sensitivity:
             changes["sensitivity"] = {"from": vip.sensitivity.value, "to": payload.sensitivity.value}
             vip.sensitivity = payload.sensitivity
+        if (
+            payload.impersonation_threshold is not None
+            and payload.impersonation_threshold != vip.impersonation_threshold
+        ):
+            changes["impersonation_threshold"] = {
+                "from": vip.impersonation_threshold,
+                "to": payload.impersonation_threshold,
+            }
+            vip.impersonation_threshold = payload.impersonation_threshold
 
         monitoring_changed = (
             payload.monitoring_active is not None and payload.monitoring_active != vip.monitoring_active
@@ -110,7 +122,7 @@ class VipService:
             action = "vip.monitoring_resumed" if payload.monitoring_active else "vip.monitoring_paused"
         else:
             action = "vip.updated"
-        self._bump(vip, action)
+        self._bump(vip, action, changed_fields=sorted(changes))
         record(self.session, action=action, target=str(vip.id), details=changes)
         self.session.flush()
         return vip
@@ -134,7 +146,7 @@ class VipService:
             self.session.flush()
         except IntegrityError as error:
             raise DuplicateVipConfigError("alias already exists") from error
-        self._bump(vip, "vip.alias_added")
+        self._bump(vip, "vip.alias_added", changed_fields=["aliases"])
         record(
             self.session,
             action="vip.alias_added",
@@ -149,7 +161,7 @@ class VipService:
         if row is None:
             raise VipNotFoundError("alias not found")
         self.session.delete(row)
-        self._bump(vip, "vip.alias_removed")
+        self._bump(vip, "vip.alias_removed", changed_fields=["aliases"])
         record(
             self.session,
             action="vip.alias_removed",
@@ -173,7 +185,7 @@ class VipService:
             self.session.flush()
         except IntegrityError as error:
             raise DuplicateVipConfigError("context keyword already exists") from error
-        self._bump(vip, "vip.context_keyword_added")
+        self._bump(vip, "vip.context_keyword_added", changed_fields=["context_keywords"])
         record(
             self.session,
             action="vip.context_keyword_added",
@@ -188,7 +200,7 @@ class VipService:
         if row is None:
             raise VipNotFoundError("context keyword not found")
         self.session.delete(row)
-        self._bump(vip, "vip.context_keyword_removed")
+        self._bump(vip, "vip.context_keyword_removed", changed_fields=["context_keywords"])
         record(
             self.session,
             action="vip.context_keyword_removed",
@@ -212,7 +224,7 @@ class VipService:
             self.session.flush()
         except IntegrityError as error:
             raise DuplicateVipConfigError("domain already exists") from error
-        self._bump(vip, "vip.domain_added")
+        self._bump(vip, "vip.domain_added", changed_fields=["domains"])
         record(
             self.session,
             action="vip.domain_added",
@@ -231,7 +243,7 @@ class VipService:
         if row is None:
             raise VipNotFoundError("domain not found")
         self.session.delete(row)
-        self._bump(vip, "vip.domain_removed")
+        self._bump(vip, "vip.domain_removed", changed_fields=["domains"])
         record(
             self.session,
             action="vip.domain_removed",
@@ -261,7 +273,7 @@ class VipService:
             self.session.flush()
         except IntegrityError as error:
             raise DuplicateVipConfigError("official account already registered for this source") from error
-        self._bump(vip, "vip.official_account_added")
+        self._bump(vip, "vip.official_account_added", changed_fields=["official_accounts"])
         record(
             self.session,
             action="vip.official_account_added",
@@ -282,7 +294,7 @@ class VipService:
             raise VipNotFoundError("official account not found")
         details = {"source": account.source.value, "handle": account.handle}
         self.session.delete(account)
-        self._bump(vip, "vip.official_account_removed")
+        self._bump(vip, "vip.official_account_removed", changed_fields=["official_accounts"])
         record(
             self.session,
             action="vip.official_account_removed",
@@ -290,8 +302,8 @@ class VipService:
             details=details,
         )
 
-    def _bump(self, vip: VIP, change: str) -> None:
-        bump_config_version(self.session, vip, change)
+    def _bump(self, vip: VIP, change: str, changed_fields: list[str] | None = None) -> None:
+        bump_config_version(self.session, vip, change, changed_fields=changed_fields)
 
     def list_reference_media(self, vip_id: uuid.UUID) -> list[ReferenceMedia]:
         self.get_vip(vip_id)
@@ -324,7 +336,7 @@ class VipService:
         )
         self.session.add(media)
         self.session.flush()
-        self._bump(vip, "vip.reference_media_added")
+        self._bump(vip, "vip.reference_media_added", changed_fields=["reference_media"])
         record(
             self.session,
             action="vip.reference_media_added",
@@ -345,7 +357,7 @@ class VipService:
             raise VipNotFoundError("reference media not found")
         details = {"kind": media.kind.value, "object_key": media.object_key}
         self.session.delete(media)
-        self._bump(vip, "vip.reference_media_removed")
+        self._bump(vip, "vip.reference_media_removed", changed_fields=["reference_media"])
         record(
             self.session,
             action="vip.reference_media_removed",

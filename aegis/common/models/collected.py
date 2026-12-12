@@ -71,6 +71,7 @@ class Account(Base, UUIDPrimaryKeyMixin):
     display_name: Mapped[str | None] = mapped_column(Text)
     bio: Mapped[str | None] = mapped_column(Text)
     bio_embedding: Mapped[list[float] | None] = mapped_column(Vector(384), nullable=True)
+    avatar_url: Mapped[str | None] = mapped_column(Text)
     avatar_object_key: Mapped[str | None] = mapped_column(Text)
     avatar_phash: Mapped[str | None] = mapped_column(Text)
     avatar_embedding: Mapped[list[float] | None] = mapped_column(Vector(512), nullable=True)
@@ -135,6 +136,7 @@ class AccountVipScore(Base):
     components: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     profile_hash: Mapped[str | None] = mapped_column(Text)
     vip_config_version: Mapped[int | None] = mapped_column(Integer)
+    pending_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     scored_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 

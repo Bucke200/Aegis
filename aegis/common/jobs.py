@@ -7,7 +7,7 @@ dotted path, so the scheduler imports the module only when the job runs.
 from __future__ import annotations
 
 from aegis.common.logging import get_logger
-from aegis.common.scheduler import Every, Job
+from aegis.common.scheduler import Every, HourlyAt, Job
 
 HEARTBEAT_INTERVAL_SECONDS = 60.0
 
@@ -53,5 +53,15 @@ JOBS: tuple[Job, ...] = (
         name="evidence.source_removed",
         schedule=Every(300),
         target="aegis.evidence.removal.run_checks",
+    ),
+    Job(
+        name="impersonation.pending_timeout",
+        schedule=Every(60),
+        target="aegis.pipeline.impersonation_jobs.finalize_timed_out_pending",
+    ),
+    Job(
+        name="impersonation.config_sweep",
+        schedule=HourlyAt(7),
+        target="aegis.pipeline.impersonation_jobs.sweep_lagging_vips",
     ),
 )

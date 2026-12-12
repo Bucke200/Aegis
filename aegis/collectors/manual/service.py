@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import uuid
 from collections.abc import Callable
@@ -31,6 +30,7 @@ from aegis.collectors.manual.urls import (
 )
 from aegis.common.config import Settings, get_settings
 from aegis.common.db import session_scope
+from aegis.common.events import MediaJob
 from aegis.common.logging import get_logger
 from aegis.common.messaging import Producer, broker_channel
 from aegis.common.models.collected import Account, Item
@@ -39,7 +39,15 @@ from aegis.common.models.submissions import Submission
 from aegis.common.safe_fetch import BlockedDestinationError, FetchError, SafeFetcher
 from aegis.common.schemas import Author, Collection, Content, ItemV1, load_item
 from aegis.common.text import MAX_EXTRACTED_TEXT_CHARS, strip_control_chars
-from aegis.common.topology import ITEMS_RAW
+from aegis.common.topology import ITEMS_RAW, MEDIA_ANALYZE
+from aegis.detectors.impersonation.prescreen import (
+    PrescreenCacheEntry,
+    alias_token_candidate_vip_ids,
+    compute_profile_hash,
+    note_profile_job_published,
+    run_prescreen,
+    store_prescreen_cache_entries,
+)
 
 SessionScopeFactory = Callable[[], AbstractContextManager[Session]]
 
@@ -122,10 +130,7 @@ class _Snapshot:
     extractor: str | None
     item_dedup_key: str | None
     status: SubmissionStatus
-
-
-def _profile_hash(fields: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
+    vip_id: uuid.UUID | None = None
 
 
 class ManualSubmissionService:
@@ -189,7 +194,7 @@ class ManualSubmissionService:
             if extraction is None:
                 self._update(submission_id, status=SubmissionStatus.FAILED, error=PROFILE_HANDLE_ERROR)
                 raise MissingProfileHandleError(PROFILE_HANDLE_ERROR)
-            self._publish_profile(snapshot, extraction, snapshot.extractor or "analyst_text")
+            await self._publish_profile(snapshot, extraction, snapshot.extractor or "analyst_text")
             return SubmissionStatus.PUBLISHED
         published = await self._build_and_publish(
             snapshot,
@@ -216,7 +221,7 @@ class ManualSubmissionService:
                         error=GENERIC_ERROR,
                     )
                     return SubmissionStatus.FAILED
-                self._publish_profile(snapshot, profile_extraction, "analyst_text")
+                await self._publish_profile(snapshot, profile_extraction, "analyst_text")
                 return SubmissionStatus.PUBLISHED
             published = await self._build_and_publish(
                 snapshot,
@@ -357,7 +362,7 @@ class ManualSubmissionService:
                 extraction.author_platform_account_id or extraction.handle or profile_handle(snapshot.normalized_url)
             )
             if handle:
-                self._publish_profile(snapshot, extraction, extractor.name)
+                await self._publish_profile(snapshot, extraction, extractor.name)
                 return SubmissionStatus.PUBLISHED
         self._update(
             snapshot.submission_id,
@@ -507,7 +512,7 @@ class ManualSubmissionService:
         )
         return True
 
-    def _publish_profile(self, snapshot: _Snapshot, extraction: Extraction, extractor_name: str) -> None:
+    async def _publish_profile(self, snapshot: _Snapshot, extraction: Extraction, extractor_name: str) -> None:
         host = host_of(snapshot.normalized_url)
         raw_handle = _sanitized(
             extraction.handle or extraction.author_platform_account_id or profile_handle(snapshot.normalized_url)
@@ -526,16 +531,12 @@ class ManualSubmissionService:
         bio = _sanitized(extraction.bio or extraction.text)
         if bio is not None:
             bio = bio[:MAX_EXTRACTED_TEXT_CHARS]
-        proposed_hash = _profile_hash(
-            {
-                "handle": handle,
-                "display_name": display_name,
-                "bio": bio,
-                "followers": extraction.followers,
-                "following": extraction.following,
-                "verified": extraction.verified,
-                "self_labels": [],
-            }
+        proposed_hash = compute_profile_hash(
+            handle=handle,
+            display_name=display_name,
+            bio=bio,
+            avatar_url=_sanitized(extraction.avatar_url),
+            self_labels=[],
         )
         insert_stmt = pg_insert(Account).values(
             id=uuid.uuid4(),
@@ -544,6 +545,7 @@ class ManualSubmissionService:
             handle=handle,
             display_name=display_name,
             bio=bio,
+            avatar_url=_sanitized(extraction.avatar_url),
             created_at_platform=extraction.posted_at,
             followers=extraction.followers,
             following=extraction.following,
@@ -559,6 +561,8 @@ class ManualSubmissionService:
             conflict_set["display_name"] = insert_stmt.excluded.display_name
         if bio:
             conflict_set["bio"] = insert_stmt.excluded.bio
+        if extraction.avatar_url:
+            conflict_set["avatar_url"] = insert_stmt.excluded.avatar_url
         if extraction.followers is not None:
             conflict_set["followers"] = insert_stmt.excluded.followers
         if extraction.following is not None:
@@ -580,29 +584,29 @@ class ManualSubmissionService:
             Account.verified,
             Account.self_labels,
             Account.created_at_platform,
+            Account.avatar_url,
         )
+        account_profile_jobs: list[MediaJob] = []
+        prescreen_cache_entries: tuple[PrescreenCacheEntry, ...] = ()
         with self._session_scope_factory() as session:
             (
                 account_id,
                 returned_handle,
                 returned_display_name,
                 returned_bio,
-                returned_followers,
-                returned_following,
-                returned_verified,
+                _returned_followers,
+                _returned_following,
+                _returned_verified,
                 returned_self_labels,
                 _returned_created_at,
+                returned_avatar_url,
             ) = session.execute(stmt).one()
-            merged_hash = _profile_hash(
-                {
-                    "handle": returned_handle,
-                    "display_name": returned_display_name,
-                    "bio": returned_bio,
-                    "followers": returned_followers,
-                    "following": returned_following,
-                    "verified": returned_verified,
-                    "self_labels": list(returned_self_labels or []),
-                }
+            merged_hash = compute_profile_hash(
+                handle=returned_handle,
+                display_name=returned_display_name,
+                bio=returned_bio,
+                avatar_url=returned_avatar_url,
+                self_labels=list(returned_self_labels or []),
             )
             session.execute(update(Account).where(Account.id == account_id).values(profile_hash=merged_hash))
             row = session.get(Submission, snapshot.submission_id)
@@ -613,6 +617,45 @@ class ManualSubmissionService:
                 row.account_id = account_id
                 row.updated_at = self._clock()
             session.flush()
+            account_row = session.get(Account, account_id)
+            if account_row is not None:
+                account_row.profile_hash = merged_hash
+                if snapshot.vip_id is not None:
+                    candidate_vip_ids = [snapshot.vip_id]
+                else:
+                    candidate_vip_ids = alias_token_candidate_vip_ids(
+                        session, handle=account_row.handle, display_name=account_row.display_name
+                    )
+                if candidate_vip_ids:
+                    outcome = run_prescreen(session, account_row, candidate_vip_ids)
+                    account_profile_jobs = outcome.jobs
+                    prescreen_cache_entries = outcome.cache_entries
+        store_prescreen_cache_entries(prescreen_cache_entries)
+        for job in account_profile_jobs:
+            body = job.model_dump_json(by_alias=True).encode()
+            try:
+                if self._producer is not None:
+                    await self._producer.publish_raw(MEDIA_ANALYZE, body)
+                else:
+                    async with broker_channel() as channel:
+                        await Producer(channel).publish_raw(MEDIA_ANALYZE, body)
+            except Exception as exc:
+                self.log.warning(
+                    "account_profile_publish_failed",
+                    account_id=str(job.account_id),
+                    error_type=type(exc).__name__,
+                )
+                continue
+            if job.account_id is not None:
+                try:
+                    with self._session_scope_factory() as session:
+                        note_profile_job_published(session, job.account_id)
+                except Exception as exc:
+                    self.log.warning(
+                        "account_profile_marker_failed",
+                        account_id=str(job.account_id),
+                        error_type=type(exc).__name__,
+                    )
 
     @staticmethod
     def _author_identity(
@@ -661,6 +704,7 @@ class ManualSubmissionService:
                 extractor=row.extractor,
                 item_dedup_key=row.item_dedup_key,
                 status=row.status,
+                vip_id=row.vip_id,
             )
 
     def _update(self, submission_id: uuid.UUID, **fields: Any) -> None:

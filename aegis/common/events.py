@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -102,6 +102,7 @@ class MediaJob(BaseModel):
     kind: MediaJobKind
     item_id: uuid.UUID | None = None
     account_id: uuid.UUID | None = None
+    official_account_id: uuid.UUID | None = None
     url: str
     media_type: MediaType
     platform_media_id: str | None = None
@@ -164,6 +165,31 @@ class ConfigChangedEvent(BaseModel):
     vip_id: uuid.UUID
     config_version: int
     change: str
+    changed_fields: list[str] | None = None
+
+
+class AccountEmbeddedEvent(BaseModel):
+    """Schema 1 signal that an account's avatar/bio embeddings are stored.
+
+    Exactly one of ``account_id`` (suspect) and ``official_account_id``
+    (official) is set. ``avatar_ready``/``bio_ready`` report which
+    embeddings landed; a missing avatar still publishes with
+    ``avatar_ready=False`` so partial scoring can proceed.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_version: int = Field(default=1, alias="schema")
+    account_id: uuid.UUID | None = None
+    official_account_id: uuid.UUID | None = None
+    avatar_ready: bool = False
+    bio_ready: bool = False
+
+    @model_validator(mode="after")
+    def _exactly_one_subject(self) -> AccountEmbeddedEvent:
+        if (self.account_id is None) == (self.official_account_id is None):
+            raise ValueError("exactly one of account_id and official_account_id must be set")
+        return self
 
 
 def _account_id_for(session: Session, incident: Incident) -> uuid.UUID | None:
@@ -256,3 +282,14 @@ def parse_config_changed(payload: Mapping[str, Any]) -> ConfigChangedEvent:
     data = dict(payload)
     data.setdefault("schema", 1)
     return ConfigChangedEvent.model_validate(data)
+
+
+def parse_account_embedded(payload: Mapping[str, Any]) -> AccountEmbeddedEvent:
+    """Parse a schema v1 account-embedded payload, defaulting a missing schema to 1."""
+
+    data = dict(payload)
+    data.setdefault("schema", 1)
+    event = AccountEmbeddedEvent.model_validate(data)
+    if event.schema_version != 1:
+        raise ValueError(f"unsupported account embedded schema {event.schema_version}")
+    return event

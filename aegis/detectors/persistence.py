@@ -38,6 +38,8 @@ def upsert_detection(
         conditions.append(Detection.item_id == item_id)
     else:
         conditions.append(Detection.account_id == account_id)
+        if vip_id is not None:
+            conditions.append(Detection.vip_id == vip_id)
 
     existing = session.execute(select(Detection).where(*conditions)).scalar_one_or_none()
     if existing is None:

@@ -58,7 +58,8 @@ RABBITMQ_REQUIRED = pytest.mark.skipif(
 def test_names_and_exchanges() -> None:
     assert ITEMS_RAW in WORK_QUEUES
     assert ITEMS_NORMALIZED in WORK_QUEUES
-    assert ACCOUNT_EMBEDDED not in WORK_QUEUES
+    assert ACCOUNT_EMBEDDED in WORK_QUEUES
+    assert CONFIG_RECOMPUTE in WORK_QUEUES
     assert retry_queue(ITEMS_RAW) == "items.raw.retry"
     assert dead_letter_queue(ITEMS_RAW) == "items.raw.dlq"
     assert (EVENTS_INCIDENTS, EVENTS_ACCOUNTS, EVENTS_CONFIG) == (
@@ -185,6 +186,17 @@ async def test_declare_topology_declares_evidence_capture_with_limit_and_dead_le
     assert arguments["x-dead-letter-exchange"] == ""
     assert arguments["x-dead-letter-routing-key"] == "evidence.capture.dlq"
     assert channel.queues["evidence.capture.dlq"] == {"x-queue-type": "quorum"}
+
+
+async def test_declare_topology_declares_retry_and_dlq_for_embedded_and_recompute() -> None:
+    channel = _RecordingChannel()
+
+    await declare_topology(cast(Any, channel))
+
+    for queue_name in (ACCOUNT_EMBEDDED, CONFIG_RECOMPUTE):
+        assert channel.queues[queue_name] == {"x-queue-type": "quorum"}
+        assert channel.queues[dead_letter_queue(queue_name)] == {"x-queue-type": "quorum"}
+        assert channel.queues[retry_queue(queue_name)] == retry_queue_arguments(queue_name)
 
 
 @RABBITMQ_REQUIRED

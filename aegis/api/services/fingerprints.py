@@ -41,7 +41,7 @@ class FingerprintService:
         )
         self.session.add(fingerprint)
         self.session.flush()
-        bump_config_version(self.session, vip, "vip.fingerprint_added")
+        bump_config_version(self.session, vip, "vip.fingerprint_added", changed_fields=["fingerprints"])
         record(
             self.session,
             action="vip.fingerprint_added",
@@ -84,7 +84,7 @@ class FingerprintService:
             raise VipNotFoundError("fingerprint not found")
         details = {"kind": fingerprint.kind.value, "salt_id": fingerprint.salt_id}
         self.session.delete(fingerprint)
-        bump_config_version(self.session, vip, "vip.fingerprint_removed")
+        bump_config_version(self.session, vip, "vip.fingerprint_removed", changed_fields=["fingerprints"])
         record(
             self.session,
             action="vip.fingerprint_removed",

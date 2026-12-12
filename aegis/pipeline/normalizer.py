@@ -13,7 +13,6 @@ that won.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 from dataclasses import dataclass, field
 from typing import Any
@@ -47,6 +46,7 @@ from aegis.common.models.enums import (
 from aegis.common.models.incidents import Incident
 from aegis.common.schemas import ItemV1, compute_dedup_key, load_item
 from aegis.common.topology import ITEMS_NORMALIZED, ITEMS_RAW, declare_topology
+from aegis.detectors.impersonation.prescreen import compute_profile_hash
 
 HIGH_PRIORITY = 2
 NORMAL_PRIORITY = 1
@@ -61,19 +61,13 @@ def _engagement_total(engagement: dict[str, Any]) -> int:
 
 def _profile_hash(item: ItemV1) -> str:
     author = item.author
-    material = json.dumps(
-        {
-            "handle": author.handle,
-            "display_name": author.display_name,
-            "bio": author.bio,
-            "followers": author.followers,
-            "following": author.following,
-            "verified": author.verified,
-            "self_labels": [label.value for label in author.self_labels],
-        },
-        sort_keys=True,
+    return compute_profile_hash(
+        handle=author.handle,
+        display_name=author.display_name,
+        bio=author.bio,
+        avatar_url=author.avatar_url,
+        self_labels=[label.value for label in author.self_labels],
     )
-    return hashlib.sha256(material.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -168,6 +162,7 @@ class Normalizer:
                 handle=author.handle,
                 display_name=author.display_name,
                 bio=author.bio,
+                avatar_url=author.avatar_url,
                 created_at_platform=author.created_at,
                 followers=author.followers,
                 following=author.following,
@@ -195,13 +190,34 @@ class Normalizer:
             account.handle = author.handle
             account.display_name = author.display_name
             account.bio = author.bio
-            account.created_at_platform = author.created_at
+            account.avatar_url = author.avatar_url
+            if account.created_at_platform is None:
+                account.created_at_platform = author.created_at
             account.followers = author.followers
             account.following = author.following
             account.verified = author.verified
             account.self_labels = [label.value for label in author.self_labels]
             account.profile_hash = profile_hash
             session.flush()
+        else:
+            changed = False
+            if account.avatar_url != author.avatar_url:
+                account.avatar_url = author.avatar_url
+                changed = True
+            if account.created_at_platform is None and author.created_at is not None:
+                account.created_at_platform = author.created_at
+                changed = True
+            if (
+                account.followers != author.followers
+                or account.following != author.following
+                or account.verified != author.verified
+            ):
+                account.followers = author.followers
+                account.following = author.following
+                account.verified = author.verified
+                changed = True
+            if changed:
+                session.flush()
         return account
 
     def _upsert_item(
