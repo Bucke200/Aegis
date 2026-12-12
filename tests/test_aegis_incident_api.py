@@ -1134,3 +1134,60 @@ def test_author_impersonation_pending_only_on_pending_item_detail(
     scored = client.get(f"/incidents/{incident_id}", headers=_auth(context, "lead"))
     assert scored.status_code == 200, scored.text
     assert scored.json()["incident"]["author_impersonation_pending"] is False
+
+
+@DB_REQUIRED
+def test_author_impersonation_pending_visible_vips_and_list(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    with Session(pg_engine) as session:
+        item = _create_item(session, "author pending scoped item", seed=193)
+        source_item = session.get(Item, item)
+        assert source_item is not None
+        assert source_item.account_id is not None
+        account_id = source_item.account_id
+        incident = _create_incident(session, item, context["vip_a_uuid"])
+        session.add(IncidentVip(incident_id=incident.id, vip_id=context["vip_b_uuid"]))
+        session.add(
+            AccountVipScore(
+                account_id=account_id,
+                vip_id=context["vip_b_uuid"],
+                state=ScoreState.PENDING_EMBEDDINGS,
+                prescreen_score=0.5,
+            )
+        )
+        session.commit()
+        incident_id = str(incident.id)
+
+    lead_detail = client.get(f"/incidents/{incident_id}", headers=_auth(context, "lead"))
+    assert lead_detail.status_code == 200, lead_detail.text
+    assert lead_detail.json()["incident"]["author_impersonation_pending"] is False
+
+    admin_detail = client.get(f"/incidents/{incident_id}", headers=_auth(context, "admin"))
+    assert admin_detail.status_code == 200, admin_detail.text
+    assert admin_detail.json()["incident"]["author_impersonation_pending"] is True
+
+    listed = client.get("/incidents", params={"vip_id": [context["vip_a"]]}, headers=_auth(context, "lead"))
+    assert listed.status_code == 200, listed.text
+    listed_row = next(row for row in listed.json()["items"] if row["id"] == incident_id)
+    assert listed_row["author_impersonation_pending"] is False
+
+    with Session(pg_engine) as session:
+        session.add(
+            AccountVipScore(
+                account_id=account_id,
+                vip_id=context["vip_a_uuid"],
+                state=ScoreState.PENDING_EMBEDDINGS,
+                prescreen_score=0.5,
+            )
+        )
+        session.commit()
+
+    pending = client.get(f"/incidents/{incident_id}", headers=_auth(context, "lead"))
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["incident"]["author_impersonation_pending"] is True
+
+    listed_after = client.get("/incidents", params={"vip_id": [context["vip_a"]]}, headers=_auth(context, "lead"))
+    assert listed_after.status_code == 200, listed_after.text
+    listed_after_row = next(row for row in listed_after.json()["items"] if row["id"] == incident_id)
+    assert listed_after_row["author_impersonation_pending"] is False
