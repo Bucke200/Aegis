@@ -88,7 +88,7 @@ def test_phone_match_spaced_finding_against_e164_registration() -> None:
     assert result.draft.score == 1.0
     assert result.draft.label == "mobile"
     assert result.draft.input_variant is InputVariant.TEXT
-    assert result.draft.spans == [{"start": 5, "end": 16, "category": "leak_fingerprint_match"}]
+    assert result.draft.spans == [{"start": 5, "end": 16, "category": "fingerprint_match"}]
     assert result.draft.details["matched"] == [
         {"vip_id": str(VIP_A), "kind": "phone", "salt_id": "t1", "masked": "+9" + "X" * 9 + "10"}
     ]
@@ -240,7 +240,7 @@ def test_label_score_and_spans_cover_matched_findings_only() -> None:
     assert result is not None
     assert result.draft.score == 1.0
     assert result.draft.label == "mobile"
-    assert [span["category"] for span in result.draft.spans] == ["leak_fingerprint_match"] * 2
+    assert [span["category"] for span in result.draft.spans] == ["fingerprint_match"] * 2
     assert [span["start"] for span in result.draft.spans] == [5, 22]
 
 

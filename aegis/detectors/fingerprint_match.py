@@ -116,8 +116,7 @@ def _build_match(
             matched_findings.append(finding)
     matched_findings.sort(key=lambda finding: (finding.start, finding.end, finding.type))
     spans: list[dict[str, object]] = [
-        {"start": finding.start, "end": finding.end, "category": LEAK_FINGERPRINT_DETECTOR}
-        for finding in matched_findings
+        {"start": finding.start, "end": finding.end, "category": "fingerprint_match"} for finding in matched_findings
     ]
     label = max((finding.type for finding in matched_findings), key=lambda kind: TYPE_CONFIDENCE[kind])
 
