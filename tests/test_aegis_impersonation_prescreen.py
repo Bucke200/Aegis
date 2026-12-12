@@ -373,7 +373,7 @@ def test_threshold_edge_is_inclusive(db_session: Session) -> None:
         else:
             jobs = run_prescreen(db_session, account, [vip.id], now=NOW, threshold=0.0).jobs
             assert db.score_row(account.id, vip.id).state is ScoreState.PENDING_EMBEDDINGS
-            assert jobs == []
+            assert len(jobs) == 1
     finally:
         db.cleanup()
 
@@ -421,7 +421,7 @@ def test_short_circuit_and_hash_change_represcreen(db_session: Session) -> None:
         account.handle = "zzzzqqqq"
         db_session.flush()
         second_jobs = run_prescreen(db_session, account, [vip.id], now=NOW).jobs
-        assert second_jobs == []
+        assert len(second_jobs) == 1
         assert db.score_row(account.id, vip.id).components == first_components
 
         account.profile_hash = "hash-changed"

@@ -14,6 +14,7 @@ import json
 import os
 import random
 import uuid
+from datetime import UTC, datetime
 from io import BytesIO
 from typing import Any
 
@@ -112,7 +113,7 @@ def test_impersonation_e2e_prescreen_embed_finalize(pg_engine) -> None:
                 bio_embedding=BIO,
                 avatar_phash=avatar_phash,
                 avatar_embedding=AVATAR,
-                verified_at=None,
+                verified_at=datetime(2026, 12, 12, tzinfo=UTC),
             )
         )
         session.commit()
