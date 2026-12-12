@@ -10,6 +10,8 @@ interface AvatarEntry {
 
 const cache = new Map<string, AvatarEntry>()
 
+const ARTIFACT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 function acquire(objectKey: string): AvatarEntry {
   let entry = cache.get(objectKey)
   if (!entry) {
@@ -19,8 +21,10 @@ function acquire(objectKey: string): AvatarEntry {
         const url = URL.createObjectURL(result.blob)
         if (cache.get(objectKey) === created) {
           created.url = url
+          return url
         }
-        return url
+        URL.revokeObjectURL(url)
+        return null
       })
       .catch(() => null)
     cache.set(objectKey, created)
@@ -62,8 +66,8 @@ export function AccountAvatar({ objectKey, label, className }: AccountAvatarProp
   const [url, setUrl] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!objectKey) {
-      setUrl(null)
+    setUrl(null)
+    if (!objectKey || !ARTIFACT_ID_PATTERN.test(objectKey)) {
       return
     }
     let cancelled = false
