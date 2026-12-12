@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from aegis.common.masking import mask_text, redact_vip_names
+from aegis.common.masking import mask_text, mask_text_preview, redact_vip_names
 
 
 @pytest.mark.parametrize(
@@ -66,6 +66,29 @@ def test_mask_text_over_masks_date_like_digit_runs() -> None:
 
 def test_mask_text_preserves_surrounding_text() -> None:
     assert mask_text("reach 9876543210 or victim@example.test") == "reach [masked] or [masked]"
+
+
+def test_mask_text_masks_secrets_fully() -> None:
+    secret = "AKIA" + "TESTFAKE12345678"
+
+    assert mask_text(f"key {secret} leaked") == "key [masked] leaked"
+    assert secret not in mask_text_preview(f"key {secret} leaked")
+
+
+def test_mask_text_preview_keeps_partial_previews() -> None:
+    masked = mask_text_preview("call 9876543221 mail victim@example.test pan ABCPE1234F aadhaar 1234 5678 9012")
+
+    assert masked == "call 98XXXXXX21 mail v***@example.test pan ABXXXXXX4F aadhaar 12XXXXXXXX12"
+
+
+def test_mask_text_preview_masks_other_digit_runs_fully() -> None:
+    assert mask_text_preview("on 2026-10-13 we met") == "on [masked] we met"
+    assert mask_text_preview("card 4111 1111 1111 1111 on file") == "card [masked] on file"
+
+
+def test_mask_text_preview_leaves_benign_text_unchanged() -> None:
+    assert mask_text_preview("ordinary text about a protest today") == "ordinary text about a protest today"
+    assert mask_text_preview("age 25-30 years") == "age 25-30 years"
 
 
 def test_redact_vip_names_hides_only_the_named_vips() -> None:
