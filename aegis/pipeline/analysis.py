@@ -63,7 +63,11 @@ from aegis.common.topology import (
     MEDIA_ANALYZED,
     declare_topology,
 )
-from aegis.detectors.fingerprint_match import LEAK_FINGERPRINT_DETECTOR, match_fingerprints
+from aegis.detectors.fingerprint_match import (
+    LEAK_FINGERPRINT_DETECTOR,
+    LEAK_FINGERPRINT_MODEL_VERSION,
+    match_fingerprints,
+)
 from aegis.detectors.impersonation.prescreen import (
     PrescreenCacheEntry,
     clear_prescreen_cache,
@@ -258,6 +262,25 @@ def _extended_links(
     return extended
 
 
+def _delete_stale_fingerprint_detection(
+    session: Session,
+    item_id: uuid.UUID,
+    *,
+    input_variant: InputVariant,
+) -> None:
+    row = session.execute(
+        select(Detection).where(
+            Detection.item_id == item_id,
+            Detection.detector == LEAK_FINGERPRINT_DETECTOR,
+            Detection.model_version == LEAK_FINGERPRINT_MODEL_VERSION,
+            Detection.input_variant == input_variant,
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        session.delete(row)
+        session.flush()
+
+
 def prepare_analysis(
     session: Session,
     payload: dict[str, Any],
@@ -323,6 +346,8 @@ def prepare_analysis(
             item_id=item.id,
             vip_id=fingerprint_match.vip_id,
         )
+    else:
+        _delete_stale_fingerprint_detection(session, item.id, input_variant=InputVariant.TEXT)
     return AnalysisContext(
         item_id=item.id,
         text=item.text or "",
@@ -960,6 +985,8 @@ class AnalysisWorker:
                 item_id=item.id,
                 vip_id=fingerprint_match.vip_id,
             )
+        else:
+            _delete_stale_fingerprint_detection(session, item.id, input_variant=InputVariant.OCR_TEXT)
         aggregate_sha256 = sha256_hex(ocr_text.encode("utf-8"))
         stage2_rows = session.execute(
             select(Detection).where(

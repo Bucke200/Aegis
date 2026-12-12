@@ -319,12 +319,14 @@ def test_leak_pattern_runs_on_ocr_text(pg_engine) -> None:
             session.commit()
 
 
-def _register_phone(session, vip_id: uuid.UUID, value: str) -> None:
+def _register_phone(session, vip_id: uuid.UUID, value: str):
     from aegis.api import schemas
     from aegis.api.services.fingerprints import FingerprintService
     from aegis.common.models.enums import FingerprintKind
 
-    FingerprintService(session).register(vip_id, schemas.FingerprintCreate(kind=FingerprintKind.PHONE, value=value))
+    return FingerprintService(session).register(
+        vip_id, schemas.FingerprintCreate(kind=FingerprintKind.PHONE, value=value)
+    )
 
 
 def _fingerprint_rows(db_session, item_id: uuid.UUID) -> list[Detection]:
@@ -434,6 +436,41 @@ def test_fingerprint_match_redelivery_is_idempotent(db_session) -> None:
         db_session.execute(select(IncidentVip.vip_id).where(IncidentVip.incident_id == first.incident_id)).scalars()
     )
     assert linked == [vip.id]
+
+
+@DB_REQUIRED
+def test_fingerprint_match_detection_deleted_after_fingerprint_removal(db_session) -> None:
+    from aegis.api.services.fingerprints import FingerprintService
+
+    vip, item = _setup(db_session, "asha example call 9876543210 please")
+    fingerprint = _register_phone(db_session, vip.id, "+919876543210")
+    fingerprint_id = fingerprint.id
+
+    first_context = prepare_analysis(db_session, {"item_id": str(item.id)})
+    assert first_context is not None
+    first = finalize_analysis(db_session, first_context)
+    assert first.severity == "critical"
+    assert first.risk_score == 1.0
+    assert first.incident_id is not None
+    rows = _fingerprint_rows(db_session, item.id)
+    assert len(rows) == 1
+    assert rows[0].vip_id == vip.id
+    assert rows[0].spans[0]["category"] == "fingerprint_match"
+
+    FingerprintService(db_session).remove(vip.id, fingerprint_id)
+    db_session.flush()
+
+    second_context = prepare_analysis(db_session, {"item_id": str(item.id)})
+    assert second_context is not None
+    assert _fingerprint_rows(db_session, item.id) == []
+
+    second = finalize_analysis(db_session, second_context)
+    assert second.incident_id == first.incident_id
+    assert second.severity != "critical"
+    assert second.risk_score < 1.0
+    assert _fingerprint_rows(db_session, item.id) == []
+    incident = db_session.get(Incident, first.incident_id)
+    assert incident is not None
 
 
 def _cleanup_fingerprint_rows(pg_engine, vip_id, item_id, account_id, user_id=None) -> None:
