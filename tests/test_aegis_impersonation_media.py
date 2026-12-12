@@ -347,6 +347,78 @@ async def test_official_failed_bio_does_not_stamp_refreshed_at(pg_engine) -> Non
 
 
 @DB_REQUIRED
+async def test_official_failure_recorded_only_after_successful_publish(pg_engine) -> None:
+    vip_ids: list[uuid.UUID] = []
+    with Session(pg_engine) as session:
+        vip = VIP(name="Official VIP")
+        session.add(vip)
+        session.flush()
+        vip_ids.append(vip.id)
+        official = OfficialAccount(
+            vip_id=vip.id,
+            source=Source.X,
+            platform_account_id=f"off-{uuid.uuid4().hex[:8]}",
+            handle="official_vip",
+            bio="the official bio",
+            avatar_object_key="reference/avatar.png",
+        )
+        session.add(official)
+        session.commit()
+        official_id = official.id
+
+    class ExplodingSentenceEmbedder:
+        def embed(self, text: str) -> list[float]:
+            raise RuntimeError("bio embedder down")
+
+    storage = FakeStorage({("aegis-media", "reference/avatar.png"): _png()})
+    payload = {
+        "schema": 1,
+        "kind": "account_profile",
+        "official_account_id": str(official_id),
+        "url": "",
+        "media_type": "image",
+    }
+    flaky_events: list[AccountEmbeddedEvent] = []
+
+    async def flaky_publish(event: AccountEmbeddedEvent) -> None:
+        raise RuntimeError("broker down")
+
+    service = _service(pg_engine, FakeFetcher(), storage, flaky_events, sentence_embedder=ExplodingSentenceEmbedder())  # type: ignore[arg-type]
+    service._publish_account_embedded = flaky_publish
+    try:
+        with pytest.raises(RuntimeError, match="broker down"):
+            await service.handle(payload)
+        assert flaky_events == []
+        with Session(pg_engine) as session:
+            row = session.get(OfficialAccount, official_id)
+            assert row is not None
+            assert row.embedding_failures == 0
+            assert row.embedding_last_attempt_at is None
+            assert row.profile_refreshed_at is None
+
+        published: list[AccountEmbeddedEvent] = []
+        retry_service = _service(
+            pg_engine,
+            FakeFetcher(),
+            storage,
+            published,
+            sentence_embedder=ExplodingSentenceEmbedder(),  # type: ignore[arg-type]
+        )
+        await retry_service.handle(payload)
+        assert len(published) == 1
+        assert published[0].bio_ready is False
+        with Session(pg_engine) as session:
+            row = session.get(OfficialAccount, official_id)
+            assert row is not None
+            assert row.embedding_failures == 1
+            assert row.embedding_last_attempt_at is not None
+            assert row.profile_refreshed_at is None
+    finally:
+        with Session(pg_engine) as session:
+            _cleanup(session, [], vip_ids)
+
+
+@DB_REQUIRED
 def test_official_embedding_failure_cap_stops_sweep_enqueues(pg_engine) -> None:
     import asyncio
     from datetime import UTC, datetime

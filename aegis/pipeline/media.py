@@ -321,8 +321,6 @@ class MediaService:
         )
         bio_ready = not bio_present or bio_embedding is not None
         await asyncio.to_thread(self._store_profile_embeddings, subject, avatar_phash, avatar_embedding, bio_embedding)
-        if subject.official and not (avatar_ready and bio_ready):
-            await asyncio.to_thread(self._record_official_embedding_failure, subject.subject_id)
         if self._publish_account_embedded is not None:
             event = AccountEmbeddedEvent(
                 account_id=None if subject.official else subject.subject_id,
@@ -331,6 +329,8 @@ class MediaService:
                 bio_ready=bio_ready,
             )
             await self._publish_account_embedded(event)
+        if subject.official and not (avatar_ready and bio_ready):
+            await asyncio.to_thread(self._record_official_embedding_failure, subject.subject_id)
 
     async def _obtain_avatar_bytes(self, subject: _ProfileSubject) -> tuple[bytes | None, bool]:
         """Return (bytes, failed); failed is True only when a present avatar could not be obtained."""
@@ -456,10 +456,12 @@ class MediaService:
     def _record_official_embedding_failure(self, official_account_id: uuid.UUID) -> None:
         """Increment the official failure counter in its own committed transaction.
 
-        Runs after the embedding-write transaction and before the
-        embedded event publishes, so the count survives independently
-        of the write outcome; the sweep cap reads it to stop
-        re-enqueueing permanently failing officials.
+        Runs only after the embedded event publish succeeds, so a
+        broker publish failure retries the job without counting an
+        embedding failure (each retry recomputes the embedding
+        outcome; a still-failing publish then records exactly once);
+        the sweep cap reads the counter to stop re-enqueueing
+        permanently failing officials.
         """
 
         with self._transaction() as session:
