@@ -604,6 +604,68 @@ def test_normalizer_hash_ignores_followers_and_avatar_query(db_session: Session)
 
 
 @DB_REQUIRED
+def test_normalizer_same_hash_avatar_query_change_updates_stored_url(db_session: Session) -> None:
+    import copy
+    import json
+
+    from aegis.collectors.synthetic import SyntheticConfig, generate
+    from aegis.common.schemas import compute_dedup_key
+    from aegis.pipeline.normalizer import Normalizer
+
+    suffix = uuid.uuid4().hex[:8]
+    account_ids: list[uuid.UUID] = []
+    item_ids: list[uuid.UUID] = []
+    try:
+        template = generate(
+            SyntheticConfig(seed=71, campaign_accounts=1, impersonators=0, leaks=0, hinglish_threats=0, criticism=0)
+        )[0]
+        base_payload = json.loads(template.model_dump_json())
+
+        def run(index: int, **author_overrides: object) -> Account:
+            payload = copy.deepcopy(base_payload)
+            payload["platform_item_id"] = f"avatarq-{suffix}-{index}"
+            payload["dedup_key"] = compute_dedup_key(Source.REPLAY, payload["platform_item_id"])
+            payload["author"].update(author_overrides)
+            normalized = Normalizer().normalize(db_session, payload)
+            item_ids.append(uuid.UUID(normalized.item_id))
+            account = db_session.get(Account, uuid.UUID(normalized.account_id))
+            assert account is not None
+            if account.id not in account_ids:
+                account_ids.append(account.id)
+            return account
+
+        account = run(1, avatar_url="https://cdn.example.invalid/one.png?v=1")
+        first_hash = account.profile_hash
+        first_created = account.created_at_platform
+        refreshed = run(
+            2,
+            avatar_url="https://cdn.example.invalid/one.png?v=2",
+            created_at="2030-01-01T00:00:00Z",
+        )
+        assert refreshed.id == account.id
+        db_session.refresh(refreshed)
+        assert refreshed.avatar_url == "https://cdn.example.invalid/one.png?v=2"
+        assert refreshed.profile_hash == first_hash
+        if first_created is None:
+            assert refreshed.created_at_platform is not None
+            filled_created = refreshed.created_at_platform
+            again = run(3, avatar_url="https://cdn.example.invalid/one.png?v=2", created_at="2031-01-01T00:00:00Z")
+            db_session.refresh(again)
+            assert again.created_at_platform == filled_created
+            assert again.profile_hash == first_hash
+        else:
+            assert refreshed.created_at_platform == first_created
+    finally:
+        db_session.rollback()
+        if item_ids:
+            db_session.execute(delete(Item).where(Item.id.in_(item_ids)))
+        if account_ids:
+            db_session.execute(delete(AccountVipScore).where(AccountVipScore.account_id.in_(account_ids)))
+            db_session.execute(delete(Account).where(Account.id.in_(account_ids)))
+        db_session.commit()
+
+
+@DB_REQUIRED
 def test_manual_profile_runs_prescreen_and_publishes_job(pg_engine) -> None:
     import asyncio
     import json as json_module

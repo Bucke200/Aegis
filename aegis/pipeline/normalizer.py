@@ -191,22 +191,33 @@ class Normalizer:
             account.display_name = author.display_name
             account.bio = author.bio
             account.avatar_url = author.avatar_url
-            account.created_at_platform = author.created_at
+            if account.created_at_platform is None:
+                account.created_at_platform = author.created_at
             account.followers = author.followers
             account.following = author.following
             account.verified = author.verified
             account.self_labels = [label.value for label in author.self_labels]
             account.profile_hash = profile_hash
             session.flush()
-        elif (
-            account.followers != author.followers
-            or account.following != author.following
-            or account.verified != author.verified
-        ):
-            account.followers = author.followers
-            account.following = author.following
-            account.verified = author.verified
-            session.flush()
+        else:
+            changed = False
+            if account.avatar_url != author.avatar_url:
+                account.avatar_url = author.avatar_url
+                changed = True
+            if account.created_at_platform is None and author.created_at is not None:
+                account.created_at_platform = author.created_at
+                changed = True
+            if (
+                account.followers != author.followers
+                or account.following != author.following
+                or account.verified != author.verified
+            ):
+                account.followers = author.followers
+                account.following = author.following
+                account.verified = author.verified
+                changed = True
+            if changed:
+                session.flush()
         return account
 
     def _upsert_item(
