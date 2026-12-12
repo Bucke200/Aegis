@@ -10,14 +10,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aegis.common.models.reference import VIP
+from aegis.common.patterns import AADHAAR_GROUPED_PATTERN, AADHAAR_PLAIN_PATTERN, EMAIL_PATTERN, PAN_PATTERN
 
 MASK = "[masked]"
 REDACTED_VIP = "[other VIP]"
 
-_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]{2,}")
-_AADHAAR_GROUPED = re.compile(r"(?<!\d)\d{4}[\s\-]\d{4}[\s\-]\d{4}(?!\d)")
-_AADHAAR_PLAIN = re.compile(r"(?<!\d)\d{12}(?!\d)")
-_PAN = re.compile(r"(?<![A-Za-z0-9])[A-Z]{5}\d{4}[A-Z](?![A-Za-z0-9])", re.IGNORECASE)
+_EMAIL = re.compile(EMAIL_PATTERN)
+_AADHAAR_GROUPED = re.compile(AADHAAR_GROUPED_PATTERN)
+_AADHAAR_PLAIN = re.compile(AADHAAR_PLAIN_PATTERN)
+_PAN = re.compile(rf"(?<![A-Za-z0-9]){PAN_PATTERN}(?![A-Za-z0-9])", re.IGNORECASE)
 _PHONE_GENERIC = re.compile(r"(?<![\d+])\+?\(?\d[\d\s.\-()/]*\d(?!\d)")
 _DIGIT_RUN = re.compile(r"(?<!\d)\d{6,}(?!\d)")
 
