@@ -14,10 +14,12 @@ from aegis.common.config import Settings
 from aegis.detectors.intent import THREAT_LABELS, IntentClassification, IntentClassifier, LLMOutputError
 from aegis.eval.adapters import (
     IMPERSONATION_DETECTOR,
+    LEAK_PATTERN_DETECTOR,
     TEXT_INTENT_DETECTOR,
     TEXT_LEXICON_DETECTOR,
     build_detectors,
     impersonation_detector,
+    leak_detector,
     lexicon_detector,
     make_llm_detector,
     make_toxicity_detector,
@@ -502,6 +504,54 @@ def test_impersonation_adapter_metrics_and_registration(tmp_path: Path) -> None:
     ]
     report = evaluate(items, {IMPERSONATION_DETECTOR: impersonation_detector}, "test")
     metrics = report.detectors[IMPERSONATION_DETECTOR]["all"]
+    assert metrics.tp == 2
+    assert metrics.fp == 0
+    assert metrics.fn == 0
+    assert metrics.tn == 2
+    assert metrics.precision == 1.0
+    assert metrics.recall == 1.0
+
+
+def _leak_item(item_id: str, text: str, expected: bool) -> GoldenItem:
+    return GoldenItem(id=item_id, language="en", text=text, labels={"leak_pattern": expected})
+
+
+def test_leak_adapter_fires_on_synthetic_fixtures() -> None:
+    secret = "AK" + "IA" + "TESTFAKE12345678"
+    positives = [
+        "call +91 98765 43210 now",
+        "records 2345 6789 0124 here",
+        "write to victim@example.test please",
+        "12 MG Road, Bengaluru 560001",
+        f"leaked credential {secret} in post",
+    ]
+    for index, text in enumerate(positives):
+        assert leak_detector(_leak_item(f"p{index}", text, True)).fired is True
+
+
+def test_leak_adapter_negatives_do_not_fire() -> None:
+    negatives = [
+        "a lovely day at the park",
+        "aadhaar 1234 5678 9012 recorded",
+        "pin 560001",
+        "call 50000 00001 now",
+    ]
+    for index, text in enumerate(negatives):
+        assert leak_detector(_leak_item(f"n{index}", text, False)).fired is False
+
+
+def test_leak_adapter_metrics_and_registration(tmp_path: Path) -> None:
+    detectors = build_detectors(llm_cache=tmp_path / "none.jsonl", toxicity_cache=tmp_path / "none.jsonl")
+    assert LEAK_PATTERN_DETECTOR in detectors
+    assert detectors[LEAK_PATTERN_DETECTOR] is leak_detector
+    items = [
+        _leak_item("p1", "call 9876543210 now", True),
+        _leak_item("p2", "12 MG Road, Bengaluru 560001", True),
+        _leak_item("n1", "aadhaar 123456789013 recorded", False),
+        _leak_item("n2", "a lovely day at the park", False),
+    ]
+    report = evaluate(items, {LEAK_PATTERN_DETECTOR: leak_detector}, "test")
+    metrics = report.detectors[LEAK_PATTERN_DETECTOR]["all"]
     assert metrics.tp == 2
     assert metrics.fp == 0
     assert metrics.fn == 0

@@ -71,6 +71,7 @@ from aegis.detectors.impersonation.prescreen import (
     store_prescreen_cache_entries,
 )
 from aegis.detectors.intent import INTENT_DETECTOR, IntentClassifier, OpenAICompatibleClient, run_stage2
+from aegis.detectors.leak import leak_draft
 from aegis.detectors.mentions import MentionResolver, VipConfig, load_vip_configs, resolve_for_item
 from aegis.detectors.persistence import upsert_detection
 from aegis.detectors.solicitation import SOLICITATION_MODEL_VERSION, solicitation_draft
@@ -264,6 +265,9 @@ def prepare_analysis(
     pattern_draft = solicitation_draft(item.text or "", vip_domains)
     if pattern_draft is not None:
         upsert_detection(session, pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
+    leak_pattern_draft = leak_draft(item.text or "")
+    if leak_pattern_draft is not None:
+        upsert_detection(session, leak_pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
     return AnalysisContext(
         item_id=item.id,
         text=item.text or "",
@@ -882,6 +886,9 @@ class AnalysisWorker:
         pattern_draft = solicitation_draft(ocr_text, vip_domains, input_variant=InputVariant.OCR_TEXT)
         if pattern_draft is not None:
             upsert_detection(session, pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
+        leak_pattern_draft = leak_draft(ocr_text, input_variant=InputVariant.OCR_TEXT)
+        if leak_pattern_draft is not None:
+            upsert_detection(session, leak_pattern_draft, scope=DetectionScope.ITEM, item_id=item.id)
         aggregate_sha256 = sha256_hex(ocr_text.encode("utf-8"))
         stage2_rows = session.execute(
             select(Detection).where(
