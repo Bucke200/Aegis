@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 
 import { ApiError } from '../../api/client'
 import { assignIncident } from '../../api/incidents'
@@ -36,7 +37,15 @@ export function AssignControl({ incident }: { incident: Incident }) {
   })
 
   if (incident.merged_into_id) {
-    return null
+    return (
+      <p className="text-sm text-slate-500">
+        Assignee: {incident.assignee?.display_name ?? incident.assignee?.email ?? 'unassigned'} (merged incidents
+        cannot be reassigned).{' '}
+        <Link to={`/incidents/${incident.merged_into_id}`} className="font-medium underline">
+          View account incident
+        </Link>
+      </p>
+    )
   }
 
   if (!canAssign) {

@@ -71,7 +71,7 @@ export const SOURCES: Source[] = [
   'discord',
   'pastebin',
 ]
-export const LANGUAGES = ['en', 'hi', 'hi-Latn']
+export const LANGUAGES = ['en', 'hi', 'hi-Latn', 'none']
 export const ALIAS_KINDS: AliasKind[] = ['name', 'nickname', 'transliteration', 'handle', 'hashtag']
 export const FINGERPRINT_KINDS: FingerprintKind[] = ['phone', 'email', 'address_token', 'other']
 export const ALERT_KINDS: AlertKind[] = ['immediate', 'digest', 'escalation', 'assignment']
@@ -123,6 +123,12 @@ export interface AccountSummary {
   platform_account_id: string
   handle: string | null
   display_name: string | null
+  bio: string | null
+  followers: number | null
+  verified: boolean | null
+  avatar_object_key: string | null
+  created_at_platform: string | null
+  self_labels: string[]
 }
 
 export interface ItemSummary {
@@ -153,12 +159,23 @@ export interface Incident {
   source_removed?: boolean
   below_threshold: boolean
   merged_into_id: string | null
+  predecessor_id?: string | null
+  author_impersonation_pending?: boolean
   created_at: string
   updated_at: string
   vip_ids: string[]
   item: ItemSummary | null
   assignee: UserSummary | null
   account: AccountSummary | null
+  attached_items?: AttachedItem[]
+}
+
+export interface AttachedItem {
+  item: ItemSummary | null
+  item_risk: number | null
+  attached_at: string | null
+  merged_into_id: string | null
+  item_incident_id: string | null
 }
 
 export interface Detection {
@@ -224,6 +241,7 @@ export interface IncidentDetail {
   history: IncidentEvent[]
   notes: IncidentNote[]
   evidence: EvidenceArtifact[]
+  attached_items: AttachedItem[]
 }
 
 export interface IncidentListResponse {

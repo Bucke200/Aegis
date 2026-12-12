@@ -60,4 +60,23 @@ describe('FilterSidebar', () => {
     await user.click(screen.getByRole('checkbox', { name: 'Include merged' }))
     expect(onChange).toHaveBeenCalledWith({ ...EMPTY_FILTERS, includeMerged: true })
   })
+
+  it('emits the no-language filter for account incidents', async () => {
+    const onChange = vi.fn()
+    const user = userEvent.setup()
+    render(
+      <FilterSidebar
+        filters={EMPTY_FILTERS}
+        onChange={onChange}
+        vips={[]}
+        assignees={[]}
+        showAssignees={false}
+        open={false}
+        onClose={() => undefined}
+      />,
+    )
+
+    await user.click(screen.getByRole('checkbox', { name: 'no language' }))
+    expect(onChange).toHaveBeenCalledWith({ ...EMPTY_FILTERS, language: ['none'] })
+  })
 })

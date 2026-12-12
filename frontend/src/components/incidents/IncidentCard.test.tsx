@@ -1,5 +1,6 @@
 import { render, screen } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import userEvent from '@testing-library/user-event'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { describe, expect, it } from 'vitest'
 
 import type { Incident } from '../../api/types'
@@ -77,6 +78,12 @@ describe('IncidentCard', () => {
         platform_account_id: 'acct-9',
         handle: 'fake_official',
         display_name: 'Fake Official',
+        bio: 'unofficial updates',
+        followers: 1234,
+        verified: false,
+        avatar_object_key: null,
+        created_at_platform: null,
+        self_labels: ['parody'],
       },
     }
     render(
@@ -84,7 +91,52 @@ describe('IncidentCard', () => {
         <IncidentCard incident={accountIncident} vipNames={new Map()} />
       </MemoryRouter>,
     )
-    expect(screen.getByText('Fake Official · @fake_official')).toBeInTheDocument()
+    expect(screen.getByText(/Fake Official/)).toBeInTheDocument()
+    expect(screen.getByText(/@fake_official/)).toBeInTheDocument()
     expect(screen.getByText('account incident')).toBeInTheDocument()
+    expect(screen.getByText('unofficial updates')).toBeInTheDocument()
+    expect(screen.getByText('1,234 followers')).toBeInTheDocument()
+    expect(screen.getByText('parody')).toBeInTheDocument()
+  })
+
+  it('shows a below threshold badge', () => {
+    render(
+      <MemoryRouter>
+        <IncidentCard incident={{ ...incident, below_threshold: true }} vipNames={new Map()} />
+      </MemoryRouter>,
+    )
+    expect(screen.getByText('below threshold')).toBeInTheDocument()
+  })
+
+  it('links merged cards primarily to the account incident with a secondary original link', async () => {
+    const user = userEvent.setup()
+    const accountIncidentId = '66666666-6666-6666-6666-666666666666'
+    const mergedIncident: Incident = { ...incident, merged_into_id: accountIncidentId }
+    function Probe() {
+      const location = useLocation()
+      return <p>{location.pathname}</p>
+    }
+    render(
+      <MemoryRouter initialEntries={[`/incidents/${mergedIncident.id}`]}>
+        <Routes>
+          <Route
+            path="/incidents/:incidentId"
+            element={
+              <>
+                <IncidentCard incident={mergedIncident} vipNames={new Map()} />
+                <Probe />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    expect(screen.getByText('merged')).toBeInTheDocument()
+    const primary = screen.getByRole('link', { name: /I will shoot/ })
+    expect(primary).toHaveAttribute('href', `/incidents/${accountIncidentId}`)
+
+    await user.click(screen.getByRole('button', { name: 'merged original' }))
+    expect(screen.getByText(`/incidents/${mergedIncident.id}`)).toBeInTheDocument()
   })
 })

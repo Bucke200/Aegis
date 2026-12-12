@@ -103,7 +103,10 @@ export function FilterSidebar({
       />
       <FilterGroup
         title="Language"
-        options={LANGUAGES.map((language) => ({ value: language, label: language }))}
+        options={LANGUAGES.map((language) => ({
+          value: language,
+          label: language === 'none' ? 'no language' : language,
+        }))}
         selected={filters.language}
         onToggle={(value) => toggle('language', value)}
       />

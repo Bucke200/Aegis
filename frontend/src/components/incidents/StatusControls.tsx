@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 
 import { changeStatus } from '../../api/incidents'
 import { ApiError } from '../../api/client'
@@ -44,7 +45,10 @@ export function StatusControls({ incident }: { incident: Incident }) {
   if (incident.merged_into_id) {
     return (
       <p className="rounded bg-slate-100 p-3 text-sm text-slate-500">
-        This item incident is merged; work continues on the account incident.
+        This item incident is merged; work continues on the account incident.{' '}
+        <Link to={`/incidents/${incident.merged_into_id}`} className="font-medium underline">
+          View account incident
+        </Link>
       </p>
     )
   }
@@ -66,7 +70,11 @@ export function StatusControls({ incident }: { incident: Incident }) {
     if (status === 'false_positive') {
       if (!confirmFalsePositive) {
         setConfirmFalsePositive(true)
-        setError('Click again to mark this incident as a false positive (this creates a label).')
+        setError(
+          incident.subject_type === 'account'
+            ? 'Click again to mark this incident as a false positive (this creates a label and suppresses this account for 90 days).'
+            : 'Click again to mark this incident as a false positive (this creates a label).',
+        )
         return
       }
     }
