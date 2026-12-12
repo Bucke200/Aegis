@@ -106,17 +106,20 @@ def _build_match(
     primary_pool = matched_vip_ids & linked or matched_vip_ids
     vip_id = min(primary_pool, key=str)
 
-    seen_spans: set[tuple[int, int, str]] = set()
-    spans: list[dict[str, object]] = []
-    matched_types: list[str] = []
+    seen_findings: set[tuple[int, int, str]] = set()
+    matched_findings: list[LeakFinding] = []
     for candidate, _row in matched:
         finding = candidate.finding
         span_key = (finding.start, finding.end, finding.type)
-        if span_key not in seen_spans:
-            seen_spans.add(span_key)
-            spans.append({"start": finding.start, "end": finding.end, "category": LEAK_FINGERPRINT_DETECTOR})
-            matched_types.append(finding.type)
-    label = max(matched_types, key=lambda kind: TYPE_CONFIDENCE[kind])
+        if span_key not in seen_findings:
+            seen_findings.add(span_key)
+            matched_findings.append(finding)
+    matched_findings.sort(key=lambda finding: (finding.start, finding.end, finding.type))
+    spans: list[dict[str, object]] = [
+        {"start": finding.start, "end": finding.end, "category": LEAK_FINGERPRINT_DETECTOR}
+        for finding in matched_findings
+    ]
+    label = max((finding.type for finding in matched_findings), key=lambda kind: TYPE_CONFIDENCE[kind])
 
     matched_entries: dict[tuple[str, str, str, str], dict[str, object]] = {}
     for candidate, row in matched:
