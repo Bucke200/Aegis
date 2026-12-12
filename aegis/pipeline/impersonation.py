@@ -4,9 +4,10 @@ Runs only in the analysis worker (on ``account.embedded``, in the config
 recompute consumer, and in the sweepers): the avatar and bio components are
 combined with the stored pre-screen components, the parody/fan discount
 applies, and a score above the VIP's ``impersonation_threshold`` emits an
-account-scoped ``impersonation`` detection (account incidents are WP-26).
-The pending-to-final transition is claimed with a conditional UPDATE so
-the embedded consumer and the timeout sweeper can never both finalize a
+account-scoped ``impersonation`` detection, which builds or rescores the
+account incident in the same transaction. The pending-to-final transition
+is claimed with a conditional UPDATE so the embedded consumer and the
+timeout sweeper can never both finalize a
 row. Official accounts are excluded.
 """
 
@@ -51,6 +52,7 @@ from aegis.detectors.impersonation.prescreen import (
 from aegis.detectors.impersonation.similarity import display_name_similarity
 from aegis.detectors.persistence import upsert_detection
 from aegis.detectors.text import DetectionDraft
+from aegis.pipeline.account_incidents import handle_below_threshold, upsert_account_incident
 
 IMPERSONATION_DETECTOR = "impersonation"
 IMPERSONATION_MODEL_VERSION = "impersonation-v1"
@@ -201,6 +203,7 @@ def _emit_detection(
                 "threshold": vip.impersonation_threshold,
                 "vip_config_version": vip.config_version,
                 "prescreen_score": row.prescreen_score,
+                "profile_hash": account.profile_hash,
                 "state": state.value,
             },
         ),
@@ -307,6 +310,8 @@ def finalize_row(
     detection = _emit_detection(
         session, account, vip, row, score=score, components=components, discount=discount, state=new_state
     )
+    if detection is not None:
+        upsert_account_incident(session, account, vip, row, detection=detection, trigger="impersonation_finalized")
     session.flush()
     return detection
 
@@ -352,7 +357,10 @@ def reevaluate_threshold(session: Session, row: AccountVipScore) -> Detection | 
 
     A verified official is screened out in place (score cleared,
     components replaced by the official-exclusion marker, config
-    version bumped so the sweeper clears it) and never emits.
+    version bumped so the sweeper clears it) and never emits. This is
+    the threshold-only path: a score back above the threshold builds or
+    rescores the account incident, and a score at or below a raised
+    threshold runs the below-threshold rule for any open incident.
     """
 
     account = session.get(Account, row.account_id)
@@ -375,9 +383,14 @@ def reevaluate_threshold(session: Session, row: AccountVipScore) -> Detection | 
         return None
     components = dict(row.components or {})
     discount = _parody_discount(account)
-    return _emit_detection(
+    detection = _emit_detection(
         session, account, vip, row, score=row.score, components=components, discount=discount, state=row.state
     )
+    if detection is not None:
+        upsert_account_incident(session, account, vip, row, detection=detection, trigger="impersonation_threshold")
+        return detection
+    handle_below_threshold(session, account, vip, row)
+    return None
 
 
 def recompute_row(session: Session, row: AccountVipScore, *, now: datetime | None = None) -> MediaJob | None:
@@ -483,7 +496,11 @@ def recompute_row(session: Session, row: AccountVipScore, *, now: datetime | Non
     row.vip_config_version = vip.config_version
     row.pending_since = None
     row.scored_at = resolved_now
-    _emit_detection(session, account, vip, row, score=score, components=components, discount=discount, state=new_state)
+    detection = _emit_detection(
+        session, account, vip, row, score=score, components=components, discount=discount, state=new_state
+    )
+    if detection is not None:
+        upsert_account_incident(session, account, vip, row, detection=detection, trigger="impersonation_recompute")
     session.flush()
     return None
 

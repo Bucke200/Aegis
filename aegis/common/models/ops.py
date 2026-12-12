@@ -233,6 +233,9 @@ class Label(Base, UUIDPrimaryKeyMixin):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+SUPPRESSION_EXPIRY_DAYS = 90
+
+
 class SuppressionRule(Base, UUIDPrimaryKeyMixin, CreatedAtMixin):
     __tablename__ = "suppression_rules"
 

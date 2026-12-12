@@ -27,13 +27,14 @@ from aegis.common.models.enums import (
     DetectionScope,
     DiscoveredVia,
     EvidenceKind,
+    IncidentEventType,
     IncidentStatus,
     IncidentSubject,
     InputVariant,
     ItemType,
     Source,
 )
-from aegis.common.models.incidents import Campaign, CampaignMember, Detection, Incident
+from aegis.common.models.incidents import Campaign, CampaignMember, Detection, Incident, IncidentEvent
 from aegis.common.models.ops import CustodyLog, EvidenceArtifact
 from aegis.common.models.reference import VIP
 
@@ -291,6 +292,41 @@ def test_merged_into_trigger_and_check(db_session: Session) -> None:
     with pytest.raises(IntegrityError):
         db_session.commit()
     db_session.rollback()
+
+
+def test_predecessor_link_and_event_type(db_session: Session) -> None:
+    assert "predecessor_id" in Incident.__table__.columns
+    vip = make_vip(db_session)
+    account = make_account(db_session)
+    predecessor = new_account_incident(account, vip)
+    predecessor.status = IncidentStatus.RESOLVED
+    db_session.add(predecessor)
+    db_session.flush()
+    successor = new_account_incident(account, vip)
+    successor.predecessor_id = predecessor.id
+    db_session.add(successor)
+    db_session.flush()
+    db_session.add(
+        IncidentEvent(
+            incident_id=successor.id,
+            event_type=IncidentEventType.PREDECESSOR,
+            to_value={"predecessor_id": str(predecessor.id)},
+        )
+    )
+    db_session.commit()
+    try:
+        stored = db_session.get(Incident, successor.id)
+        assert stored is not None
+        assert stored.predecessor_id == predecessor.id
+    finally:
+        db_session.rollback()
+        db_session.execute(
+            text("DELETE FROM incidents WHERE id IN (:successor_id, :predecessor_id)"),
+            {"successor_id": successor.id, "predecessor_id": predecessor.id},
+        )
+        db_session.execute(text("DELETE FROM accounts WHERE id = :account_id"), {"account_id": account.id})
+        db_session.execute(text("DELETE FROM vips WHERE id = :vip_id"), {"vip_id": vip.id})
+        db_session.commit()
 
 
 def test_custody_log_exactly_one_target(db_session: Session) -> None:

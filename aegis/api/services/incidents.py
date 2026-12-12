@@ -6,7 +6,7 @@ import base64
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import case, literal, or_, select, tuple_
@@ -21,7 +21,9 @@ from aegis.common.models.enums import (
     IncidentEventType,
     IncidentOutcome,
     IncidentStatus,
+    IncidentSubject,
     LabelKind,
+    SuppressionScope,
     UserRole,
 )
 from aegis.common.models.incidents import (
@@ -29,10 +31,11 @@ from aegis.common.models.incidents import (
     Detection,
     Incident,
     IncidentEvent,
+    IncidentItem,
     IncidentNote,
     IncidentVip,
 )
-from aegis.common.models.ops import EvidenceArtifact, Label, User
+from aegis.common.models.ops import SUPPRESSION_EXPIRY_DAYS, EvidenceArtifact, Label, SuppressionRule, User
 from aegis.common.outbox import INCIDENT_UPDATED, enqueue
 
 SEVERITY_RANKS = {"low": 0, "medium": 1, "high": 2, "critical": 3}
@@ -104,6 +107,17 @@ class IncidentView:
         return getattr(self.incident, name)
 
 
+@dataclass(frozen=True)
+class AttachedItemView:
+    """One item attached to an account incident, with its stored item_risk."""
+
+    item: Item | None
+    item_risk: float | None
+    attached_at: datetime
+    merged_into_id: uuid.UUID | None
+    item_incident_id: uuid.UUID | None
+
+
 class IncidentService:
     """Read and workflow operations over incidents, scoped to the caller."""
 
@@ -125,7 +139,13 @@ class IncidentService:
         if filters.source:
             stmt = stmt.where(Incident.source.in_(filters.source))
         if filters.language:
-            stmt = stmt.where(Incident.language.in_(filters.language))
+            plain = [value for value in filters.language if value != "none"]
+            conditions = []
+            if plain:
+                conditions.append(Incident.language.in_(plain))
+            if "none" in filters.language:
+                conditions.append(Incident.language.is_(None))
+            stmt = stmt.where(or_(*conditions))
         if filters.assignee_ids:
             stmt = stmt.where(Incident.assignee_id.in_(filters.assignee_ids))
         if filters.campaign_id is not None:
@@ -194,6 +214,7 @@ class IncidentService:
             visible = sorted(allowed, key=str)
             explanation = redact_vip_names(incident.explanation, hidden_names, visible_names)
             setattr(incident, "vip_ids", visible)  # noqa: B010
+            setattr(incident, "attached_items", [])  # noqa: B010
             setattr(incident, "item", item)  # noqa: B010
             setattr(incident, "account", account)  # noqa: B010
             assignee = assignees.get(incident.assignee_id) if incident.assignee_id is not None else None
@@ -287,19 +308,36 @@ class IncidentService:
         return incident
 
     def detail(self, user: User, incident_id: uuid.UUID) -> dict[str, Any]:
+        """Return one scoped incident with its detections, history, and notes.
+
+        An account incident shows only the detections recorded for its
+        subject VIP: impersonation detections always carry that VIP, and a
+        detection without one belongs to no subject VIP, so matching the
+        subject VIP strictly keeps another VIP's impersonation evidence for
+        the same suspect account out of this incident for every reader.
+        Item incidents keep their item detections.
+        """
+
         scopes = scoped_vip_ids(self.session, user)
         incident = self._scoped_incident(incident_id, scopes)
         view = self._enrich([incident], scopes)[0]
-        detections = list(
-            self.session.execute(
-                select(Detection).where(
-                    or_(
-                        Detection.item_id == incident.item_id,
-                        Detection.account_id == incident.account_id,
+        if incident.subject_type is IncidentSubject.ACCOUNT:
+            subject_vip_detections = select(Detection).where(
+                Detection.account_id == incident.account_id,
+                Detection.vip_id == incident.subject_vip_id,
+            )
+            detections = list(self.session.execute(subject_vip_detections).scalars())
+        else:
+            detections = list(
+                self.session.execute(
+                    select(Detection).where(
+                        or_(
+                            Detection.item_id == incident.item_id,
+                            Detection.account_id == incident.account_id,
+                        )
                     )
-                )
-            ).scalars()
-        )
+                ).scalars()
+            )
         account_id = incident.account_id
         if account_id is None and incident.item_id is not None:
             item = self.session.get(Item, incident.item_id)
@@ -323,6 +361,42 @@ class IncidentService:
                 .order_by(EvidenceArtifact.captured_at)
             ).scalars()
         )
+        attached_rows = list(
+            self.session.execute(
+                select(IncidentItem)
+                .where(IncidentItem.incident_id == incident_id)
+                .order_by(IncidentItem.attached_at, IncidentItem.item_id)
+            ).scalars()
+        )
+        attached_views: list[AttachedItemView] = []
+        if attached_rows:
+            attached_item_ids = [item_row.item_id for item_row in attached_rows]
+            attached_items_by_id = {
+                row.id: row
+                for row in self.session.execute(select(Item).where(Item.id.in_(attached_item_ids))).scalars()
+            }
+            item_incidents_by_item = {
+                row.item_id: row
+                for row in self.session.execute(
+                    select(Incident).where(
+                        Incident.subject_type == IncidentSubject.ITEM,
+                        Incident.item_id.in_(attached_item_ids),
+                    )
+                ).scalars()
+                if row.item_id is not None
+            }
+            for item_row in attached_rows:
+                item_incident = item_incidents_by_item.get(item_row.item_id)
+                attached_views.append(
+                    AttachedItemView(
+                        item=attached_items_by_id.get(item_row.item_id),
+                        item_risk=item_row.item_risk,
+                        attached_at=item_row.attached_at,
+                        merged_into_id=item_incident.merged_into_id if item_incident is not None else None,
+                        item_incident_id=item_incident.id if item_incident is not None else None,
+                    )
+                )
+        setattr(incident, "attached_items", attached_views)  # noqa: B010
         return {
             "incident": view,
             "detections": detections,
@@ -331,6 +405,7 @@ class IncidentService:
             "history": history,
             "notes": notes,
             "evidence": evidence,
+            "attached_items": attached_views,
         }
 
     def transition_status(
@@ -399,6 +474,25 @@ class IncidentService:
                     label=LabelKind.FALSE_POSITIVE,
                 )
             )
+            if (
+                incident.subject_type is IncidentSubject.ACCOUNT
+                and incident.account_id is not None
+                and incident.subject_vip_id is not None
+            ):
+                account = self.session.get(Account, incident.account_id)
+                self.session.add(
+                    SuppressionRule(
+                        scope=SuppressionScope.ACCOUNT,
+                        match={
+                            "account_id": str(incident.account_id),
+                            "vip_id": str(incident.subject_vip_id),
+                            "profile_hash": account.profile_hash if account is not None else None,
+                        },
+                        reason="false_positive account incident",
+                        expires_at=datetime.now(UTC) + timedelta(days=SUPPRESSION_EXPIRY_DAYS),
+                        created_by=user.id,
+                    )
+                )
         self._publish_update(incident, IncidentChange.STATUS, actor_id=user.id)
         return incident
 
@@ -410,6 +504,8 @@ class IncidentService:
 
     def _assign(self, user: User, incident_id: uuid.UUID, assignee_id: uuid.UUID) -> Incident:
         incident = self.get_incident(user, incident_id)
+        if incident.merged_into_id is not None:
+            raise MergeReadOnlyError("merged incidents are read-only apart from notes")
         if user.role not in EDIT_ROLES:
             raise InvalidTransitionError("viewers cannot assign incidents")
         if self.session.get(User, assignee_id) is None:

@@ -178,6 +178,12 @@ class AccountSummary(BaseModel):
     platform_account_id: str
     handle: str | None
     display_name: str | None
+    bio: str | None = None
+    followers: int | None = None
+    verified: bool | None = None
+    avatar_object_key: str | None = None
+    created_at_platform: datetime | None = None
+    self_labels: list[str] = Field(default_factory=list)
 
 
 class ItemSummary(BaseModel):
@@ -190,6 +196,16 @@ class ItemSummary(BaseModel):
     text: str | None
     language: str | None
     collected_at: datetime
+
+
+class AttachedItemRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    item: ItemSummary | None = None
+    item_risk: float | None = None
+    attached_at: datetime | None = None
+    merged_into_id: uuid.UUID | None = None
+    item_incident_id: uuid.UUID | None = None
 
 
 class UserSummary(BaseModel):
@@ -221,12 +237,14 @@ class IncidentRead(BaseModel):
     source_removed: bool
     below_threshold: bool
     merged_into_id: uuid.UUID | None
+    predecessor_id: uuid.UUID | None = None
     created_at: datetime
     updated_at: datetime
     vip_ids: list[uuid.UUID] = Field(default_factory=list)
     item: ItemSummary | None = None
     assignee: UserSummary | None = None
     account: AccountSummary | None = None
+    attached_items: list[AttachedItemRead] = Field(default_factory=list)
 
 
 class DetectionRead(BaseModel):
@@ -326,6 +344,7 @@ class IncidentDetailResponse(BaseModel):
     history: list[IncidentEventRead]
     notes: list[IncidentNoteRead]
     evidence: list[EvidenceArtifactRead]
+    attached_items: list[AttachedItemRead] = Field(default_factory=list)
 
 
 class IncidentListResponse(BaseModel):

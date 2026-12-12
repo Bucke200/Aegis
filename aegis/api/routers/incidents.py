@@ -94,6 +94,7 @@ def get_incident(
         history=[schemas.IncidentEventRead.model_validate(row) for row in detail["history"]],
         notes=[schemas.IncidentNoteRead.model_validate(row) for row in detail["notes"]],
         evidence=[schemas.EvidenceArtifactRead.model_validate(row) for row in detail["evidence"]],
+        attached_items=[schemas.AttachedItemRead.model_validate(row) for row in detail["attached_items"]],
     )
 
 
