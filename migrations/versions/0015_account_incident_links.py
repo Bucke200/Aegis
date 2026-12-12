@@ -7,7 +7,10 @@ this link (its check constraint forbids it on account rows), so the new
 column is the queryable link and a ``predecessor`` incident event records
 it on the timeline. ``incident_event_type`` is backed by a VARCHAR plus
 CHECK constraint, so the new value is a constraint drop/recreate rather
-than an ALTER TYPE.
+than an ALTER TYPE. Downgrade recreates that constraint without
+``predecessor`` and therefore fails while any ``predecessor`` event rows
+exist: delete those rows first (or downgrade against an empty database).
+This is the same accepted pattern as migration 0006.
 
 Revision ID: 0015_account_incident_links
 Revises: 0014_official_embedding_failures
