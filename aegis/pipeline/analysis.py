@@ -885,7 +885,7 @@ def invalidate_cache_from_payload(cache: VipConfigCache, payload: dict[str, Any]
         clear_prescreen_cache()
 
 
-STALE_BATCH_FIELDS = frozenset({"aliases", "official_accounts", "reference_media", "domains", "name"})
+STALE_BATCH_FIELDS = frozenset({"aliases", "official_accounts", "reference_media", "name"})
 THRESHOLD_FIELDS = frozenset({"impersonation_threshold"})
 _CHANGE_FIELD_BY_ACTION: dict[str, str] = {
     "vip.alias_added": "aliases",
@@ -908,11 +908,12 @@ def recompute_strategy(change: str, changed_fields: list[str] | None) -> str:
 
     Precedence is stale-batch over threshold over none. Fields that move
     pre-screen or final components (aliases, official accounts,
-    reference media, domains, and the VIP name used as a display-name
+    reference media, and the VIP name used as a display-name
     candidate) take the stale batch path; a threshold change alone only
-    re-evaluates stored scores; fingerprint, context-keyword,
-    sensitivity, and monitoring changes do not affect impersonation
-    scores. The action string is only a fallback for legacy events that
+    re-evaluates stored scores; domains (solicitation applies domain
+    changes at item time, they never move impersonation components),
+    fingerprint, context-keyword, sensitivity, and monitoring changes do
+    not affect impersonation scores. The action string is only a fallback for legacy events that
     carry no ``changed_fields`` (child-row actions map to their field),
     so a combined patch actioned ``vip.monitoring_paused`` with a
     threshold field still takes the threshold path. A bare

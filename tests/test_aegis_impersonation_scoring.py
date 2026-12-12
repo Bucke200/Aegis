@@ -457,7 +457,9 @@ def test_recompute_strategy_map() -> None:
     assert recompute_strategy("vip.alias_removed", ["aliases"]) == "batch"
     assert recompute_strategy("vip.official_account_added", ["official_accounts"]) == "batch"
     assert recompute_strategy("vip.reference_media_added", ["reference_media"]) == "batch"
-    assert recompute_strategy("vip.domain_added", ["domains"]) == "batch"
+    assert recompute_strategy("vip.domain_added", ["domains"]) == "none"
+    assert recompute_strategy("vip.updated", ["domains"]) == "none"
+    assert recompute_strategy("vip.updated", ["domains", "aliases"]) == "batch"
     assert recompute_strategy("vip.updated", ["impersonation_threshold"]) == "threshold"
     assert recompute_strategy("vip.updated", ["sensitivity"]) == "none"
     assert recompute_strategy("vip.updated", ["impersonation_threshold", "sensitivity"]) == "threshold"
@@ -470,7 +472,8 @@ def test_recompute_strategy_map() -> None:
     assert recompute_strategy("vip.monitoring_paused", ["impersonation_threshold", "monitoring_active"]) == "threshold"
     assert recompute_strategy("vip.updated", ["aliases", "impersonation_threshold"]) == "batch"
     assert recompute_strategy("vip.alias_added", None) == "batch"
-    assert recompute_strategy("vip.domain_added", None) == "batch"
+    assert recompute_strategy("vip.domain_added", None) == "none"
+    assert recompute_strategy("vip.domain_removed", ["domains"]) == "none"
     assert recompute_strategy("vip.fingerprint_added", None) == "none"
 
 
