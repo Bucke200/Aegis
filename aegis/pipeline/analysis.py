@@ -40,6 +40,7 @@ from sqlalchemy.orm import Session
 
 from aegis.common.config import get_settings
 from aegis.common.db import get_engine, session_scope
+from aegis.common.encryption import validate_encryption_startup
 from aegis.common.events import (
     MediaJob,
     MediaJobKind,
@@ -1162,6 +1163,7 @@ async def run_worker() -> None:
     """Consume ``items.normalized`` and ``media.analyzed`` until stopped."""
 
     configure_logging()
+    validate_encryption_startup()
     log = get_logger("analysis-worker")
     classifier = build_classifier()
     if classifier is None:

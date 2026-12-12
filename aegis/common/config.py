@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 120
     event_consumer_enabled: bool = True
 
-    app_encryption_key: SecretStr = SecretStr("change-me")
+    app_encryption_keys: SecretStr = SecretStr("")
 
     fingerprint_salt_id: str = "default"
     fingerprint_salt: SecretStr = SecretStr("change-me")
@@ -162,7 +162,7 @@ class Settings(BaseSettings):
 
 DEFAULT_SECRET_VALUES: dict[str, str] = {
     "jwt_secret": "change-me",
-    "app_encryption_key": "change-me",
+    "app_encryption_keys": "",
     "fingerprint_salt": "change-me",
     "minio_secret_key": "aegis123",
 }

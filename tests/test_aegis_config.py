@@ -43,18 +43,21 @@ def test_telegram_collector_environment_override(monkeypatch) -> None:
 
 
 def test_insecure_defaults_detected(monkeypatch) -> None:
-    for variable in ("AEGIS_JWT_SECRET", "AEGIS_APP_ENCRYPTION_KEY", "AEGIS_MINIO_SECRET_KEY"):
+    for variable in ("AEGIS_JWT_SECRET", "AEGIS_APP_ENCRYPTION_KEYS", "AEGIS_MINIO_SECRET_KEY"):
         monkeypatch.delenv(variable, raising=False)
     settings = Settings(_env_file=None)
     insecure = check_insecure_defaults(settings)
     assert "jwt_secret" in insecure
-    assert "app_encryption_key" in insecure
+    assert "app_encryption_keys" in insecure
     assert "minio_secret_key" in insecure
 
 
 def test_insecure_defaults_cleared(monkeypatch) -> None:
     monkeypatch.setenv("AEGIS_JWT_SECRET", "a-strong-secret")
-    monkeypatch.setenv("AEGIS_APP_ENCRYPTION_KEY", "another-strong-secret")
+    monkeypatch.setenv(
+        "AEGIS_APP_ENCRYPTION_KEYS",
+        '{"active":"k1","keys":{"k1":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}',
+    )
     monkeypatch.setenv("AEGIS_FINGERPRINT_SALT", "a-different-salt")
     monkeypatch.setenv("AEGIS_MINIO_SECRET_KEY", "not-the-default")
     settings = Settings(_env_file=None)

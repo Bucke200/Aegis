@@ -43,6 +43,7 @@ from aegis.api.websocket import (
     router as websocket_router,
 )
 from aegis.common.config import get_settings
+from aegis.common.encryption import validate_encryption_startup
 from aegis.common.fingerprints import InvalidFingerprintError
 from aegis.common.health import router as health_router
 from aegis.common.images import InvalidImageError
@@ -54,6 +55,7 @@ def create_app() -> FastAPI:
 
     settings = get_settings()
     configure_logging()
+    validate_encryption_startup(settings)
     manager = ConnectionManager()
 
     @asynccontextmanager
