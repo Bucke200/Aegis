@@ -29,6 +29,7 @@ from aegis.common.models.collected import AccountVipScore
 from aegis.common.models.enums import ScoreState
 from aegis.common.models.reference import VIP, OfficialAccount
 from aegis.common.topology import MEDIA_ANALYZE
+from aegis.detectors.impersonation.prescreen import note_profile_job_published
 from aegis.pipeline.impersonation import batch_recompute_vip, finalize_row, vip_advisory_lock
 
 PublishJob = Callable[[MediaJob], Awaitable[None]]
@@ -103,12 +104,22 @@ def _recompute_lagging_rows(vip_id: uuid.UUID) -> list[MediaJob]:
         return batch_recompute_vip(session, vip_id)
 
 
+def _note_published(job: MediaJob) -> None:
+    if job.account_id is None:
+        return
+    with session_scope() as session:
+        note_profile_job_published(session, job.account_id)
+
+
 async def _publish_jobs(jobs: list[MediaJob], publish_job: PublishJob | None) -> None:
+    """Publish jobs, marking each suspect enqueue only after its publish succeeds."""
+
     if not jobs:
         return
     if publish_job is not None:
         for job in jobs:
             await publish_job(job)
+            await asyncio.to_thread(_note_published, job)
         return
     async with broker_channel() as channel:
         producer = Producer(channel)
@@ -117,6 +128,7 @@ async def _publish_jobs(jobs: list[MediaJob], publish_job: PublishJob | None) ->
                 MEDIA_ANALYZE,
                 json.dumps(job.model_dump(mode="json", by_alias=True)).encode(),
             )
+            await asyncio.to_thread(_note_published, job)
 
 
 async def sweep_lagging_vips(

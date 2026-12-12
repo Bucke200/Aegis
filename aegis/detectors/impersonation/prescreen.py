@@ -262,19 +262,32 @@ def prescreen_components(
 
 
 _SCREEN_CACHE_MAX_SIZE = 10000
-_SCREEN_CACHE: OrderedDict[tuple[uuid.UUID, uuid.UUID], tuple[str | None, int, float, bool]] = OrderedDict()
+_SCREEN_CACHE: OrderedDict[tuple[uuid.UUID, uuid.UUID], tuple[str | None, int, float, bool, float | None]] = (
+    OrderedDict()
+)
 _SCREEN_CACHE_LOCK = threading.Lock()
+
+PROFILE_JOB_ENQUEUED_MARKER = "profile_job_enqueued_at"
+PROFILE_JOB_ENQUEUE_TTL_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
 class PrescreenCacheEntry:
-    """One committed pre-screen row the in-process cache may short-circuit."""
+    """One committed pre-screen row the in-process cache may short-circuit.
+
+    ``pending`` mirrors the row's ``pending_embeddings`` state at store
+    time and ``enqueued_at`` carries the durable marker epoch (or None);
+    both are updated in-process by ``note_screen_finalized`` and
+    ``note_profile_job_published`` so a cache hit can gate re-enqueue
+    without an ``account_vip_scores`` query.
+    """
 
     account_id: uuid.UUID
     vip_id: uuid.UUID
     profile_hash: str | None
     config_version: int
     pending: bool = False
+    enqueued_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -309,6 +322,7 @@ def store_prescreen_cache_entries(entries: Iterable[PrescreenCacheEntry]) -> Non
                 entry.config_version,
                 expires_at,
                 entry.pending,
+                entry.enqueued_at,
             )
             while len(_SCREEN_CACHE) > _SCREEN_CACHE_MAX_SIZE:
                 _SCREEN_CACHE.popitem(last=False)
@@ -316,21 +330,98 @@ def store_prescreen_cache_entries(entries: Iterable[PrescreenCacheEntry]) -> Non
 
 def _screen_cache_lookup(
     account_id: uuid.UUID, vip_id: uuid.UUID, profile_hash: str | None, config_version: int
-) -> tuple[bool, bool]:
-    """Return ``(hit, pending)`` for a cache entry; pending is only meaningful on a hit."""
+) -> tuple[bool, bool, float | None]:
+    """Return ``(hit, pending, enqueued_at)``; pending/enqueued are only meaningful on a hit."""
 
     with _SCREEN_CACHE_LOCK:
         entry = _SCREEN_CACHE.get((account_id, vip_id))
         if entry is None:
-            return False, False
-        cached_hash, cached_version, expires_at, cached_pending = entry
+            return False, False, None
+        cached_hash, cached_version, expires_at, cached_pending, cached_enqueued_at = entry
         hit = cached_hash == profile_hash and cached_version == config_version and time.monotonic() < expires_at
-        return hit, cached_pending and hit
+        return hit, cached_pending and hit, cached_enqueued_at if hit else None
 
 
 def _screen_cache_hit(account_id: uuid.UUID, vip_id: uuid.UUID, profile_hash: str | None, config_version: int) -> bool:
-    hit, _pending = _screen_cache_lookup(account_id, vip_id, profile_hash, config_version)
+    hit, _pending, _enqueued_at = _screen_cache_lookup(account_id, vip_id, profile_hash, config_version)
     return hit
+
+
+def _marker_epoch(value: object) -> float | None:
+    """Parse a durable ``profile_job_enqueued_at`` marker to an epoch, or None when absent/invalid."""
+
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    resolved = _as_utc(parsed)
+    return resolved.timestamp() if resolved is not None else None
+
+
+def _enqueue_marker_fresh(enqueued_at: float | None, now: datetime) -> bool:
+    """True when a publish marker is younger than the enqueue TTL relative to ``now``."""
+
+    if enqueued_at is None:
+        return False
+    resolved_now = _as_utc(now)
+    if resolved_now is None:
+        return False
+    return resolved_now.timestamp() - enqueued_at < PROFILE_JOB_ENQUEUE_TTL_SECONDS
+
+
+def note_screen_finalized(account_id: uuid.UUID, vip_id: uuid.UUID) -> None:
+    """Clear the cached pending flag for a row finalize just claimed in this process.
+
+    Without this, every later cache hit would keep re-enqueueing the
+    account_profile job for an already-finalized row. Cross-process
+    caches are bounded by the durable marker TTL instead.
+    """
+
+    with _SCREEN_CACHE_LOCK:
+        entry = _SCREEN_CACHE.get((account_id, vip_id))
+        if entry is None:
+            return
+        cached_hash, cached_version, expires_at, _pending, cached_enqueued_at = entry
+        _SCREEN_CACHE[(account_id, vip_id)] = (
+            cached_hash,
+            cached_version,
+            expires_at,
+            False,
+            cached_enqueued_at,
+        )
+
+
+def note_profile_job_published(session: Session, account_id: uuid.UUID, *, now: datetime | None = None) -> None:
+    """Persist the enqueue marker for an account's pending rows after a publish succeeds.
+
+    Callers invoke this only after the broker confirm returns, in its
+    own tiny transaction (the caller commits); a failed publish writes
+    no marker, so the next prescreen re-enqueues immediately. The
+    marker stamps every pending row for the account (one job serves
+    all of them) and refreshes the same-process cache ``enqueued_at``.
+    """
+
+    resolved_now = _as_utc(now) if now is not None else datetime.now(UTC)
+    assert resolved_now is not None
+    marker = resolved_now.isoformat()
+    enqueued_at = resolved_now.timestamp()
+    rows = session.execute(
+        select(AccountVipScore).where(
+            AccountVipScore.account_id == account_id,
+            AccountVipScore.state == ScoreState.PENDING_EMBEDDINGS,
+        )
+    ).scalars()
+    for row in rows:
+        row.components = {**(row.components or {}), PROFILE_JOB_ENQUEUED_MARKER: marker}
+    session.flush()
+    with _SCREEN_CACHE_LOCK:
+        for key, entry in list(_SCREEN_CACHE.items()):
+            if key[0] != account_id:
+                continue
+            cached_hash, cached_version, expires_at, cached_pending, _enqueued_at = entry
+            _SCREEN_CACHE[key] = (cached_hash, cached_version, expires_at, cached_pending, enqueued_at)
 
 
 def account_profile_job(account: Account) -> MediaJob:
@@ -360,11 +451,15 @@ def run_prescreen(
     that commit. VIPs with monitoring paused and rows already computed
     for the current profile hash and VIP config version are skipped
     with no work, except that a short-circuited row still
-    ``pending_embeddings`` re-enqueues the account job (its earlier
-    publish may have failed after commit; the worker re-embeds
-    idempotently). A cache hit is checked before any
-    ``account_vip_scores`` query so it costs zero such statements, and
-    the cached entry carries the pending flag for that re-enqueue.
+    ``pending_embeddings`` re-enqueues the account job when no fresh
+    ``profile_job_enqueued_at`` marker exists (its earlier publish may
+    have failed after commit; the worker re-embeds idempotently). The
+    marker is written by ``note_profile_job_published`` only after a
+    publish succeeds and gates re-enqueue for
+    ``PROFILE_JOB_ENQUEUE_TTL_SECONDS`` on both the DB-hit path (read
+    from the row's components) and the cache-hit path (carried on the
+    cache entry). A cache hit is checked before any
+    ``account_vip_scores`` query so it costs zero such statements.
     """
 
     resolved_threshold = get_settings().impersonation_prescreen_threshold if threshold is None else threshold
@@ -381,11 +476,13 @@ def run_prescreen(
             state_config_version, state_monitoring = vip_states[vip_id]
             if not state_monitoring:
                 continue
-            cache_hit, cache_pending = _screen_cache_lookup(
+            cache_hit, cache_pending, cache_enqueued_at = _screen_cache_lookup(
                 account.id, vip_id, account.profile_hash, state_config_version
             )
             if cache_hit:
-                job_needed = job_needed or cache_pending
+                job_needed = job_needed or (
+                    cache_pending and not _enqueue_marker_fresh(cache_enqueued_at, resolved_now)
+                )
                 continue
             vip = session.get(VIP, vip_id)
             if vip is None:
@@ -395,9 +492,11 @@ def run_prescreen(
         vip = session.get(VIP, vip_id)
         if vip is None or not vip.monitoring_active:
             continue
-        cache_hit, cache_pending = _screen_cache_lookup(account.id, vip.id, account.profile_hash, vip.config_version)
+        cache_hit, cache_pending, cache_enqueued_at = _screen_cache_lookup(
+            account.id, vip.id, account.profile_hash, vip.config_version
+        )
         if cache_hit:
-            job_needed = job_needed or cache_pending
+            job_needed = job_needed or (cache_pending and not _enqueue_marker_fresh(cache_enqueued_at, resolved_now))
             continue
         candidates.append(vip)
     if not candidates:
@@ -410,6 +509,7 @@ def run_prescreen(
             AccountVipScore.profile_hash,
             AccountVipScore.vip_config_version,
             AccountVipScore.state,
+            AccountVipScore.components,
         )
         .select_from(VIP)
         .outerjoin(
@@ -419,16 +519,20 @@ def run_prescreen(
         .where(VIP.id.in_([vip.id for vip in candidates]))
     ).all()
     row_by_vip = {
-        row_id: (row_hash, row_version, row_state) for row_id, row_hash, row_version, row_state in existing_rows
+        row_id: (row_hash, row_version, row_state, row_components)
+        for row_id, row_hash, row_version, row_state, row_components in existing_rows
     }
     for vip in candidates:
-        row_profile_hash, row_config_version, row_state = row_by_vip.get(vip.id, (None, None, None))
+        row_profile_hash, row_config_version, row_state, row_components = row_by_vip.get(
+            vip.id, (None, None, None, None)
+        )
         if (
             row_config_version is not None
             and row_profile_hash == account.profile_hash
             and row_config_version == vip.config_version
         ):
             pending_hit = row_state is ScoreState.PENDING_EMBEDDINGS
+            marker_epoch = _marker_epoch((row_components or {}).get(PROFILE_JOB_ENQUEUED_MARKER))
             cache_entries.append(
                 PrescreenCacheEntry(
                     account_id=account.id,
@@ -436,9 +540,10 @@ def run_prescreen(
                     profile_hash=account.profile_hash,
                     config_version=vip.config_version,
                     pending=pending_hit,
+                    enqueued_at=marker_epoch,
                 )
             )
-            if pending_hit:
+            if pending_hit and not _enqueue_marker_fresh(marker_epoch, resolved_now):
                 job_needed = True
             continue
         existing = session.get(AccountVipScore, (account.id, vip.id))

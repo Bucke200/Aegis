@@ -64,6 +64,7 @@ from aegis.common.topology import (
 from aegis.detectors.impersonation.prescreen import (
     PrescreenCacheEntry,
     clear_prescreen_cache,
+    note_profile_job_published,
     run_prescreen,
     store_prescreen_cache_entries,
 )
@@ -450,6 +451,14 @@ class AnalysisWorker:
             await self.publish_media_job(job)
 
     async def _publish_account_profile_jobs(self, jobs: list[MediaJob]) -> None:
+        """Publish jobs, then durably mark each suspect enqueue so prescreen gates re-enqueue.
+
+        The marker is written only after the publish confirm returns;
+        a publish failure propagates with no marker, so the next
+        prescreen re-enqueues immediately. Official jobs carry no
+        account and write no marker.
+        """
+
         if self.publish_media_job is None:
             return
         seen: set[tuple[uuid.UUID | None, uuid.UUID | None]] = set()
@@ -459,6 +468,13 @@ class AnalysisWorker:
                 continue
             seen.add(key)
             await self.publish_media_job(job)
+            if job.account_id is not None:
+                await asyncio.to_thread(self._note_profile_job_published_sync, job.account_id)
+
+    @staticmethod
+    def _note_profile_job_published_sync(account_id: uuid.UUID) -> None:
+        with session_scope() as session:
+            note_profile_job_published(session, account_id)
 
     async def handle(self, payload: dict[str, Any]) -> AnalysisOutcome:
         await self._fork_media(payload)

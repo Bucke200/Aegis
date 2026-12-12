@@ -44,6 +44,7 @@ from aegis.detectors.impersonation.prescreen import (
     PrescreenCacheEntry,
     alias_token_candidate_vip_ids,
     compute_profile_hash,
+    note_profile_job_published,
     run_prescreen,
     store_prescreen_cache_entries,
 )
@@ -644,6 +645,17 @@ class ManualSubmissionService:
                     account_id=str(job.account_id),
                     error_type=type(exc).__name__,
                 )
+                continue
+            if job.account_id is not None:
+                try:
+                    with self._session_scope_factory() as session:
+                        note_profile_job_published(session, job.account_id)
+                except Exception as exc:
+                    self.log.warning(
+                        "account_profile_marker_failed",
+                        account_id=str(job.account_id),
+                        error_type=type(exc).__name__,
+                    )
 
     @staticmethod
     def _author_identity(

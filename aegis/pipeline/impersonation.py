@@ -40,6 +40,7 @@ from aegis.detectors.impersonation.prescreen import (
     account_profile_job,
     is_official_account,
     load_vip_context,
+    note_screen_finalized,
     prescreen_components,
 )
 from aegis.detectors.impersonation.similarity import display_name_similarity
@@ -313,7 +314,9 @@ def finalize_account(
     at zero (the pre-screen score alone), and a later ready event
     claims the partial rows and upgrades them. Legitimately absent
     components arrive ready from the media worker, so they score
-    normally rather than partial.
+    normally rather than partial. Each finalized row also clears its
+    same-process prescreen cache pending flag, so later cache hits do
+    not re-enqueue embedding jobs for scored rows.
     """
 
     rows = list(
@@ -328,6 +331,7 @@ def finalize_account(
     for row in rows:
         if finalize_row(session, row, avatar_ready=avatar_ready, bio_ready=bio_ready) is not None:
             emitted += 1
+        note_screen_finalized(row.account_id, row.vip_id)
     session.flush()
     return emitted
 

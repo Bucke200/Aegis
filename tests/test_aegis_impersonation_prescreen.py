@@ -311,6 +311,40 @@ def test_prescreen_db_hit_pending_reenqueues_job(db_session: Session) -> None:
 
 
 @DB_REQUIRED
+def test_prescreen_db_hit_marker_gates_reenqueue(db_session: Session) -> None:
+    from aegis.detectors.impersonation.prescreen import (
+        PROFILE_JOB_ENQUEUED_MARKER,
+        note_profile_job_published,
+    )
+
+    db = _Db(db_session)
+    try:
+        vip = db.vip()
+        db.alias(vip)
+        db.official(vip)
+        account = db.account()
+        db_session.flush()
+        assert len(run_prescreen(db_session, account, [vip.id], now=NOW).jobs) == 1
+        row = db.score_row(account.id, vip.id)
+        assert PROFILE_JOB_ENQUEUED_MARKER not in row.components
+
+        note_profile_job_published(db_session, account.id, now=NOW)
+        db_session.flush()
+        assert PROFILE_JOB_ENQUEUED_MARKER in db.score_row(account.id, vip.id).components
+        assert run_prescreen(db_session, account, [vip.id], now=NOW).jobs == []
+
+        stale = db.score_row(account.id, vip.id)
+        stale.components = {
+            **stale.components,
+            PROFILE_JOB_ENQUEUED_MARKER: (NOW - timedelta(seconds=120)).isoformat(),
+        }
+        db_session.flush()
+        assert len(run_prescreen(db_session, account, [vip.id], now=NOW).jobs) == 1
+    finally:
+        db.cleanup()
+
+
+@DB_REQUIRED
 def test_alias_token_bypasses_low_score(db_session: Session) -> None:
     db = _Db(db_session)
     try:
@@ -1077,6 +1111,10 @@ def test_prepare_publish_failure_reenqueues_pending_job_on_retry(pg_engine) -> N
         assert calls == 2
         assert len(published) == 1
         assert published[0].account_id == account_id
+        third = worker._prepare({"item_id": str(item_id)})
+        assert third is not None
+        assert third.account_profile_jobs == []
+        assert calls == 2
         with Session(pg_engine) as session:
             rows = list(
                 session.execute(
@@ -1087,6 +1125,109 @@ def test_prepare_publish_failure_reenqueues_pending_job_on_retry(pg_engine) -> N
             )
             assert len(rows) == 1
             assert rows[0].state is ScoreState.PENDING_EMBEDDINGS
+    finally:
+        clear_prescreen_cache()
+        with Session(pg_engine) as session:
+            session.rollback()
+            if item_id is not None:
+                session.execute(delete(Item).where(Item.id == item_id))
+            if account_id is not None:
+                session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_id))
+                session.execute(delete(Account).where(Account.id == account_id))
+            if vip_id is not None:
+                session.execute(delete(VIP).where(VIP.id == vip_id))
+            session.commit()
+
+
+@DB_REQUIRED
+def test_cache_hit_after_finalize_does_not_reenqueue(pg_engine) -> None:
+    import asyncio
+
+    from aegis.common.models.collected import ItemVip
+    from aegis.common.models.enums import ItemType, MatchSource
+    from aegis.detectors.impersonation.prescreen import clear_prescreen_cache
+    from aegis.pipeline.analysis import AnalysisWorker, VipConfigCache
+    from aegis.pipeline.impersonation import finalize_account
+
+    clear_prescreen_cache()
+    suffix = uuid.uuid4().hex[:8]
+    vip_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    item_id: uuid.UUID | None = None
+    calls = 0
+
+    async def publish(job) -> None:  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+
+    try:
+        with Session(pg_engine) as session:
+            vip = VIP(name="Asha Example")
+            session.add(vip)
+            session.flush()
+            vip_id = vip.id
+            session.add(VipAlias(vip_id=vip.id, alias="Asha Example", kind=AliasKind.NAME))
+            session.add(
+                OfficialAccount(
+                    vip_id=vip.id,
+                    source=Source.X,
+                    platform_account_id=f"official-{suffix}",
+                    handle="asha_example",
+                    verified_at=NOW,
+                )
+            )
+            account = Account(
+                source=Source.X,
+                platform_account_id=f"acct-{suffix}",
+                handle="asha_example",
+                display_name="Asha Example",
+                bio="hello",
+                followers=10,
+                following=500,
+                verified=False,
+                self_labels=[],
+                discovered_via=DiscoveredVia.AUTHORED_ITEM,
+                profile_hash=f"hash-{suffix}",
+                avatar_url="https://cdn.example.invalid/avatar.png",
+            )
+            session.add(account)
+            session.flush()
+            account_id = account.id
+            item = Item(
+                source=Source.X,
+                platform_item_id=f"fin-{suffix}",
+                dedup_key=uuid.uuid4().hex,
+                item_type=ItemType.POST,
+                account_id=account.id,
+                url="https://example.invalid/fin",
+                text="Asha Example spoke today",
+                collected_at=NOW,
+                raw={},
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            session.add(ItemVip(item_id=item.id, vip_id=vip.id, match_confidence=1.0, match_source=MatchSource.ALIAS))
+            session.commit()
+
+        worker = AnalysisWorker(vip_config_cache=VipConfigCache(ttl_seconds=3600.0), publish_media_job=publish)
+        first = worker._prepare({"item_id": str(item_id)})
+        assert first is not None
+        assert len(first.account_profile_jobs) == 1
+        asyncio.run(worker._publish_account_profile_jobs(first.account_profile_jobs))
+        assert calls == 1
+
+        with Session(pg_engine) as session:
+            finalize_account(session, account_id, avatar_ready=True, bio_ready=True)
+            session.commit()
+            stored = session.get(AccountVipScore, (account_id, vip_id))
+            assert stored is not None
+            assert stored.state is ScoreState.SCORED
+
+        second = worker._prepare({"item_id": str(item_id)})
+        assert second is not None
+        assert second.account_profile_jobs == []
+        assert calls == 1
     finally:
         clear_prescreen_cache()
         with Session(pg_engine) as session:
