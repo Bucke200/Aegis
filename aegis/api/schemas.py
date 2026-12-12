@@ -261,7 +261,7 @@ class DetectionRead(BaseModel):
     label: str | None
     spans: list[Any]
     details: dict[str, Any]
-    revealable: bool = False
+    revealable: list[bool] = Field(default_factory=list)
     created_at: datetime
 
 

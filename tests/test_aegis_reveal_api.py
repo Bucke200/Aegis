@@ -21,7 +21,7 @@ from aegis.api.services.users import UserService
 from aegis.collectors.synthetic import SyntheticConfig, generate
 from aegis.common.config import get_settings
 from aegis.common.db import get_session
-from aegis.common.encryption import EncryptionKeyService, reset_encryption_cache
+from aegis.common.encryption import EncryptionKeyService, entry_aad, reset_encryption_cache
 from aegis.common.models.collected import Item
 from aegis.common.models.enums import (
     DetectionScope,
@@ -31,7 +31,7 @@ from aegis.common.models.enums import (
     Source,
     UserRole,
 )
-from aegis.common.models.incidents import Detection, Incident, IncidentVip
+from aegis.common.models.incidents import Detection, Incident, IncidentItem, IncidentVip
 from aegis.common.models.ops import AuditLog, User
 from aegis.common.models.reference import VIP
 from aegis.detectors.leak import extract_leak_findings, leak_draft_from_findings
@@ -46,6 +46,8 @@ KEYS_JSON = json.dumps({"active": "k1", "keys": {"k1": base64.b64encode(bytes([9
 SERVICE = EncryptionKeyService.from_setting(KEYS_JSON)
 PHONE = "+919876543210"
 PHONE_MASKED = "+9" + "X" * 9 + "10"
+PHONE_B = "+919876543211"
+PHONE_B_MASKED = "+9" + "X" * 9 + "11"
 
 
 def _payload(text: str, seed: int) -> dict[str, Any]:
@@ -230,6 +232,9 @@ def context(pg_engine) -> Iterator[dict[str, Any]]:
             "analyst": users_service.create_user(
                 email=f"analyst-{suffix}@example.test", password="password", role=UserRole.ANALYST
             ),
+            "analyst_grant_b": users_service.create_user(
+                email=f"analyst-grant-b-{suffix}@example.test", password="password", role=UserRole.ANALYST
+            ),
             "viewer": users_service.create_user(
                 email=f"viewer-{suffix}@example.test", password="password", role=UserRole.VIEWER
             ),
@@ -242,6 +247,7 @@ def context(pg_engine) -> Iterator[dict[str, Any]]:
         session.add_all([vip_a, vip_b])
         session.flush()
         users_service.set_scope(people["analyst_grant"].id, vip_a.id, can_reveal_sensitive=True)
+        users_service.set_scope(people["analyst_grant_b"].id, vip_b.id, can_reveal_sensitive=True)
         users_service.set_scope(people["analyst"].id, vip_a.id)
         users_service.set_scope(people["viewer"].id, vip_a.id)
         users_service.set_scope(people["outsider"].id, vip_b.id)
@@ -276,9 +282,59 @@ def _auth(context: dict[str, Any], role: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {context['tokens'][role]}"}
 
 
+def _setup_two_vip_fingerprint(context: dict[str, Any], pg_engine, seed: int) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    with Session(pg_engine) as session:
+        item_id = _create_item(session, f"call {PHONE} now", seed, context["created"])
+        incident = _create_incident(session, item_id, context["vip_a"], context["created"])
+        session.add(IncidentVip(incident_id=incident.id, vip_id=context["vip_b"]))
+        session.flush()
+        details = {
+            "matched": [
+                {
+                    "vip_id": str(context["vip_a"]),
+                    "kind": "phone",
+                    "salt_id": "t1",
+                    "masked": PHONE_MASKED,
+                    "enc": SERVICE.encrypt(PHONE),
+                },
+                {
+                    "vip_id": str(context["vip_b"]),
+                    "kind": "phone",
+                    "salt_id": "t1",
+                    "masked": PHONE_B_MASKED,
+                    "enc": SERVICE.encrypt(PHONE_B),
+                },
+            ]
+        }
+        detection = _create_detection(
+            session,
+            context["created"],
+            item_id=item_id,
+            vip_id=context["vip_a"],
+            detector="leak_fingerprint_match",
+            model_version="leak-fingerprint-v1",
+            details=details,
+        )
+        session.commit()
+        return incident.id, detection.id, item_id
+
+
+def _denial_audits(pg_engine, actor_id: uuid.UUID) -> list[AuditLog]:
+    with Session(pg_engine) as session:
+        return list(
+            session.execute(
+                select(AuditLog)
+                .where(AuditLog.action == "detection.reveal_denied", AuditLog.actor_id == actor_id)
+                .order_by(AuditLog.at, AuditLog.id)
+            )
+            .scalars()
+            .all()
+        )
+
+
 def _setup_leak(context: dict[str, Any], pg_engine, seed: int) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
     with Session(pg_engine) as session:
-        item_id = _create_item(session, "reveal test item", seed, context["created"])
+        item_id = _create_item(session, f"reveal test item call {PHONE} now", seed, context["created"])
         incident = _create_incident(session, item_id, context["vip_a"], context["created"])
         detection = _create_detection(session, context["created"], item_id=item_id)
         session.commit()
@@ -327,6 +383,7 @@ def test_admin_reveals_leak_finding_with_no_store_and_audit(
     assert audits[0].details["masked"] == PHONE_MASKED
     assert audits[0].details["finding_index"] == 0
     assert audits[0].details["category"] == "mobile"
+    assert audits[0].details["entry_vip_id"] is None
 
 
 @DB_REQUIRED
@@ -355,6 +412,97 @@ def test_analyst_with_grant_reveals_fingerprint_finding(client: TestClient, cont
     audits = _reveal_audits(pg_engine, context["user_ids"]["analyst_grant"])
     assert len(audits) == 1
     assert PHONE not in json.dumps(audits[0].details)
+    assert audits[0].details["entry_vip_id"] == str(context["vip_a"])
+
+
+@DB_REQUIRED
+def test_two_vip_grant_a_only_reveals_a_entry_and_denies_b(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    incident_id, detection_id, _item_id = _setup_two_vip_fingerprint(context, pg_engine, seed=9121)
+
+    denied = _reveal(client, context, "analyst_grant", incident_id, detection_id, index=1)
+    assert denied.status_code == 403
+    assert PHONE_B not in denied.text
+
+    allowed = _reveal(client, context, "analyst_grant", incident_id, detection_id, index=0)
+    assert allowed.status_code == 200
+    assert allowed.json()["value"] == PHONE
+
+    denials = _denial_audits(pg_engine, context["user_ids"]["analyst_grant"])
+    assert len(denials) == 1
+    assert denials[0].details["entry_vip_id"] == str(context["vip_b"])
+    assert denials[0].details["reason"] == "insufficient_reveal_permission"
+    successes = _reveal_audits(pg_engine, context["user_ids"]["analyst_grant"])
+    assert len(successes) == 1
+    assert successes[0].details["entry_vip_id"] == str(context["vip_a"])
+
+
+@DB_REQUIRED
+def test_two_vip_grant_b_only_reveals_b_entry_and_denies_a(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    incident_id, detection_id, _item_id = _setup_two_vip_fingerprint(context, pg_engine, seed=9122)
+
+    denied = _reveal(client, context, "analyst_grant_b", incident_id, detection_id, index=0)
+    assert denied.status_code == 403
+
+    allowed = _reveal(client, context, "analyst_grant_b", incident_id, detection_id, index=1)
+    assert allowed.status_code == 200
+    assert allowed.json()["value"] == PHONE_B
+
+    denials = _denial_audits(pg_engine, context["user_ids"]["analyst_grant_b"])
+    assert len(denials) == 1
+    assert denials[0].details["entry_vip_id"] == str(context["vip_a"])
+
+
+@DB_REQUIRED
+def test_two_vip_no_grant_denies_both_and_admin_allows_both(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    incident_id, detection_id, _item_id = _setup_two_vip_fingerprint(context, pg_engine, seed=9123)
+
+    assert _reveal(client, context, "analyst", incident_id, detection_id, index=0).status_code == 403
+    assert _reveal(client, context, "analyst", incident_id, detection_id, index=1).status_code == 403
+    denials = _denial_audits(pg_engine, context["user_ids"]["analyst"])
+    assert [row.details["entry_vip_id"] for row in denials] == [str(context["vip_a"]), str(context["vip_b"])]
+
+    assert _reveal(client, context, "admin", incident_id, detection_id, index=0).json()["value"] == PHONE
+    assert _reveal(client, context, "admin", incident_id, detection_id, index=1).json()["value"] == PHONE_B
+
+
+@DB_REQUIRED
+def test_two_vip_detail_revealable_is_per_entry_and_matched_vip_stripped(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    incident_id, detection_id, _item_id = _setup_two_vip_fingerprint(context, pg_engine, seed=9124)
+
+    scoped = client.get(f"/incidents/{incident_id}", headers=_auth(context, "analyst_grant"))
+    assert scoped.status_code == 200
+    assert PHONE not in scoped.text
+    assert PHONE_B not in scoped.text
+    row = [item for item in scoped.json()["detections"] if item["id"] == str(detection_id)][0]
+    assert row["revealable"] == [True, False]
+    assert row["details"]["matched"][0]["vip_id"] == str(context["vip_a"])
+    assert "vip_id" not in row["details"]["matched"][1]
+    assert row["details"]["matched"][1]["kind"] == "phone"
+    assert row["details"]["matched"][1]["masked"] == PHONE_B_MASKED
+
+    scoped_b = client.get(f"/incidents/{incident_id}", headers=_auth(context, "analyst_grant_b"))
+    assert scoped_b.status_code == 200
+    row_b = [item for item in scoped_b.json()["detections"] if item["id"] == str(detection_id)][0]
+    assert row_b["revealable"] == [False, True]
+    assert "vip_id" not in row_b["details"]["matched"][0]
+    assert row_b["details"]["matched"][1]["vip_id"] == str(context["vip_b"])
+
+    admin = client.get(f"/incidents/{incident_id}", headers=_auth(context, "admin"))
+    assert admin.status_code == 200
+    row_admin = [item for item in admin.json()["detections"] if item["id"] == str(detection_id)][0]
+    assert row_admin["revealable"] == [True, True]
+    assert [entry["vip_id"] for entry in row_admin["details"]["matched"]] == [
+        str(context["vip_a"]),
+        str(context["vip_b"]),
+    ]
 
 
 @DB_REQUIRED
@@ -445,7 +593,8 @@ def test_detail_is_masked_only_and_revealable_is_server_computed(
         assert '"enc"' not in body_text
         rows = [row for row in response.json()["detections"] if row["id"] == str(detection_id)]
         assert len(rows) == 1
-        assert rows[0]["revealable"] is expected
+        assert rows[0]["revealable"] == [expected]
+        assert rows[0]["spans"] == []
         assert rows[0]["details"]["findings"][0]["masked"] == PHONE_MASKED
         assert "enc" not in rows[0]["details"]["findings"][0]
 
@@ -498,6 +647,170 @@ def test_account_incident_reveal_requires_attachment(client: TestClient, context
     ok = _reveal(client, context, "admin", incident_id, attached_id)
     assert ok.status_code == 200
     assert ok.json()["value"] == PHONE
+
+
+@DB_REQUIRED
+def test_leak_item_text_masked_in_list_detail_and_status_responses(
+    client: TestClient, context: dict[str, Any], pg_engine
+) -> None:
+    incident_id, detection_id, _item_id = _setup_leak(context, pg_engine, seed=9131)
+
+    listing = client.get("/incidents", headers=_auth(context, "admin"))
+    assert listing.status_code == 200
+    assert PHONE not in listing.text
+    assert "9876543210" not in listing.text
+
+    detail = client.get(f"/incidents/{incident_id}", headers=_auth(context, "analyst_grant"))
+    assert detail.status_code == 200
+    assert PHONE not in detail.text
+    assert "9876543210" not in detail.text
+    assert "[masked]" in detail.json()["incident"]["item"]["text"]
+    row = [item for item in detail.json()["detections"] if item["id"] == str(detection_id)][0]
+    assert row["spans"] == []
+
+    status = client.post(
+        f"/incidents/{incident_id}/status",
+        json={"status": "under_review"},
+        headers=_auth(context, "analyst_grant"),
+    )
+    assert status.status_code == 200
+    assert PHONE not in status.text
+    assert "9876543210" not in status.text
+
+
+@DB_REQUIRED
+def test_non_leak_item_text_unchanged(client: TestClient, context: dict[str, Any], pg_engine) -> None:
+    text = "call 9876543210 about the protest tomorrow"
+    with Session(pg_engine) as session:
+        item_id = _create_item(session, text, 9132, context["created"])
+        incident = _create_incident(session, item_id, context["vip_a"], context["created"])
+        session.commit()
+        incident_id = incident.id
+
+    detail = client.get(f"/incidents/{incident_id}", headers=_auth(context, "admin"))
+    assert detail.status_code == 200
+    assert detail.json()["incident"]["item"]["text"] == text
+
+
+@DB_REQUIRED
+def test_attached_leak_item_text_masked_in_detail(client: TestClient, context: dict[str, Any], pg_engine) -> None:
+    with Session(pg_engine) as session:
+        main_item_id = _create_item(session, "main ordinary item", 9133, context["created"])
+        incident = _create_incident(session, main_item_id, context["vip_a"], context["created"])
+        attached_item_id = _create_item(session, f"attached call {PHONE} here", 9134, context["created"])
+        _create_detection(session, context["created"], item_id=attached_item_id)
+        session.add(IncidentItem(incident_id=incident.id, item_id=attached_item_id, item_risk=0.5))
+        session.commit()
+        incident_id = incident.id
+
+    detail = client.get(f"/incidents/{incident_id}", headers=_auth(context, "admin"))
+    assert detail.status_code == 200
+    assert PHONE not in detail.text
+    assert "9876543210" not in detail.text
+    attached = detail.json()["attached_items"]
+    assert len(attached) == 1
+    assert attached[0]["item"]["text"] == "attached call +[masked] here"
+
+
+@DB_REQUIRED
+def test_aad_transplant_between_findings_is_409(client: TestClient, context: dict[str, Any], pg_engine) -> None:
+    with Session(pg_engine) as session:
+        item_id = _create_item(session, f"aad item {PHONE}", 9141, context["created"])
+        incident = _create_incident(session, item_id, context["vip_a"], context["created"])
+        details = {
+            "findings": [
+                {
+                    "type": "mobile",
+                    "masked": PHONE_MASKED,
+                    "enc": SERVICE.encrypt(
+                        PHONE, aad=entry_aad(item_id, "leak_pattern", InputVariant.TEXT, 0, "mobile")
+                    ),
+                    "count": 1,
+                    "hashes": {"t1": "0" * 64},
+                },
+                {
+                    "type": "mobile",
+                    "masked": PHONE_B_MASKED,
+                    "enc": SERVICE.encrypt(
+                        PHONE_B, aad=entry_aad(item_id, "leak_pattern", InputVariant.TEXT, 1, "mobile")
+                    ),
+                    "count": 1,
+                    "hashes": {"t1": "1" * 64},
+                },
+            ]
+        }
+        detection = _create_detection(session, context["created"], item_id=item_id, details=details)
+        session.commit()
+        incident_id, detection_id = incident.id, detection.id
+
+    ok = _reveal(client, context, "admin", incident_id, detection_id, index=0)
+    assert ok.status_code == 200
+    assert ok.json()["value"] == PHONE
+
+    with Session(pg_engine) as session:
+        stored = session.get(Detection, detection_id)
+        assert stored is not None
+        transplanted = copy.deepcopy(stored.details)
+        transplanted["findings"][1]["enc"] = copy.deepcopy(stored.details["findings"][0]["enc"])
+        stored.details = transplanted
+        session.commit()
+
+    swapped = _reveal(client, context, "admin", incident_id, detection_id, index=1)
+    assert swapped.status_code == 409
+    assert swapped.json() == {"detail": "encrypted value cannot be decrypted"}
+
+
+@DB_REQUIRED
+def test_aad_transplant_across_items_is_409(client: TestClient, context: dict[str, Any], pg_engine) -> None:
+    with Session(pg_engine) as session:
+        item_id = _create_item(session, f"aad victim {PHONE}", 9142, context["created"])
+        incident = _create_incident(session, item_id, context["vip_a"], context["created"])
+        other_item_id = _create_item(session, f"aad other {PHONE_B}", 9143, context["created"])
+        other_details = {
+            "findings": [
+                {
+                    "type": "mobile",
+                    "masked": PHONE_B_MASKED,
+                    "enc": SERVICE.encrypt(
+                        PHONE_B, aad=entry_aad(other_item_id, "leak_pattern", InputVariant.TEXT, 0, "mobile")
+                    ),
+                    "count": 1,
+                    "hashes": {"t1": "0" * 64},
+                }
+            ]
+        }
+        other_detection = _create_detection(
+            session, context["created"], item_id=other_item_id, details=copy.deepcopy(other_details)
+        )
+        details = {
+            "findings": [
+                {
+                    "type": "mobile",
+                    "masked": PHONE_MASKED,
+                    "enc": SERVICE.encrypt(
+                        PHONE, aad=entry_aad(item_id, "leak_pattern", InputVariant.TEXT, 0, "mobile")
+                    ),
+                    "count": 1,
+                    "hashes": {"t1": "0" * 64},
+                }
+            ]
+        }
+        detection = _create_detection(session, context["created"], item_id=item_id, details=details)
+        session.commit()
+        incident_id, detection_id = incident.id, detection.id
+        other_enc = other_detection.details["findings"][0]["enc"]
+
+    with Session(pg_engine) as session:
+        stored = session.get(Detection, detection_id)
+        assert stored is not None
+        transplanted = copy.deepcopy(stored.details)
+        transplanted["findings"][0]["enc"] = copy.deepcopy(other_enc)
+        stored.details = transplanted
+        session.commit()
+
+    swapped = _reveal(client, context, "admin", incident_id, detection_id, index=0)
+    assert swapped.status_code == 409
+    assert swapped.json() == {"detail": "encrypted value cannot be decrypted"}
 
 
 @DB_REQUIRED
