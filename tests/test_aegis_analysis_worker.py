@@ -14,8 +14,8 @@ from sqlalchemy.orm import Session
 
 from aegis.collectors.synthetic import SyntheticConfig, generate
 from aegis.common.models.collected import Account, Item, ItemVip
-from aegis.common.models.enums import AliasKind, Source
-from aegis.common.models.incidents import Detection, Incident
+from aegis.common.models.enums import AliasKind, DetectionScope, InputVariant, Source
+from aegis.common.models.incidents import Detection, Incident, IncidentVip
 from aegis.common.models.ops import Outbox
 from aegis.common.models.reference import VIP, VipAlias
 from aegis.common.schemas import compute_dedup_key
@@ -166,6 +166,153 @@ def test_unmentioned_item_is_skipped(db_session) -> None:
     _, item = _setup(db_session, "nobody here to worry about")
     assert prepare_analysis(db_session, {"item_id": str(item.id)}) is None
     assert _detection_count(db_session, item.id) == 0
+
+
+@DB_REQUIRED
+def test_prepare_persists_leak_pattern_below_stage1(db_session) -> None:
+    _, item = _setup(db_session, "asha example call 9876543210 please")
+    context = prepare_analysis(db_session, {"item_id": str(item.id)})
+    assert context is not None
+    assert context.stage1_passes is False
+
+    rows = list(
+        db_session.execute(
+            select(Detection).where(Detection.item_id == item.id, Detection.detector == "leak_pattern")
+        ).scalars()
+    )
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.scope is DetectionScope.ITEM
+    assert row.vip_id is None
+    assert row.score == 0.85
+    assert row.label == "mobile"
+    serialized = json.dumps({"spans": row.spans, "details": row.details})
+    assert "9876543210" not in serialized
+    assert "+919876543210" not in serialized
+
+    outcome = finalize_analysis(db_session, context)
+    assert outcome.incident_id is not None
+    incident = db_session.get(Incident, outcome.incident_id)
+    assert incident is not None
+    assert "leak" in incident.threat_types
+
+
+@DB_REQUIRED
+def test_prepare_skips_leak_on_unlinked_item(db_session) -> None:
+    _, item = _setup(db_session, "call 9876543210 please")
+    assert prepare_analysis(db_session, {"item_id": str(item.id)}) is None
+    assert _detection_count(db_session, item.id) == 0
+
+
+@DB_REQUIRED
+def test_leak_pattern_scores_toward_every_linked_vip(db_session) -> None:
+    vip, item = _setup(db_session, "asha example and bimal example call 9876543210 please")
+    second = VIP(name="Vip Analysis Two")
+    db_session.add(second)
+    db_session.flush()
+    db_session.add(VipAlias(vip_id=second.id, alias="bimal example", kind=AliasKind.NAME, is_ambiguous=False))
+    db_session.flush()
+    resolve_for_item(db_session, item)
+    db_session.flush()
+
+    context = prepare_analysis(db_session, {"item_id": str(item.id)})
+    assert context is not None
+    assert {link.vip_id for link in context.links} == {vip.id, second.id}
+    rows = list(
+        db_session.execute(
+            select(Detection).where(Detection.item_id == item.id, Detection.detector == "leak_pattern")
+        ).scalars()
+    )
+    assert len(rows) == 1
+    assert rows[0].vip_id is None
+
+    outcome = finalize_analysis(db_session, context)
+    assert outcome.incident_id is not None
+    linked = set(
+        db_session.execute(select(IncidentVip.vip_id).where(IncidentVip.incident_id == outcome.incident_id)).scalars()
+    )
+    assert linked == {vip.id, second.id}
+
+
+@DB_REQUIRED
+def test_leak_pattern_runs_on_ocr_text(pg_engine) -> None:
+    from datetime import UTC, datetime
+
+    from sqlalchemy import delete
+
+    from aegis.common.models.collected import AccountVipScore
+    from aegis.common.models.enums import DiscoveredVia, ItemType, MatchSource
+
+    suffix = uuid.uuid4().hex[:8]
+    account_id: uuid.UUID | None = None
+    item_id: uuid.UUID | None = None
+    vip_id: uuid.UUID | None = None
+    try:
+        with Session(pg_engine) as session:
+            vip = VIP(name="OCR Leak VIP")
+            session.add(vip)
+            session.flush()
+            vip_id = vip.id
+            account = Account(
+                source=Source.X,
+                platform_account_id=f"ocr-leak-{suffix}",
+                handle="ocr_leak_user",
+                discovered_via=DiscoveredVia.AUTHORED_ITEM,
+            )
+            session.add(account)
+            session.flush()
+            account_id = account.id
+            item = Item(
+                source=Source.X,
+                platform_item_id=f"ocr-leak-{suffix}",
+                dedup_key=uuid.uuid4().hex,
+                item_type=ItemType.POST,
+                account_id=account.id,
+                url="https://example.invalid/ocr-leak",
+                text="lovely day at the park with friends",
+                ocr_text="call 9876543210 now",
+                collected_at=datetime(2026, 12, 12, tzinfo=UTC),
+                raw={},
+            )
+            session.add(item)
+            session.flush()
+            item_id = item.id
+            session.add(ItemVip(item_id=item.id, vip_id=vip.id, match_confidence=1.0, match_source=MatchSource.ALIAS))
+            session.commit()
+
+        worker = AnalysisWorker()
+        asyncio.run(worker.handle_media_analyzed({"schema": 1, "item_id": str(item_id), "ocr_text": None}))
+        with Session(pg_engine) as session:
+            rows = list(
+                session.execute(
+                    select(Detection).where(Detection.item_id == item_id, Detection.detector == "leak_pattern")
+                ).scalars()
+            )
+            assert len(rows) == 1
+            assert rows[0].input_variant is InputVariant.OCR_TEXT
+            assert rows[0].label == "mobile"
+            serialized = json.dumps({"spans": rows[0].spans, "details": rows[0].details})
+            assert "9876543210" not in serialized
+            assert "+919876543210" not in serialized
+    finally:
+        with Session(pg_engine) as session:
+            session.rollback()
+            if item_id is not None:
+                session.execute(delete(Detection).where(Detection.item_id == item_id))
+                session.execute(
+                    delete(IncidentVip).where(
+                        IncidentVip.incident_id.in_(select(Incident.id).where(Incident.item_id == item_id))
+                    )
+                )
+                session.execute(delete(Incident).where(Incident.item_id == item_id))
+                session.execute(delete(ItemVip).where(ItemVip.item_id == item_id))
+                session.execute(delete(Item).where(Item.id == item_id))
+            if account_id is not None:
+                session.execute(delete(AccountVipScore).where(AccountVipScore.account_id == account_id))
+                session.execute(delete(Account).where(Account.id == account_id))
+            if vip_id is not None:
+                session.execute(delete(VIP).where(VIP.id == vip_id))
+            session.commit()
 
 
 def _make_item(db_session: Session, text: str, run_id: str, index: int) -> Item:
