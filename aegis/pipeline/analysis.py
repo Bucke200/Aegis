@@ -3,7 +3,9 @@
 For every VIP-linked item the worker resolves mentions, runs Stage 1 detection,
 optionally escalates to the Stage 2 LLM (within the shared daily token budget),
 persists every detection, scores the item once per linked VIP, and creates or
-updates its item incident. Stage 1 detections are persisted even when Stage 2
+updates its item incident — unless the item's author already has an open
+account incident for a linked VIP, in which case the item attaches to that
+account incident instead. Stage 1 detections are persisted even when Stage 2
 degrades, so the scorer always has a signal to fall back to. Every newly
 created item carrying media is forked to ``media.analyze`` (telegram
 ``t.me`` permalink media excepted) before the no-VIP-link skip, gated on
@@ -49,8 +51,8 @@ from aegis.common.llm_budget import BudgetExhaustedError, charge_tokens
 from aegis.common.logging import configure_logging, get_logger
 from aegis.common.messaging import PermanentMessageError, Producer, QueueConsumer, broker_channel, decode_message
 from aegis.common.models.collected import Account, Item, ItemVip
-from aegis.common.models.enums import DetectionScope, InputVariant, MediaType, Source
-from aegis.common.models.incidents import Detection
+from aegis.common.models.enums import DetectionScope, IncidentSubject, InputVariant, MediaType, Source
+from aegis.common.models.incidents import Detection, Incident
 from aegis.common.models.reference import VIP, OfficialAccount, VipDomain
 from aegis.common.storage import sha256_hex
 from aegis.common.topology import (
@@ -74,6 +76,7 @@ from aegis.detectors.persistence import upsert_detection
 from aegis.detectors.solicitation import SOLICITATION_MODEL_VERSION, solicitation_draft
 from aegis.detectors.text import DetectionDraft, run_stage1
 from aegis.detectors.toxicity import ToxicityScorer, get_toxicity_scorer
+from aegis.pipeline.account_incidents import attach_item, find_open_account_incident
 from aegis.pipeline.impersonation import (
     batch_recompute_vip,
     finalize_account,
@@ -87,7 +90,7 @@ from aegis.pipeline.incidents import (
     load_scoring_config,
     upsert_item_incident,
 )
-from aegis.pipeline.scoring import VipLink, score_item
+from aegis.pipeline.scoring import INCIDENT_THRESHOLD, VipLink, score_item, severity_for, severity_rank
 
 _MEDIA_OCR_LOCK = text("SELECT pg_advisory_lock(hashtext(:lock_key))")
 _MEDIA_OCR_UNLOCK = text("SELECT pg_advisory_unlock(hashtext(:lock_key))")
@@ -348,6 +351,61 @@ def finalize_analysis(
         followers=context.followers,
         engagement_total=context.engagement_total,
     )
+    if item.account_id is not None:
+        covered: list[tuple[VipLink, Incident]] = []
+        for link in context.links:
+            account_incident = find_open_account_incident(session, item.account_id, link.vip_id)
+            if account_incident is not None:
+                covered.append((link, account_incident))
+        if covered:
+            for link, account_incident in covered:
+                vip = session.get(VIP, link.vip_id)
+                if vip is not None:
+                    attach_item(
+                        session,
+                        account_incident,
+                        item,
+                        vip,
+                        config=config,
+                        trigger=trigger or "item_attached",
+                    )
+            covered_ids = {link.vip_id for link, _incident in covered}
+            uncovered_ids = {link.vip_id for link in context.links if link.vip_id not in covered_ids}
+            if uncovered_ids:
+                item_incident = session.execute(
+                    select(Incident).where(Incident.subject_type == IncidentSubject.ITEM, Incident.item_id == item.id)
+                ).scalar_one_or_none()
+                if item_incident is None or item_incident.merged_into_id is None:
+                    uncovered_vips = [risk for risk in result.vips if risk.vip_id in uncovered_ids]
+                    if any(risk.risk >= INCIDENT_THRESHOLD for risk in uncovered_vips):
+                        filtered_risk = max(risk.risk for risk in uncovered_vips)
+                        filtered_severity = severity_for(filtered_risk, config.bands)
+                        upsert_item_incident(
+                            session,
+                            item,
+                            replace(
+                                result,
+                                vips=uncovered_vips,
+                                item_risk=filtered_risk,
+                                severity=filtered_severity,
+                                override=next((risk.override for risk in uncovered_vips if risk.override), None),
+                                capture_required=severity_rank(filtered_severity)
+                                >= severity_rank(config.capture_severity),
+                            ),
+                            config,
+                            detections=scores,
+                            trigger=trigger,
+                        )
+            first_account_incident = covered[0][1]
+            return AnalysisOutcome(
+                item_id=item.id,
+                incident_id=first_account_incident.id,
+                created=False,
+                severity=first_account_incident.severity.value,
+                risk_score=first_account_incident.risk_score,
+                degraded=degraded,
+                stage2=stage2_detection is not None,
+            )
     build: IncidentBuild = upsert_item_incident(
         session,
         item,

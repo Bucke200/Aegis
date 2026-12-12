@@ -34,7 +34,9 @@ from aegis.common.models.ops import Outbox, SuppressionRule, User
 from aegis.common.models.reference import VIP, OfficialAccount, VipAlias
 from aegis.pipeline import account_incidents
 from aegis.pipeline.account_incidents import attach_item, upsert_account_incident
+from aegis.pipeline.analysis import AnalysisContext, finalize_analysis
 from aegis.pipeline.impersonation import finalize_account, recompute_row, reevaluate_threshold
+from aegis.pipeline.scoring import VipLink
 
 DB_REQUIRED = pytest.mark.skipif(
     not os.environ.get("AEGIS_TEST_DATABASE_URL"),
@@ -995,6 +997,131 @@ def test_capture_requests_created_attached_and_merged_not_recaptured(pg_engine) 
                 ).scalars()
             )
             assert own_captures == []
+            session.rollback()
+    finally:
+        _cleanup(pg_engine, tracker)
+
+
+def _analysis_context(item: Item, vip: VIP) -> AnalysisContext:
+    return AnalysisContext(
+        item_id=item.id,
+        text=item.text or "",
+        vip_names=[vip.name],
+        links=[
+            VipLink(
+                vip_id=vip.id,
+                sensitivity=vip.sensitivity.value,
+                match_confidence=1.0,
+                name=vip.name,
+                config_version=vip.config_version,
+            )
+        ],
+        followers=1000,
+        engagement_total=0,
+        rescore=False,
+        stage1_passes=False,
+    )
+
+
+@DB_REQUIRED
+def test_finalize_after_flag_attaches_without_item_incident(pg_engine) -> None:
+    tracker = _Tracker()
+    try:
+        with Session(pg_engine) as session:
+            vip = _vip(session, tracker)
+            account = _account(session, tracker)
+            row = _score_row(session, account, vip, score=0.80)
+            session.commit()
+            incident = upsert_account_incident(session, account, vip, row)
+            assert incident is not None
+            tracker.incident_ids.append(incident.id)
+            session.commit()
+
+            item = _item(session, tracker, account, vip)
+            _detection(session, item, "text_intent_llm", 0.75, label="harassment")
+            session.commit()
+            outcome = finalize_analysis(session, _analysis_context(item, vip))
+            session.flush()
+            assert outcome.incident_id == incident.id
+            assert outcome.created is False
+            item_incidents = list(session.execute(select(Incident).where(Incident.item_id == item.id)).scalars())
+            assert item_incidents == []
+            attached = session.get(IncidentItem, (incident.id, item.id))
+            assert attached is not None
+            assert attached.item_risk == pytest.approx(0.624, abs=0.002)
+
+            solicitation_item = _item(session, tracker, account, vip, text_value="pay fake@okhdfcbank")
+            _detection(session, solicitation_item, "solicitation", 1.0, label="upi")
+            session.commit()
+            outcome = finalize_analysis(session, _analysis_context(solicitation_item, vip))
+            session.flush()
+            assert outcome.severity == "critical"
+            assert incident.severity is Severity.CRITICAL
+            assert incident.risk_score == 1.0
+            session.rollback()
+    finally:
+        _cleanup(pg_engine, tracker)
+
+
+@DB_REQUIRED
+def test_item_before_flag_merges_and_stays_frozen_on_rescore(pg_engine) -> None:
+    tracker = _Tracker()
+    try:
+        with Session(pg_engine) as session:
+            from aegis.pipeline.incidents import detector_scores, load_scoring_config, upsert_item_incident
+            from aegis.pipeline.scoring import score_item
+
+            vip = _vip(session, tracker)
+            account = _account(session, tracker)
+            item = _item(session, tracker, account, vip)
+            _detection(session, item, "text_intent_llm", 0.75, label="harassment")
+            session.commit()
+            outcome = finalize_analysis(session, _analysis_context(item, vip))
+            session.commit()
+            assert outcome.created is True
+            assert outcome.incident_id is not None
+            tracker.incident_ids.append(outcome.incident_id)
+            item_incident = session.get(Incident, outcome.incident_id)
+            assert item_incident is not None
+            frozen_risk = item_incident.risk_score
+            frozen_severity = item_incident.severity
+
+            row = _score_row(session, account, vip, score=0.80)
+            session.commit()
+            account_incident = upsert_account_incident(session, account, vip, row)
+            assert account_incident is not None
+            tracker.incident_ids.append(account_incident.id)
+            session.flush()
+            assert item_incident.merged_into_id == account_incident.id
+            attached_rows = list(session.execute(select(IncidentItem).where(IncidentItem.item_id == item.id)).scalars())
+            assert len(attached_rows) == 1
+
+            _detection(session, item, "text_toxicity", 0.90)
+            session.commit()
+            finalize_analysis(session, _analysis_context(item, vip), trigger="media_analyzed")
+            session.flush()
+            assert item_incident.risk_score == frozen_risk
+            assert item_incident.severity is frozen_severity
+            attached = session.get(IncidentItem, (account_incident.id, item.id))
+            assert attached is not None
+            assert attached.item_risk is not None
+            assert attached.item_risk > 0.75
+
+            config = load_scoring_config(session)
+            scores = detector_scores(session, item.id)
+            result = score_item(
+                config,
+                scores,
+                [VipLink(vip_id=vip.id, sensitivity="normal", match_confidence=1.0, name=vip.name)],
+                followers=1000,
+                engagement_total=0,
+            )
+            build = upsert_item_incident(session, item, result, config, detections=scores, trigger="media_analyzed")
+            session.flush()
+            assert build.incident is not None
+            assert build.incident.id == account_incident.id
+            assert item_incident.risk_score == frozen_risk
+            assert item_incident.severity is frozen_severity
             session.rollback()
     finally:
         _cleanup(pg_engine, tracker)
