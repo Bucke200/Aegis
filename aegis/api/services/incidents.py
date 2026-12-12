@@ -16,13 +16,14 @@ from aegis.api.dependencies import scoped_vip_ids
 from aegis.common.events import IncidentChange, build_incident_event
 from aegis.common.logging import get_logger
 from aegis.common.masking import redact_vip_names, scoped_vip_names
-from aegis.common.models.collected import Account, Item
+from aegis.common.models.collected import Account, AccountVipScore, Item
 from aegis.common.models.enums import (
     IncidentEventType,
     IncidentOutcome,
     IncidentStatus,
     IncidentSubject,
     LabelKind,
+    ScoreState,
     SuppressionScope,
     UserRole,
 )
@@ -397,6 +398,19 @@ class IncidentService:
                     )
                 )
         setattr(incident, "attached_items", attached_views)  # noqa: B010
+        author_pending = False
+        if incident.subject_type is IncidentSubject.ITEM and account_id is not None and view.vip_ids:
+            author_pending = (
+                self.session.execute(
+                    select(AccountVipScore.account_id).where(
+                        AccountVipScore.account_id == account_id,
+                        AccountVipScore.vip_id.in_(view.vip_ids),
+                        AccountVipScore.state == ScoreState.PENDING_EMBEDDINGS,
+                    )
+                ).first()
+                is not None
+            )
+        setattr(incident, "author_impersonation_pending", author_pending)  # noqa: B010
         return {
             "incident": view,
             "detections": detections,
