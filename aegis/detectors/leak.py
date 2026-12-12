@@ -400,7 +400,19 @@ def leak_draft(
     informational only; WP-30 matching covers phone/email/address kinds.
     """
 
-    findings = extract_leak_findings(text)
+    return leak_draft_from_findings(
+        extract_leak_findings(text),
+        input_variant=input_variant,
+        salts=salts,
+    )
+
+
+def leak_draft_from_findings(
+    findings: list[LeakFinding],
+    *,
+    input_variant: InputVariant = InputVariant.TEXT,
+    salts: list[Salt] | None = None,
+) -> DetectionDraft | None:
     if not findings:
         return None
     active = salts if salts is not None else active_salts()
