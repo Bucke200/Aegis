@@ -298,6 +298,10 @@ def test_leak_pattern_runs_on_ocr_text(pg_engine) -> None:
         with Session(pg_engine) as session:
             session.rollback()
             if item_id is not None:
+                session.execute(
+                    text("DELETE FROM outbox WHERE payload->>'item_id' = :item_id"),
+                    {"item_id": str(item_id)},
+                )
                 session.execute(delete(Detection).where(Detection.item_id == item_id))
                 session.execute(
                     delete(IncidentVip).where(
