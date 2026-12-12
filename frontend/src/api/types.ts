@@ -187,7 +187,7 @@ export interface Detection {
   label: string | null
   spans: DetectionSpan[]
   details: Record<string, unknown>
-  revealable?: boolean
+  revealable?: boolean[]
   created_at: string
 }
 

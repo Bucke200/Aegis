@@ -55,7 +55,7 @@ describe('DetectionPanel', () => {
 
   const masked = `+9${'X'.repeat(9)}10`
 
-  function leakDetection(revealable?: boolean): Detection {
+  function leakDetection(revealable?: boolean[]): Detection {
     return {
       ...detection,
       id: 'd-leak',
@@ -69,9 +69,9 @@ describe('DetectionPanel', () => {
 
   it('shows no Reveal button unless the server marks the detection revealable', () => {
     const onReveal = vi.fn()
-    for (const revealable of [false, undefined]) {
+    for (const revealable of [[false], undefined] as const) {
       const { unmount } = render(
-        <DetectionPanel detections={[leakDetection(revealable)]} itemText={null} incidentId="inc-1" onReveal={onReveal} />,
+        <DetectionPanel detections={[leakDetection(revealable ? [...revealable] : undefined)]} itemText={null} incidentId="inc-1" onReveal={onReveal} />,
       )
       expect(screen.getByText(masked)).toBeInTheDocument()
       expect(screen.queryByRole('button', { name: 'Reveal' })).not.toBeInTheDocument()
@@ -80,11 +80,28 @@ describe('DetectionPanel', () => {
     expect(onReveal).not.toHaveBeenCalled()
   })
 
+  it('shows Reveal only for revealable entries', () => {
+    const maskedB = `+9${'X'.repeat(9)}11`
+    const twoEntry: Detection = {
+      ...leakDetection([true, false]),
+      details: {
+        findings: [
+          { type: 'mobile', masked, count: 1 },
+          { type: 'mobile', masked: maskedB, count: 1 },
+        ],
+      },
+    }
+    render(<DetectionPanel detections={[twoEntry]} itemText={null} incidentId="inc-1" onReveal={vi.fn()} />)
+    expect(screen.getByText(masked)).toBeInTheDocument()
+    expect(screen.getByText(maskedB)).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Reveal' })).toHaveLength(1)
+  })
+
   it('reveals in place and hides back to masked', async () => {
     const user = userEvent.setup()
     const onReveal = vi.fn().mockResolvedValue({ value: '+919876543210', masked, category: 'mobile' })
     render(
-      <DetectionPanel detections={[leakDetection(true)]} itemText={null} incidentId="inc-1" onReveal={onReveal} />,
+      <DetectionPanel detections={[leakDetection([true])]} itemText={null} incidentId="inc-1" onReveal={onReveal} />,
     )
 
     expect(screen.getByText(masked)).toBeInTheDocument()
@@ -98,5 +115,42 @@ describe('DetectionPanel', () => {
 
     expect(screen.getByText(masked)).toBeInTheDocument()
     expect(screen.queryByText('+919876543210')).not.toBeInTheDocument()
+  })
+
+  it('clears revealed values when the incident or detections change', async () => {
+    const user = userEvent.setup()
+    const onReveal = vi.fn().mockResolvedValue({ value: '+919876543210', masked, category: 'mobile' })
+    const { rerender } = render(
+      <DetectionPanel detections={[leakDetection([true])]} itemText={null} incidentId="inc-1" onReveal={onReveal} />,
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Reveal' }))
+    expect(await screen.findByText('+919876543210')).toBeInTheDocument()
+
+    rerender(
+      <DetectionPanel detections={[leakDetection([true])]} itemText={null} incidentId="inc-2" onReveal={onReveal} />,
+    )
+    expect(screen.queryByText('+919876543210')).not.toBeInTheDocument()
+    expect(screen.getByText(masked)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Reveal' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Reveal' }))
+    expect(await screen.findByText('+919876543210')).toBeInTheDocument()
+
+    const maskedB = `+9${'X'.repeat(9)}11`
+    const changed: Detection = {
+      ...leakDetection([true]),
+      details: {
+        findings: [
+          { type: 'mobile', masked, count: 1 },
+          { type: 'mobile', masked: maskedB, count: 1 },
+        ],
+      },
+      revealable: [true, true],
+    }
+    rerender(<DetectionPanel detections={[changed]} itemText={null} incidentId="inc-2" onReveal={onReveal} />)
+    expect(screen.queryByText('+919876543210')).not.toBeInTheDocument()
+    expect(screen.getByText(masked)).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Reveal' })).toHaveLength(2)
   })
 })

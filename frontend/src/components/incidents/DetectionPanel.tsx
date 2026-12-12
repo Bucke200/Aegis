@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { revealDetection } from '../../api/incidents'
 import type { Detection, DetectionSpan, RevealResponse } from '../../api/types'
@@ -132,6 +132,13 @@ export function DetectionPanel({
   const [revealed, setRevealed] = useState<Record<string, RevealResponse>>({})
   const [pending, setPending] = useState<Record<string, boolean>>({})
   const [revealError, setRevealError] = useState<string | null>(null)
+  const detectionsSignature = JSON.stringify(
+    detections.map((detection) => ({ id: detection.id, count: maskedEntries(detection).length })),
+  )
+
+  useEffect(() => {
+    setRevealed({})
+  }, [incidentId, detectionsSignature])
 
   if (detections.length === 0) {
     return <p className="text-sm text-slate-500">No detections recorded.</p>
@@ -215,7 +222,7 @@ export function DetectionPanel({
                     <div key={entry.index} className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="text-slate-500">{entry.category}:</span>
                       <span className="font-mono text-slate-800">{shown ? shown.value : entry.masked}</span>
-                      {detection.revealable === true && incidentId ? (
+                      {detection.revealable?.[entry.index] === true && incidentId ? (
                         shown ? (
                           <button
                             type="button"
